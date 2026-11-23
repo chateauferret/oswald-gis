@@ -151,6 +151,8 @@ add_library(oswald_scripting STATIC src/ScriptEngine.cpp src/ScriptedBrushTool.c
     src/BrushScriptFile.cpp)
 target_include_directories(oswald_scripting PUBLIC include)
 target_link_libraries(oswald_scripting PUBLIC oswald_model PRIVATE exprtk tomlplusplus_header)
+target_compile_definitions(oswald_scripting PUBLIC
+    OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes")
 if(MSVC)
     target_compile_options(oswald_scripting PRIVATE /bigobj)
 elseif(MINGW)
@@ -166,14 +168,15 @@ target_include_directories(oswald_view PUBLIC include)
 target_link_libraries(oswald_view PUBLIC oswald_model glad_gl_core_45)
 
 set(OSWALD_RESOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/resources")
-foreach(resource shaders/globe.vert shaders/globe.geom shaders/globe.frag shaders/wire.vert
+foreach(resource shaders/globe.vert shaders/globe_vertex_only.vert shaders/globe.geom shaders/globe.frag shaders/wire.vert
                  shaders/wire.geom shaders/wire.frag shaders/elevation.comp)
     configure_file("${resource}" "${OSWALD_RESOURCE_DIR}/${resource}" COPYONLY)
 endforeach()
 file(MAKE_DIRECTORY "${OSWALD_RESOURCE_DIR}/shaders/compute")
 foreach(resource shaders/compute/terrain.comp shaders/compute/selection.comp
                  shaders/compute/histogram.comp shaders/compute/glacial.comp
-                 shaders/compute/raster_sample.comp shaders/compute/raster_export.comp)
+                 shaders/compute/raster_sample.comp shaders/compute/raster_export.comp
+                 shaders/compute/noise.glsl)
     configure_file("${resource}" "${OSWALD_RESOURCE_DIR}/${resource}" COPYONLY)
 endforeach()
 file(GLOB OSWALD_COLORMAP_FILES CONFIGURE_DEPENDS
@@ -212,6 +215,74 @@ target_compile_definitions(compute_benchmarks PRIVATE
     OSWALD_BENCHMARK_COLORMAP="${CMAKE_CURRENT_SOURCE_DIR}/assets/colormaps/default.map")
 if(BUILD_TESTING)
     find_package(Threads REQUIRED)
+    add_executable(globe_shader_equivalence tests/GlobeShaderEquivalence.cpp)
+    target_link_libraries(globe_shader_equivalence PRIVATE oswald_view glfw)
+    target_compile_definitions(globe_shader_equivalence PRIVATE GLFW_INCLUDE_NONE
+        OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}")
+    add_test(NAME globe_shader_equivalence COMMAND globe_shader_equivalence)
+    set_tests_properties(globe_shader_equivalence PROPERTIES LABELS gpu TIMEOUT 120)
+    add_executable(globe_render_profile tests/GlobeRenderProfile.cpp)
+    target_link_libraries(globe_render_profile PRIVATE oswald_view glfw Threads::Threads)
+    target_compile_definitions(globe_render_profile PRIVATE
+        GLFW_INCLUDE_NONE OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}")
+    add_test(NAME globe_render_profile_smoke COMMAND globe_render_profile
+        --vertices 1000 --warmup 1 --frames 10 --repetitions 1)
+    set_tests_properties(globe_render_profile_smoke PROPERTIES LABELS gpu TIMEOUT 120)
+    if(UNIX)
+        add_test(NAME globe_render_profile_output
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_globe_render_profile.sh"
+                    $<TARGET_FILE:globe_render_profile>)
+        set_tests_properties(globe_render_profile_output PROPERTIES LABELS gpu TIMEOUT 120)
+    endif()
+
+    add_executable(cursor_latency_profile tests/CursorLatencyProfile.cpp src/UIManager.cpp
+        src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
+    target_link_libraries(cursor_latency_profile PRIVATE
+        oswald_view oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
+    target_compile_definitions(cursor_latency_profile PRIVATE
+        GLFW_INCLUDE_NONE
+        OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes"
+        OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}")
+    foreach(profile_scenario hover brush-hover paint selection)
+        set(profile_test "cursor_profile_${profile_scenario}_cpu")
+        add_test(NAME "${profile_test}" COMMAND cursor_latency_profile
+            --vertices 10000 --scenario "${profile_scenario}" --backend cpu
+            --warmup 6 --frames 10)
+        set_tests_properties("${profile_test}" PROPERTIES LABELS gpu TIMEOUT 120)
+    endforeach()
+    add_test(NAME cursor_profile_wireframe COMMAND cursor_latency_profile
+        --vertices 10000 --scenario hover --wireframe --warmup 6 --frames 10)
+    set_tests_properties(cursor_profile_wireframe PROPERTIES LABELS gpu TIMEOUT 120)
+    add_test(NAME cursor_profile_suite COMMAND cursor_latency_profile
+        --vertices 10000 --suite --warmup 6 --frames 10)
+    set_tests_properties(cursor_profile_suite PROPERTIES LABELS gpu TIMEOUT 180)
+    if(UNIX)
+        add_test(NAME cursor_profile_shader_comparison
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_globe_shader_profile.sh"
+                    $<TARGET_FILE:cursor_latency_profile>)
+        set_tests_properties(cursor_profile_shader_comparison PROPERTIES LABELS gpu TIMEOUT 120)
+        foreach(hover_projection globe map)
+            add_test(NAME "cursor_profile_hover_detail_${hover_projection}"
+                COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_hover_profile.sh"
+                        $<TARGET_FILE:cursor_latency_profile> "${hover_projection}")
+            set_tests_properties("cursor_profile_hover_detail_${hover_projection}"
+                PROPERTIES LABELS gpu TIMEOUT 120
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+        endforeach()
+        add_test(NAME cursor_profile_pacing_output
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_pacing_profile.sh"
+                    $<TARGET_FILE:cursor_latency_profile>)
+        set_tests_properties(cursor_profile_pacing_output PROPERTIES LABELS gpu TIMEOUT 120)
+        add_test(NAME cursor_profile_stroke_output
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_stroke_profile.sh"
+                    $<TARGET_FILE:cursor_latency_profile>)
+        set_tests_properties(cursor_profile_stroke_output PROPERTIES LABELS gpu TIMEOUT 120)
+        add_test(NAME cursor_profile_brush_output
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_brush_profile.sh"
+                    $<TARGET_FILE:cursor_latency_profile>)
+        set_tests_properties(cursor_profile_brush_output PROPERTIES LABELS gpu TIMEOUT 120)
+    endif()
+
     foreach(benchmark_case grid_generation lloyd_generation regrid refine coarsen
             precipiton thermal grooving scour glacial incise fill_basins fill fill_raise
             fill_minimum fill_maximum absolute_noise select_value select_radius select_clear

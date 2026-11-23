@@ -61,7 +61,7 @@ single-threaded code.
 | 3 | Cratonic grooving / scour | `CratonicGroovingFilter`, `CratonicScourFilter` | Stencil (gradient estimate, tangent projection) | **S** | **High** | Planation is per-vertex. |
 | 4 | Glacial erosion | `GlacialErosionFilter` | 4 passes: mass balance (per vertex) → surface → slope/flow direction (stencil) → trough spread (scatter rewritten as gather) | **M** | **High** | The gather pass needs each neighbour's flow direction and weight sum, so it's a two-pass kernel. |
 | 5 | Fill (constant / raise / min / max), Absolute Magnitude Noise, Clamp | `FillFilter`, etc. | Per vertex | **S** | Medium | Already cheap on the CPU (memory-bound). Worth doing mainly so data stays on the GPU between steps in a pipeline. The noise filter needs a counter-based random generator (e.g. PCG/Philox seeded per vertex) to keep redo exact. |
-| 6 | Select by value / invert / clear / radius selection fill | `SelectionTool`, `UIManager` | Per vertex | **S** | Low–Medium | Trivial to port. |
+| 6 | Select by value / invert / clear (radius selection stays on the CPU) | `SelectionTool`, `UIManager` | Per vertex | **S** | Low–Medium | Trivial to port. |
 | 7 | Polygon selection | `SelectionTool` | Per vertex × polygon edges | **S** | Medium–High for complex polygons | Cost is N × M, which suits the GPU well. |
 | 8 | Layer histogram | Layers panel | Parallel reduction with shared-memory bins | **S** | Medium | Removes a full CPU pass whenever values change. |
 | 9 | Export data / Export image | `ElevationRaster::ExportRaster` | See §4.4 | **M** | **High** | 8192×4096 means 33.5M k-d tree lookups today. The GPU could do it in under 100 ms. The colour map can also be applied on the GPU. |
@@ -157,30 +157,21 @@ Options, from cheapest to most capable:
 - **(a) Parallel CPU, no GPU.** Create one `CompiledScript` per thread (the
   engine is not thread-safe). Expect 8–16× on a typical desktop CPU. It keeps
   exprtk semantics exactly.
-- **(b) Optional GLSL body in the TOML.** Implemented: an optional
-  `gpu_script = '''return ...;'''` body is wrapped in a generated compute shader.
-  It receives per-vertex inputs (`x`, `y`, `z`, `lat`, `lon`, `elevation`,
-  `weight`, `distance`, `radius`, `lower`, `upper`, `elapsed`, `rate`) and
-  parameters as `param_<name>`. Choice parameters are their zero-based option
-  index. GLSL helpers provide `simplex`, `valuenoise`, `fbm`, `billow`,
-  `valuefbm`, `ridged`, `spectral`, and `warp_x/y/z`.
-  - The exprtk `script` remains required and is used as the CPU fallback.
-    The GLSL body is used only when the GPU backend is explicitly selected.
-  - A GLSL body returns a float; common brush range, blending, falloff and
-    selection handling is applied after GPU evaluation.
-  - GLSL noise helpers are shader implementations, not bit-identical FastNoise2
-    replicas. Authors should keep the CPU and GPU bodies semantically suitable
-    for their intended backends.
-  - OpenGL compiles and caches generated programs at runtime. Shader compile or
-    non-finite result errors fail the dab without partially changing terrain.
-    `x`, `y`, and `z` include configured brush domain warping. GPU bodies are
-    trusted GLSL and must use bounded loops.
+- **(b) Optional GLSL body in the TOML.** Implemented, then removed. The
+  [noise brush profile](cursor-brush-noise-profile-2026-11-22.md) showed the CPU
+  path faster in every case at the 500 km radius cap, because full-grid
+  preparation and synchronous readbacks dominated a sub-millisecond kernel.
+  Brushes now run only on the CPU, and a legacy `gpu_script` key is ignored.
+  The GLSL noise helpers (`simplex`, `valuenoise`, `fbm`, `billow`, `valuefbm`,
+  `ridged`, `spectral`, `warp_x/y/z`) are kept in `shaders/compute/noise.glsl`
+  for possible GPU grid fills; file-loaded compute shaders can
+  `#include "noise.glsl"`. They are not bit-identical to FastNoise2.
 - **(c) Translate exprtk into GLSL.** This needs a custom parser for the
   supported subset (exprtk doesn't expose its parse tree), handling for loops
   and string choices, and runtime loop limits. Large effort.
 
-**Recommendation:** (a) is the fallback; (b) is available for brushes needing
-GPU throughput; (c) remains unnecessary.
+**Recommendation:** brushes stay on the CPU, with (a) as the route to more
+throughput; (c) remains unnecessary.
 
 ## 5. Architecture options
 
@@ -332,7 +323,7 @@ vertices. It checks executability, not benchmark performance.
 | G5 | Shared script-callable noise API; native noise brushes and Fill selection on the GPU | 2 weeks |
 | G6 | Gaussian (GPU cell grid built with a prefix sum) | 1–2 weeks |
 | G7 | Incise flow (donor counting or pointer jumping) | 2–3 weeks |
-| G8 | Decide whether to move to CUDA/Vulkan, the fill basins approach, and optional `gpu_script` brushes | — |
+| G8 | Decide whether to move to CUDA/Vulkan, the fill basins approach, and GPU grid fills using `noise.glsl` | — |
 
 G1's OpenGL foundation lives in `ComputeContext.hpp` and `ComputeContext.cpp`.
 It requires a current OpenGL 4.3+ context, uploads immutable snapshot positions

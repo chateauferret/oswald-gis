@@ -34,6 +34,14 @@ inline double PlanetRadiusInUnit(const SphericalGridSnapshot& grid, BrushDistanc
     return unit == BrushDistanceUnit::Kilometres ? radius : radius / 1.609344;
 }
 
+// Interactive brushes are for local edits; large areas are filled by other means.
+inline constexpr double kMaximumBrushRadiusKm = 500.0;
+
+inline double MaximumBrushRadius(BrushDistanceUnit unit) {
+    return unit == BrushDistanceUnit::Kilometres ? kMaximumBrushRadiusKm
+                                                 : kMaximumBrushRadiusKm / 1.609344;
+}
+
 enum class BrushCoverage { Footprint, Selection };
 
 struct BrushSettings {
@@ -117,8 +125,6 @@ struct NoiseSample {
 
 // Returns noise in [-1, 1]; values outside it are clamped.
 using NoiseSampler = std::function<double(const NoiseSample&)>;
-using NoiseBatchSampler =
-    std::function<std::vector<double>(std::span<const NoiseSample>)>;
 
 enum class BrushApplication { Noise, Elevation, Delta };
 
@@ -128,10 +134,6 @@ std::vector<std::size_t> ApplyNoiseSampler(
     const SphericalGridSnapshot& grid, glm::dvec3 center, std::vector<float>& elevations,
     const BrushSettings& brushSettings, double elapsedSeconds, const NoiseSettings& parameters,
     const NoiseSampler& sample, BrushApplication application = BrushApplication::Noise);
-std::vector<std::size_t> ApplyNoiseSamplerBatch(
-    const SphericalGridSnapshot& grid, glm::dvec3 center, std::vector<float>& elevations,
-    const BrushSettings& brushSettings, double elapsedSeconds, const NoiseSettings& parameters,
-    const NoiseBatchSampler& sample, BrushApplication application = BrushApplication::Noise);
 
 double SampleGaussian(const SphericalGridSnapshot& grid, const std::vector<float>& source,
                       std::size_t index, const GaussianBlurSettings& settings);

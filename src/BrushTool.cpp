@@ -425,17 +425,6 @@ std::vector<std::size_t> ApplyNoiseSampler(
                              sample, application);
 }
 
-std::vector<std::size_t> ApplyNoiseSamplerBatch(
-    const SphericalGridSnapshot& grid, glm::dvec3 center, std::vector<float>& elevations,
-    const BrushSettings& brushSettings, double elapsedSeconds, const NoiseSettings& parameters,
-    const NoiseBatchSampler& sample, BrushApplication application) {
-    if (!sample) {
-        throw std::invalid_argument("Noise sampler is empty.");
-    }
-    return applyNoiseSamplesBatch(grid, center, elevations, brushSettings, elapsedSeconds,
-                                  parameters, sample, application);
-}
-
 std::vector<std::size_t> ElevationBrushTool::Apply(
     const SphericalGridSnapshot& grid, glm::dvec3 center, std::vector<float>& elevations,
     const BrushSettings& settings, double elapsedSeconds) const {

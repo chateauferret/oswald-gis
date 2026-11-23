@@ -75,21 +75,11 @@ void testRoundTrip() {
     check(multiline.ToToml().find("'''") != std::string::npos,
           "Multi-line scripts were not written readably.");
 
-    BrushScriptFile gpu;
-    gpu.name = "gpu body";
-    gpu.script = "x";
-    gpu.gpuScript = "return x;\n";
-    const auto gpuParsed = BrushScriptFile::Parse(gpu.ToToml());
-    check(gpuParsed.gpuScript == gpu.gpuScript,
-          "Optional multiline gpu_script did not round-trip.");
-    check(!BrushScriptFile::Parse("name='cpu only'\nscript='x'\n").gpuScript,
-          "A CPU-only script unexpectedly acquired a GPU body.");
-    check(throws([] {
-        BrushScriptFile::Parse("name='empty gpu'\nscript='x'\ngpu_script=''\n");
-    }), "Empty gpu_script was accepted.");
-    check(throws([] {
-        BrushScriptFile::Parse("name='bad gpu'\nscript='x'\ngpu_script=3\n");
-    }), "Non-string gpu_script was accepted.");
+    const auto legacy = BrushScriptFile::Parse(
+        "name='legacy gpu'\nscript='x'\ngpu_script='''return x;\n'''\n");
+    check(legacy.name == "legacy gpu" && legacy.script == "x" &&
+          legacy.ToToml().find("gpu_script") == std::string::npos,
+          "A legacy gpu_script key was not ignored.");
 }
 
 void testOutputMode() {

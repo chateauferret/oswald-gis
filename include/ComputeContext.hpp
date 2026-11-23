@@ -2,7 +2,6 @@
 
 #include "SphericalGrid.hpp"
 #include "ElevationRaster.hpp"
-#include "BrushScriptComputeBackend.hpp"
 
 #include <glad/gl.h>
 
@@ -76,7 +75,7 @@ private:
     std::size_t directedEdgeCount_ = 0;
 };
 
-class ComputeContext : public RasterComputeBackend, public BrushScriptComputeBackend {
+class ComputeContext : public RasterComputeBackend {
 public:
     static constexpr GLuint errorBufferBinding = 2;
 
@@ -88,17 +87,13 @@ public:
 
     GpuMesh& MeshFor(std::shared_ptr<const SphericalGridSnapshot> snapshot);
     GLuint Scratch(std::size_t floatCount, std::size_t slot = 0);
+    // Expands #include "file" lines relative to the including file, e.g. noise.glsl.
     GLuint LoadProgram(const std::filesystem::path& shaderPath);
     GLuint LoadProgram(std::string_view source, std::string cacheKey);
     void Dispatch1D(GLuint program, std::size_t count);
     std::vector<float> Readback(GLuint buffer, std::size_t floatCount) const;
     void ClearErrors();
     std::optional<ComputeError> CheckErrors();
-    std::vector<float> EvaluateBrushScript(
-        std::string_view gpuScript, std::span<const GpuScriptInput> inputs,
-        std::span<const GpuScriptParameter> parameters, std::uint64_t seed,
-        std::span<const GpuScriptTerrainVertex> vertices,
-        std::span<const float> elevations, double planetRadiusKm) override;
     std::vector<float> ApplyFilter(const Filter& filter,
                                    std::shared_ptr<const SphericalGridSnapshot> snapshot,
                                    std::span<const float> elevations,
@@ -109,11 +104,6 @@ public:
                                       double lowerBound, double upperBound,
                                       double featherPercent,
                                       const std::filesystem::path& shaderDirectory);
-    std::vector<float> ApplyRadiusSelection(
-        std::shared_ptr<const SphericalGridSnapshot> snapshot,
-        std::span<const float> currentWeights, glm::dvec3 center, double radius,
-        double falloffPercent, double planetRadius,
-        const std::filesystem::path& shaderDirectory);
     std::vector<float> ApplyPolygonSelection(
         std::shared_ptr<const SphericalGridSnapshot> snapshot,
         std::span<const glm::dvec3> polygon,

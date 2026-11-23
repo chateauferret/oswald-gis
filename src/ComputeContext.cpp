@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <limits>
@@ -83,6 +82,56 @@ glm::dvec3 normalizedDirection(glm::dvec3 direction) {
         throw std::invalid_argument("GPU selection directions must be finite and nonzero.");
     }
     return direction / length;
+}
+
+std::string readShaderFile(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw std::runtime_error("Cannot open compute shader: " + path.string());
+    }
+    std::string source(std::istreambuf_iterator<char>(input), {});
+    if (!input.eof() && input.fail()) {
+        throw std::runtime_error("Cannot read compute shader: " + path.string());
+    }
+    return source;
+}
+
+// Expands lines of the form #include "file", resolved relative to the including file.
+// GLSL has no core include directive, so shared libraries such as noise.glsl use this.
+std::string readShaderSource(const std::filesystem::path& path, int depth = 0) {
+    if (depth > 8) {
+        throw std::runtime_error("Compute shader includes are nested too deeply: " + path.string());
+    }
+    const std::string source = readShaderFile(path);
+    std::string result;
+    result.reserve(source.size());
+    std::size_t lineStart = 0;
+    while (lineStart < source.size()) {
+        const auto lineEnd = std::min(source.find('\n', lineStart), source.size());
+        const std::string_view line(source.data() + lineStart, lineEnd - lineStart);
+        const auto first = line.find_first_not_of(" \t");
+        if (first != std::string_view::npos && line.substr(first, 8) == "#include") {
+            const auto open = line.find('"', first + 8);
+            const auto close = open == std::string_view::npos ? open : line.find('"', open + 1);
+            if (close == std::string_view::npos || close == open + 1 ||
+                line.find_first_not_of(" \t\r", close + 1) != std::string_view::npos ||
+                line.substr(first + 8, open - first - 8).find_first_not_of(" \t") !=
+                    std::string_view::npos) {
+                throw std::runtime_error("Malformed #include in compute shader: " + path.string());
+            }
+            result += readShaderSource(
+                path.parent_path() / std::string(line.substr(open + 1, close - open - 1)),
+                depth + 1);
+            result += '\n';
+        } else {
+            result.append(line);
+            if (lineEnd < source.size()) {
+                result += '\n';
+            }
+        }
+        lineStart = lineEnd + 1;
+    }
+    return result;
 }
 
 double polygonWinding(glm::dvec3 point, std::span<const glm::dvec3> polygon) {
@@ -313,14 +362,7 @@ GLuint ComputeContext::LoadProgram(const std::filesystem::path& shaderPath) {
     if (const auto found = programsByPath_.find(cacheKey); found != programsByPath_.end()) {
         return found->second;
     }
-    std::ifstream input(shaderPath, std::ios::binary);
-    if (!input) {
-        throw std::runtime_error("Cannot open compute shader: " + shaderPath.string());
-    }
-    const std::string source(std::istreambuf_iterator<char>(input), {});
-    if (!input.eof() && input.fail()) {
-        throw std::runtime_error("Cannot read compute shader: " + shaderPath.string());
-    }
+    const std::string source = readShaderSource(shaderPath);
     if (source.size() > static_cast<std::size_t>(std::numeric_limits<GLint>::max())) {
         throw std::length_error("Compute shader exceeds OpenGL's source length limit.");
     }
@@ -378,337 +420,6 @@ GLuint ComputeContext::LoadProgram(std::string_view source, std::string cacheKey
         throw;
     }
     return program;
-}
-
-std::vector<float> ComputeContext::EvaluateBrushScript(
-    std::string_view gpuScript, std::span<const GpuScriptInput> inputs,
-    std::span<const GpuScriptParameter> parameters, std::uint64_t seed,
-    std::span<const GpuScriptTerrainVertex> vertices,
-    std::span<const float> elevations, double planetRadiusKm) {
-    if (gpuScript.empty() || gpuScript.size() > 64 * 1024) {
-        throw std::invalid_argument("GPU brush body must contain at most 64 KiB of GLSL.");
-    }
-    if (inputs.empty()) {
-        return {};
-    }
-    if (inputs.size() > std::numeric_limits<GLuint>::max() ||
-        parameters.size() > static_cast<std::size_t>(std::numeric_limits<GLint>::max()) ||
-        vertices.size() != elevations.size() ||
-        vertices.size() > std::numeric_limits<GLuint>::max() ||
-        !std::isfinite(planetRadiusKm) || planetRadiusKm <= 0.0) {
-        throw std::length_error("GPU brush input exceeds the OpenGL index range.");
-    }
-    for (const auto& parameter : parameters) {
-        if (parameter.name.empty() ||
-            !(std::isalpha(static_cast<unsigned char>(parameter.name.front())) ||
-              parameter.name.front() == '_') ||
-            !std::all_of(parameter.name.begin() + 1, parameter.name.end(), [](unsigned char ch) {
-                return std::isalnum(ch) || ch == '_';
-            }) || !std::isfinite(parameter.value)) {
-            throw std::invalid_argument("GPU brush parameters must have valid names and finite values.");
-        }
-    }
-
-    std::string source = R"(#version 450 core
-layout(local_size_x = 256) in;
-struct BrushInput {
-    vec4 positionAndLatitude;
-    vec4 terrain;
-    vec4 brush;
-    vec4 timing;
-    uint vertexIndex;
-    uint padding0;
-    uint padding1;
-    uint padding2;
-};
-layout(std430, binding = 0) readonly buffer Inputs { BrushInput inputs[]; };
-layout(std430, binding = 1) writeonly buffer Results { float results[]; };
-layout(std430, binding = 2) buffer Error { uint code; uint index; };
-layout(std430, binding = 4) readonly buffer TerrainVertices { vec4 terrainPositions[]; };
-layout(std430, binding = 5) readonly buffer TerrainElevations { float terrainElevations[]; };
-uniform uint uInputCount;
-uniform uint uTerrainVertexCount;
-uniform uint uNoiseSeed;
-uniform float uPlanetRadiusKm;
-layout(std430, binding = 3) readonly buffer GpuParameters { float gpuParameters[]; };
-float x;
-float y;
-float z;
-float lat;
-float lon;
-float elevation;
-float weight;
-float distance;
-float radius;
-float lower;
-float upper;
-float elapsed;
-float rate;
-uint currentVertexIndex;
-)";
-    for (std::size_t i = 0; i < parameters.size(); ++i) {
-        source += "float param_" + parameters[i].name + ";\n";
-    }
-    source += R"(
-uint noiseHash(ivec3 cell) {
-    uint value = uint(cell.x) * 0x8da6b343u ^ uint(cell.y) * 0xd8163841u ^
-                 uint(cell.z) * 0xcb1ab31fu ^ uNoiseSeed;
-    value ^= value >> 16u;
-    value *= 0x7feb352du;
-    value ^= value >> 15u;
-    value *= 0x846ca68bu;
-    value ^= value >> 16u;
-    return value;
-}
-float latticeNoise(ivec3 cell) {
-    return float(noiseHash(cell)) * (2.0 / 4294967295.0) - 1.0;
-}
-float valuenoise(vec3 point) {
-    ivec3 cell = ivec3(floor(point));
-    vec3 f = fract(point);
-    f = f * f * (3.0 - 2.0 * f);
-    float a = mix(latticeNoise(cell + ivec3(0,0,0)),
-                  latticeNoise(cell + ivec3(1,0,0)), f.x);
-    float b = mix(latticeNoise(cell + ivec3(0,1,0)),
-                  latticeNoise(cell + ivec3(1,1,0)), f.x);
-    float c = mix(latticeNoise(cell + ivec3(0,0,1)),
-                  latticeNoise(cell + ivec3(1,0,1)), f.x);
-    float d = mix(latticeNoise(cell + ivec3(0,1,1)),
-                  latticeNoise(cell + ivec3(1,1,1)), f.x);
-    return mix(mix(a, b, f.y), mix(c, d, f.y), f.z);
-}
-float valuenoise(float px, float py, float pz) {
-    return valuenoise(vec3(px, py, pz));
-}
-vec3 noiseGradient(ivec3 cell) {
-    uint h = noiseHash(cell) % 12u;
-    if (h == 0u) return vec3(1,1,0);
-    if (h == 1u) return vec3(-1,1,0);
-    if (h == 2u) return vec3(1,-1,0);
-    if (h == 3u) return vec3(-1,-1,0);
-    if (h == 4u) return vec3(1,0,1);
-    if (h == 5u) return vec3(-1,0,1);
-    if (h == 6u) return vec3(1,0,-1);
-    if (h == 7u) return vec3(-1,0,-1);
-    if (h == 8u) return vec3(0,1,1);
-    if (h == 9u) return vec3(0,-1,1);
-    if (h == 10u) return vec3(0,1,-1);
-    return vec3(0,-1,-1);
-}
-float simplex(vec3 point) {
-    const float F3 = 1.0 / 3.0;
-    const float G3 = 1.0 / 6.0;
-    ivec3 cell = ivec3(floor(point + dot(point, vec3(F3))));
-    vec3 p0 = point - (vec3(cell) - dot(vec3(cell), vec3(G3)));
-    ivec3 i1;
-    ivec3 i2;
-    if (p0.x >= p0.y) {
-        if (p0.y >= p0.z) { i1 = ivec3(1,0,0); i2 = ivec3(1,1,0); }
-        else if (p0.x >= p0.z) { i1 = ivec3(1,0,0); i2 = ivec3(1,0,1); }
-        else { i1 = ivec3(0,0,1); i2 = ivec3(1,0,1); }
-    } else {
-        if (p0.y < p0.z) { i1 = ivec3(0,0,1); i2 = ivec3(0,1,1); }
-        else if (p0.x < p0.z) { i1 = ivec3(0,1,0); i2 = ivec3(0,1,1); }
-        else { i1 = ivec3(0,1,0); i2 = ivec3(1,1,0); }
-    }
-    vec3 p1 = p0 - vec3(i1) + G3;
-    vec3 p2 = p0 - vec3(i2) + 2.0 * G3;
-    vec3 p3 = p0 - 1.0 + 3.0 * G3;
-    float n0 = 0.0, n1 = 0.0, n2 = 0.0, n3 = 0.0;
-    float t0 = 0.6 - dot(p0,p0), t1 = 0.6 - dot(p1,p1);
-    float t2 = 0.6 - dot(p2,p2), t3 = 0.6 - dot(p3,p3);
-    if (t0 > 0.0) { t0 *= t0; n0 = t0*t0*dot(noiseGradient(cell),p0); }
-    if (t1 > 0.0) { t1 *= t1; n1 = t1*t1*dot(noiseGradient(cell+i1),p1); }
-    if (t2 > 0.0) { t2 *= t2; n2 = t2*t2*dot(noiseGradient(cell+i2),p2); }
-    if (t3 > 0.0) { t3 *= t3; n3 = t3*t3*dot(noiseGradient(cell+1),p3); }
-    return clamp(32.0 * (n0+n1+n2+n3), -1.0, 1.0);
-}
-float simplex(float px, float py, float pz) { return simplex(vec3(px,py,pz)); }
-float fractalNoise(vec3 point, float frequency, float lacunarity,
-                   float persistence, int octaves, bool useValue) {
-    if (octaves < 1 || octaves > 16 || isnan(frequency) || isinf(frequency) ||
-        frequency < 0.0 || isnan(lacunarity) || isinf(lacunarity) || lacunarity < 0.0 ||
-        isnan(persistence) || isinf(persistence) || persistence < 0.0) return 0.0;
-    float total = 0.0, norm = 0.0, amplitude = 1.0;
-    point *= frequency;
-    for (int octave = 0; octave < 16; ++octave) {
-        if (octave >= octaves) break;
-        total += (useValue ? valuenoise(point) : simplex(point)) * amplitude;
-        norm += amplitude;
-        point *= lacunarity;
-        amplitude *= persistence;
-    }
-    return norm > 0.0 ? clamp(total / norm, -1.0, 1.0) : 0.0;
-}
-float fbm(float px, float py, float pz, float frequency, float lacunarity,
-          float persistence, int octaves) {
-    return fractalNoise(vec3(px,py,pz),frequency,lacunarity,persistence,octaves,false);
-}
-float valuefbm(float px, float py, float pz, float frequency, float lacunarity,
-               float persistence, int octaves) {
-    return fractalNoise(vec3(px,py,pz),frequency,lacunarity,persistence,octaves,true);
-}
-float billow(float px, float py, float pz, float frequency, float lacunarity,
-             float persistence, int octaves) {
-    return 2.0 * abs(fbm(px,py,pz,frequency,lacunarity,persistence,octaves)) - 1.0;
-}
-float ridged(float px, float py, float pz, float frequency, float lacunarity,
-             float persistence, int octaves) {
-    return 1.0 - 2.0 * abs(fbm(px,py,pz,frequency,lacunarity,persistence,octaves));
-}
-float spectral(float px, float py, float pz, float frequency,
-               float exponent, float resolution) {
-    if (resolution < 8.0 || resolution > 128.0 || isnan(resolution) ||
-        isinf(resolution) || exponent < -4.0 || exponent > 8.0 ||
-        isnan(exponent) || isinf(exponent)) return 0.0;
-    int octaves = clamp(int(round(log2(resolution))), 1, 16);
-    return fractalNoise(vec3(px,py,pz),frequency,2.0,pow(2.0,-exponent),octaves,true);
-}
-vec3 warpPoint(vec3 point, float frequency, float strength, float lacunarity,
-               float persistence, int octaves) {
-    vec3 displacement = vec3(
-        fractalNoise(point + vec3(19.1, 7.7, 3.4),frequency,lacunarity,persistence,octaves,false),
-        fractalNoise(point + vec3(5.2, 31.7, 11.3),frequency,lacunarity,persistence,octaves,false),
-        fractalNoise(point + vec3(13.8, 2.9, 27.1),frequency,lacunarity,persistence,octaves,false));
-    return point + displacement * strength;
-}
-float warp_x(float px, float py, float pz, float frequency, float strength,
-             float lacunarity, float persistence, int octaves) {
-    return warpPoint(vec3(px,py,pz),frequency,strength,lacunarity,persistence,octaves).x;
-}
-float warp_y(float px, float py, float pz, float frequency, float strength,
-             float lacunarity, float persistence, int octaves) {
-    return warpPoint(vec3(px,py,pz),frequency,strength,lacunarity,persistence,octaves).y;
-}
-float warp_z(float px, float py, float pz, float frequency, float strength,
-             float lacunarity, float persistence, int octaves) {
-    return warpPoint(vec3(px,py,pz),frequency,strength,lacunarity,persistence,octaves).z;
-}
-float gaussian(float range, float sigma, float unit) {
-    if (!(range > 0.0) || !(sigma > 0.0) || (unit != 0.0 && unit != 1.0) ||
-        isnan(range) || isinf(range) || isnan(sigma) || isinf(sigma)) {
-        return uintBitsToFloat(0x7fc00000u);
-    }
-    vec3 origin = normalize(terrainPositions[currentVertexIndex].xyz);
-    float planetRadius = unit == 0.0 ? uPlanetRadiusKm : uPlanetRadiusKm / 1.609344;
-    float weightedSum = 0.0;
-    float weightSum = 0.0;
-    for (uint vertex = 0u; vertex < uTerrainVertexCount; ++vertex) {
-        vec3 point = normalize(terrainPositions[vertex].xyz);
-        float angle = atan(length(cross(origin, point)), clamp(dot(origin, point), -1.0, 1.0));
-        float distance = planetRadius * angle;
-        if (distance <= range) {
-            float ratio = distance / sigma;
-            float sampleWeight = exp(-0.5 * ratio * ratio);
-            weightedSum += terrainElevations[vertex] * sampleWeight;
-            weightSum += sampleWeight;
-        }
-    }
-    return weightSum > 0.0 ? weightedSum / weightSum : uintBitsToFloat(0x7fc00000u);
-}
-float evaluateGpuScript() {
-)";
-    source.append(gpuScript);
-    source += R"(
-}
-void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i >= uInputCount) return;
-    BrushInput sampleData = inputs[i];
-    x = sampleData.positionAndLatitude.x;
-    y = sampleData.positionAndLatitude.y;
-    z = sampleData.positionAndLatitude.z;
-    lat = sampleData.positionAndLatitude.w;
-    lon = sampleData.terrain.x;
-    elevation = sampleData.terrain.y;
-    weight = sampleData.terrain.z;
-    distance = sampleData.terrain.w;
-    radius = sampleData.brush.x;
-    lower = sampleData.brush.y;
-    upper = sampleData.brush.z;
-    elapsed = sampleData.brush.w;
-    rate = sampleData.timing.x;
-    currentVertexIndex = sampleData.vertexIndex;
-)";
-    for (std::size_t i = 0; i < parameters.size(); ++i) {
-        source += "    param_" + parameters[i].name + " = gpuParameters[" +
-                  std::to_string(i) + "];\n";
-    }
-    source += R"(    float value = evaluateGpuScript();
-    if (isnan(value) || isinf(value)) {
-        if (atomicCompSwap(code, 0u, 1u) == 0u) index = sampleData.vertexIndex;
-        return;
-    }
-    results[i] = value;
-}
-)";
-
-    std::string cacheKey = "gpu-brush:";
-    cacheKey += source;
-    const GLuint program = LoadProgram(source, std::move(cacheKey));
-    std::vector<float> parameterValues;
-    parameterValues.reserve(std::max<std::size_t>(parameters.size(), 1));
-    for (const auto& parameter : parameters) {
-        parameterValues.push_back(parameter.value);
-    }
-    if (parameterValues.empty()) {
-        parameterValues.push_back(0.0F);
-    }
-    GLuint inputBuffer = 0;
-    GLuint verticesBuffer = 0;
-    GLuint elevationsBuffer = 0;
-    GLuint parameterBuffer = 0;
-    try {
-        inputBuffer = createBuffer(inputs);
-        verticesBuffer = createBuffer(vertices);
-        elevationsBuffer = createBuffer(elevations);
-        parameterBuffer = createBuffer(std::span<const float>(parameterValues));
-        const GLuint outputBuffer = Scratch(inputs.size(), 40);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, inputBuffer);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, outputBuffer);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, parameterBuffer);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, verticesBuffer);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, elevationsBuffer);
-        glProgramUniform1ui(program, glGetUniformLocation(program, "uInputCount"),
-                            static_cast<GLuint>(inputs.size()));
-        glProgramUniform1ui(program, glGetUniformLocation(program, "uTerrainVertexCount"),
-                            static_cast<GLuint>(vertices.size()));
-        glProgramUniform1f(program, glGetUniformLocation(program, "uPlanetRadiusKm"),
-                           static_cast<float>(planetRadiusKm));
-        const auto seed32 = static_cast<std::uint32_t>(seed) ^
-                            static_cast<std::uint32_t>(seed >> 32);
-        glProgramUniform1ui(program, glGetUniformLocation(program, "uNoiseSeed"), seed32);
-        ClearErrors();
-        Dispatch1D(program, inputs.size());
-        if (const auto error = CheckErrors()) {
-            throw std::invalid_argument("GPU brush body returned a non-finite value at vertex " +
-                                        std::to_string(error->index) + ".");
-        }
-        auto result = Readback(outputBuffer, inputs.size());
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, 0);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, 0);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, 0);
-        if (parameterBuffer != 0) glDeleteBuffers(1, &parameterBuffer);
-        if (elevationsBuffer != 0) glDeleteBuffers(1, &elevationsBuffer);
-        if (verticesBuffer != 0) glDeleteBuffers(1, &verticesBuffer);
-        if (inputBuffer != 0) glDeleteBuffers(1, &inputBuffer);
-        return result;
-    } catch (...) {
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, 0);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, 0);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, 0);
-        if (parameterBuffer != 0) {
-            glDeleteBuffers(1, &parameterBuffer);
-        }
-        glDeleteBuffers(1, &elevationsBuffer);
-        glDeleteBuffers(1, &verticesBuffer);
-        glDeleteBuffers(1, &inputBuffer);
-        throw;
-    }
 }
 
 void ComputeContext::Dispatch1D(GLuint program, std::size_t count) {
@@ -1078,57 +789,6 @@ std::vector<float> ComputeContext::ApplySelection(
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, 0);
-    return result;
-}
-
-std::vector<float> ComputeContext::ApplyRadiusSelection(
-    std::shared_ptr<const SphericalGridSnapshot> snapshot,
-    std::span<const float> currentWeights, glm::dvec3 center, double radius,
-    double falloffPercent, double planetRadius,
-    const std::filesystem::path& shaderDirectory) {
-    if (!snapshot || currentWeights.size() != snapshot->GetVertices().size()) {
-        throw std::invalid_argument("GPU radius selection weights must match a valid grid snapshot.");
-    }
-    if (!std::isfinite(radius) || radius <= 0.0 ||
-        !std::isfinite(falloffPercent) || falloffPercent < 0.0 ||
-        falloffPercent > 100.0 || !std::isfinite(planetRadius) || planetRadius <= 0.0) {
-        throw std::invalid_argument("GPU radius selection radius or falloff is invalid.");
-    }
-    center = normalizedDirection(center);
-    if (currentWeights.empty()) {
-        return {};
-    }
-    std::vector<float> weights(currentWeights.begin(), currentWeights.end());
-    const GLuint program = LoadProgram(shaderDirectory / "selection.comp");
-    const GLuint inputBuffer = Scratch(weights.size(), 13);
-    const GLuint outputBuffer = Scratch(weights.size(), 14);
-    glNamedBufferSubData(inputBuffer, 0, checkedBufferSize(weights.size() * sizeof(float)),
-                         weights.data());
-    checkGlError("GPU radius selection input upload");
-    auto& mesh = MeshFor(snapshot);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, inputBuffer);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, outputBuffer);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, mesh.Positions());
-    glProgramUniform1i(program, glGetUniformLocation(program, "uOperation"), 3);
-    glProgramUniform1ui(program, glGetUniformLocation(program, "uVertexCount"),
-                        static_cast<GLuint>(weights.size()));
-    glProgramUniform3f(program, glGetUniformLocation(program, "uCenter"),
-                       static_cast<float>(center.x), static_cast<float>(center.y),
-                       static_cast<float>(center.z));
-    const float radiusValue = static_cast<float>(radius);
-    const float planetRadiusValue = static_cast<float>(planetRadius);
-    const float falloffValue = static_cast<float>(falloffPercent);
-    if (!std::isfinite(radiusValue) || !std::isfinite(planetRadiusValue) ||
-        !std::isfinite(falloffValue)) {
-        throw std::overflow_error("GPU radius selection parameters cannot be represented in FP32.");
-    }
-    glProgramUniform3f(program, glGetUniformLocation(program, "uRadius"),
-                       radiusValue, falloffValue, planetRadiusValue);
-    Dispatch1D(program, weights.size());
-    auto result = Readback(outputBuffer, weights.size());
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, 0);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, 0);
     return result;
 }
 

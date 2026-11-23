@@ -1664,11 +1664,9 @@ void testDialog(bool densityOnly) {
     std::filesystem::create_directories(library);
     BrushScriptFile libraryFile{"ridges", "Ridged relief",
                                 "ridged(x, y, z, 3, 2, 0.5, 5)"};
-    libraryFile.gpuScript = "return ridged(x, y, z, 3.0, 2.0, 0.5, 5);";
     libraryFile.Save(library / "ridges.toml");
     BrushScriptFile importedFile{"imported", "From elsewhere", "simplex(x, y, z)\n* 0.5",
                                  ScriptedBrushSettings::Output::Elevation};
-    importedFile.gpuScript = "return simplex(x, y, z) * 0.5;";
     importedFile.Save(temporary.path / "outside.toml");
     ui.SetBrushScriptDirectory(library);
     selectMenuItem(3, 8, "Custom");
@@ -1696,18 +1694,12 @@ void testDialog(bool densityOnly) {
         click(list->DC.CursorStartPos.x + 10.0F,
               list->DC.CursorStartPos.y + ImGui::GetTextLineHeight() * 0.5F);
     }
-    // Choosing an item from the dropdown immediately loads its CPU and GPU bodies.
-    panelClick("##BrushGpuScript", -1, 1);
-    const auto* gpuScriptInput = ImGui::GetInputTextState(ImGui::GetActiveID());
-    check(gpuScriptInput != nullptr &&
-          std::string_view(gpuScriptInput->TextA.Data) == *libraryFile.gpuScript,
-          "Loading a library brush did not refresh the GPU GLSL editor.");
+    // Choosing an item from the dropdown immediately loads it; saving a copy checks the script.
     replacePanelText("Name", "ridges copy");
     panelClick("Save to library");
     const auto copy = BrushScriptFile::Load(library / "ridges_copy.toml");
     check(copy.name == "ridges copy" && copy.description == "Ridged relief" &&
           copy.script == "ridged(x, y, z, 3, 2, 0.5, 5)" &&
-          copy.gpuScript == libraryFile.gpuScript &&
           copy.output == ScriptedBrushSettings::Output::Normalized,
           "Loading from the library and saving under a new name lost the script.");
     replacePanelText("Description", "Changed");
@@ -1732,8 +1724,7 @@ void testDialog(bool densityOnly) {
     panelClick("Save to library");
     const auto imported = BrushScriptFile::Load(library / "imported.toml");
     check(imported.description == "From elsewhere" && imported.script == "simplex(x, y, z)\n* 0.5" &&
-          imported.output == ScriptedBrushSettings::Output::Elevation &&
-          imported.gpuScript == importedFile.gpuScript,
+          imported.output == ScriptedBrushSettings::Output::Elevation,
           "Imported brush script did not replace the editor contents and output mode.");
 
     const auto parameterized = BrushScriptFile::Parse(

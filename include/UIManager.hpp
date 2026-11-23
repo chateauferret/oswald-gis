@@ -53,6 +53,7 @@ public:
 private:
     friend class RasterImportCommand;
     friend class BrushStrokeCommand;
+    friend class CursorLatencyProfileAccess;
 
     struct Stroke {
         std::vector<float> original;
@@ -194,8 +195,6 @@ private:
     std::string absoluteMagnitudeNoiseError_;
     std::string simplexSeedError_;
     std::optional<std::string> scriptDraft_;
-    std::optional<std::string> gpuScriptDraft_;
-    unsigned int gpuScriptEditorRevision_ = 0;
     std::vector<ScriptParameter> scriptParameters_;
     std::vector<ScriptParameterValue> scriptParameterValues_;
     bool scriptParametersInstalled_ = true;

@@ -4,7 +4,6 @@
 #include "Filter.hpp"
 #include "GlobeRenderer.hpp"
 #include "SelectionTool.hpp"
-#include "ScriptedBrushTool.hpp"
 
 #include <GLFW/glfw3.h>
 #include <glm/gtc/matrix_transform.hpp>
@@ -179,98 +178,56 @@ void testComputeInfrastructure(const std::filesystem::path& shaderDirectory,
           mesh.DirectedEdgeCount() == snapshot->GetHalfEdges().size(),
           "GPU mesh dimensions did not match the grid snapshot.");
 
-    ScriptedBrushTool scripted("GLSL test");
-    ScriptParameter scale;
-    scale.name = "scale";
-    scale.minimum = 0.0;
-    scale.maximum = 2.0;
-    scale.defaultValue = 1.0;
-    scripted.SetScript("x * scale", {scale}, {1.5});
-    scripted.SetGpuScript("return x * param_scale;");
-    scripted.GetSettings().application = BrushApplication::Elevation;
-    scripted.GetSettings().output = ScriptedBrushSettings::Output::Elevation;
-    scripted.GetSettings().seed = 42;
-    BrushSettings scriptBrush;
-    scriptBrush.coverage = BrushCoverage::Selection;
-    scriptBrush.raiseLowerRate = 100.0;
-    std::vector<float> cpuScriptResult(snapshot->GetVertices().size(), 0.0F);
-    std::vector<float> gpuScriptResult = cpuScriptResult;
-    scripted.Apply(*snapshot, {0.0, 0.0, 1.0}, cpuScriptResult, scriptBrush, 0.0);
-    scripted.ApplyGpu(compute, *snapshot, {0.0, 0.0, 1.0}, gpuScriptResult,
-                      scriptBrush, 0.0);
-    check(cpuScriptResult.size() == gpuScriptResult.size(),
-          "GPU brush body returned an incorrect vertex count.");
-    for (std::size_t i = 0; i < cpuScriptResult.size(); ++i) {
-        check(std::abs(cpuScriptResult[i] - gpuScriptResult[i]) <= 1.0e-4F,
-              "GPU brush body inputs or parameter values differed from exprtk.");
+    // The GPU noise library is kept for future grid fills; brushes run on the CPU.
+    const auto noiseLibrary = (shaderDirectory / "noise.glsl").string();
+    std::ofstream(temporaryDirectory / "noise_probe.comp")
+        << "#version 450 core\n#include \"" << noiseLibrary << "\"\n"
+        << "layout(local_size_x = 256) in;\n"
+           "layout(std430, binding = 3) writeonly buffer Result { float result[]; };\n"
+           "layout(std430, binding = 4) readonly buffer Positions { vec4 positions[]; };\n"
+           "uniform uint uVertexCount;\n"
+           "void main() {\n"
+           "    uint vertex = gl_GlobalInvocationID.x;\n"
+           "    if (vertex >= uVertexCount) return;\n"
+           "    vec3 p = positions[vertex].xyz * 3.0;\n"
+           "    float values[9] = float[9](simplex(p.x, p.y, p.z), valuenoise(p.x, p.y, p.z),\n"
+           "        fbm(p.x, p.y, p.z, 1.0, 2.0, 0.5, 4), valuefbm(p.x, p.y, p.z, 1.0, 2.0, 0.5, 3),\n"
+           "        billow(p.x, p.y, p.z, 1.0, 2.0, 0.5, 2), ridged(p.x, p.y, p.z, 1.0, 2.0, 0.5, 2),\n"
+           "        spectral(p.x, p.y, p.z, 4.0, 2.0, 16.0), warp_x(p.x, p.y, p.z, 4.0, 1.25, 2.0, 0.5, 3),\n"
+           "        warp_y(p.x, p.y, p.z, 4.0, 1.25, 2.0, 0.5, 3) + warp_z(p.x, p.y, p.z, 4.0, 1.25, 2.0, 0.5, 3));\n"
+           "    for (int i = 0; i < 9; ++i) result[vertex * 9u + uint(i)] = values[i];\n"
+           "}\n";
+    const GLuint noiseProgram = compute.LoadProgram(temporaryDirectory / "noise_probe.comp");
+    const std::size_t noiseCount = mesh.VertexCount() * 9;
+    const GLuint noiseResult = compute.Scratch(noiseCount, 7);
+    const auto evaluateNoise = [&](std::uint32_t seed) {
+        glProgramUniform1ui(noiseProgram, glGetUniformLocation(noiseProgram, "uVertexCount"),
+                            static_cast<GLuint>(mesh.VertexCount()));
+        glProgramUniform1ui(noiseProgram, glGetUniformLocation(noiseProgram, "uNoiseSeed"), seed);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, noiseResult);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, mesh.Positions());
+        compute.Dispatch1D(noiseProgram, mesh.VertexCount());
+        return compute.Readback(noiseResult, noiseCount);
+    };
+    const auto noiseValues = evaluateNoise(42);
+    for (std::size_t i = 0; i < noiseValues.size(); ++i) {
+        const bool warped = i % 9 >= 7;
+        check(std::isfinite(noiseValues[i]) && (warped || std::abs(noiseValues[i]) <= 1.0F + 1.0e-5F),
+              "GLSL noise library returned a non-finite or out-of-range value.");
     }
-
-    scripted.SetGpuScript(
-        "return fbm(x, y, z, param_scale, 2.0, 0.5, 4) + "
-        "valuefbm(x, y, z, 2.0, 2.0, 0.5, 3) + "
-        "billow(x, y, z, 1.0, 2.0, 0.5, 2) + "
-        "ridged(x, y, z, 1.0, 2.0, 0.5, 2) + valuenoise(x, y, z) + simplex(x, y, z);");
-    std::fill(gpuScriptResult.begin(), gpuScriptResult.end(), 0.0F);
-    scripted.ApplyGpu(compute, *snapshot, {0.0, 0.0, 1.0}, gpuScriptResult,
-                      scriptBrush, 0.0);
-    check(std::all_of(gpuScriptResult.begin(), gpuScriptResult.end(),
-                      [](float value) { return std::isfinite(value); }),
-          "GLSL noise functions returned non-finite results.");
-    scripted.SetGpuScript(
-        "return spectral(x,y,z,4.0,2.0,16.0) + "
-        "warp_x(x,y,z,4.0,1.25,2.0,0.5,3) + "
-        "warp_y(x,y,z,4.0,1.25,2.0,0.5,3) + "
-        "warp_z(x,y,z,4.0,1.25,2.0,0.5,3);");
-    std::fill(gpuScriptResult.begin(), gpuScriptResult.end(), 0.0F);
-    scripted.ApplyGpu(compute, *snapshot, {0.0, 0.0, 1.0}, gpuScriptResult,
-                      scriptBrush, 0.0);
-    check(std::all_of(gpuScriptResult.begin(), gpuScriptResult.end(),
-                      [](float value) { return std::isfinite(value); }),
-          "GLSL spectral or domain-warp functions returned non-finite results.");
+    check(std::any_of(noiseValues.begin(), noiseValues.end(), [](float value) { return value != 0.0F; }),
+          "GLSL noise library returned only zeros.");
+    check(evaluateNoise(42) == noiseValues, "GLSL noise was not deterministic for a seed.");
+    check(evaluateNoise(7) != noiseValues, "GLSL noise ignored the seed.");
+    std::ofstream(temporaryDirectory / "bad_include.comp") << "#version 450 core\n#include noise.glsl\n";
+    expectFailure([&] { compute.LoadProgram(temporaryDirectory / "bad_include.comp"); });
+    std::ofstream(temporaryDirectory / "missing_include.comp")
+        << "#version 450 core\n#include \"missing.glsl\"\n";
+    expectFailure([&] { compute.LoadProgram(temporaryDirectory / "missing_include.comp"); });
 
     const auto brushLibrary = BrushScriptLibrary::Scan(OSWALD_BRUSH_SCRIPT_DIR);
     check(brushLibrary.errors.empty() && brushLibrary.entries.size() == 10,
           "Every shipped brush must load successfully.");
-    for (const auto& entry : brushLibrary.entries) {
-        check(entry.file.gpuScript.has_value(),
-              ("Brush has no gpu_script: " + entry.file.name).c_str());
-        ScriptedBrushTool brush(entry.file.name);
-        brush.SetScript(entry.file.script, entry.file.parameters);
-        brush.SetGpuScript(entry.file.gpuScript);
-        brush.GetSettings().application = entry.file.application;
-        brush.GetSettings().output = entry.file.output.value_or(
-            ScriptedBrushSettings::Output::Normalized);
-        brush.GetSettings().rangeBetween = -1000.0F;
-        brush.GetSettings().rangeAnd = 1000.0F;
-        auto parameters = brush.GetParameters();
-        for (std::size_t i = 0; i < parameters.size(); ++i) {
-            if (entry.file.name == "Gaussian Blur" && parameters[i].name == "Range") {
-                brush.SetParameterValue(i, 5000.0);
-            } else if (entry.file.name == "Gaussian Blur" &&
-                       parameters[i].name == "Sigma") {
-                brush.SetParameterValue(i, 2000.0);
-            }
-        }
-        std::vector<float> cpuValues(snapshot->GetVertices().size());
-        for (std::size_t i = 0; i < cpuValues.size(); ++i) {
-            cpuValues[i] = static_cast<float>(static_cast<int>(i % 37) - 18) * 100.0F;
-        }
-        std::vector<float> gpuValues = cpuValues;
-        brush.Apply(*snapshot, {0.0, 0.0, 1.0}, cpuValues, scriptBrush, 1.0);
-        brush.ApplyGpu(compute, *snapshot, {0.0, 0.0, 1.0}, gpuValues,
-                       scriptBrush, 1.0);
-        check(gpuValues.size() == snapshot->GetVertices().size() &&
-              std::all_of(gpuValues.begin(), gpuValues.end(),
-                          [](float value) { return std::isfinite(value); }),
-              ("GPU brush body failed: " + entry.file.name).c_str());
-        if (entry.file.application != BrushApplication::Noise ||
-            entry.file.name == "Gaussian Blur") {
-            for (std::size_t i = 0; i < cpuValues.size(); ++i) {
-                check(std::abs(cpuValues[i] - gpuValues[i]) <= 0.1F,
-                      ("GPU brush body differed from CPU script: " + entry.file.name).c_str());
-            }
-        }
-    }
 
     std::vector<std::uint32_t> offsets(mesh.VertexCount() + 1);
     std::vector<std::uint32_t> neighbors(mesh.DirectedEdgeCount());
@@ -497,30 +454,6 @@ void testComputeInfrastructure(const std::filesystem::path& shaderDirectory,
     check(std::all_of(invertedInactive.begin(), invertedInactive.end(),
                       [](float value) { return value == 1.0F; }),
           "GPU invert did not select all sites when no selection was active.");
-    SelectionSettings radiusSettings;
-    radiusSettings.radius = 1400.0;
-    radiusSettings.falloffPercent = 30.0;
-    std::vector<float> expectedRadiusWeights(elevations.size(), 0.1F);
-    auto actualRadiusWeights = expectedRadiusWeights;
-    RadiusSelectionTool radiusTool;
-    radiusTool.Apply(*terrain, {1.0, 0.0, 0.0}, expectedRadiusWeights, radiusSettings);
-    actualRadiusWeights = compute.ApplyRadiusSelection(
-        terrain, actualRadiusWeights, {1.0, 0.0, 0.0}, radiusSettings.radius,
-        radiusSettings.falloffPercent, terrain->GetOptions().planetRadius, shaderDirectory);
-    for (std::size_t i = 0; i < actualRadiusWeights.size(); ++i) {
-        check(std::abs(actualRadiusWeights[i] - expectedRadiusWeights[i]) <= 1e-3F,
-              "GPU radius selection exceeded the 1e-3 tolerance.");
-    }
-    radiusSettings.falloffPercent = 0.0;
-    std::vector<float> hardRadiusExpected(elevations.size(), 0.0F);
-    std::vector<float> hardRadiusActual(elevations.size(), 0.0F);
-    radiusTool.Apply(*terrain, {1.0, 0.0, 0.0}, hardRadiusExpected, radiusSettings);
-    hardRadiusActual = compute.ApplyRadiusSelection(
-        terrain, hardRadiusActual, {1.0, 0.0, 0.0}, radiusSettings.radius,
-        radiusSettings.falloffPercent, terrain->GetOptions().planetRadius, shaderDirectory);
-    check(hardRadiusActual == hardRadiusExpected,
-          "GPU radius selection with no falloff included points outside its radius.");
-
     const std::array polygon{
         glm::dvec3(1.0, -0.4, -0.4), glm::dvec3(1.0, 0.4, -0.4),
         glm::dvec3(1.0, 0.4, 0.4), glm::dvec3(1.0, -0.4, 0.4)};
@@ -841,6 +774,41 @@ void testGpu() {
             }
         }
     }
+
+    // Wire weights are rebuilt lazily, so selection changes made while the wireframe is
+    // hidden must still appear when it is next drawn.
+    renderer.SetWireframeColors(glm::vec3(1.0F, 0.0F, 0.0F), glm::vec3(0.0F, 0.0F, 1.0F));
+    const auto countWireColor = [&](bool red) {
+        std::vector<unsigned char> rgb(static_cast<std::size_t>(width) * height * 3);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
+        int count = 0;
+        for (std::size_t i = 0; i < rgb.size(); i += 3) {
+            const auto r = rgb[i], g = rgb[i + 1], b = rgb[i + 2];
+            count += (red ? r > 200 && g < 60 && b < 60 : b > 200 && r < 60 && g < 60) ? 1 : 0;
+        }
+        return count;
+    };
+    const auto wireColorGain = [&](float weight, bool red) {
+        for (auto& vertex : selectionVertices) {
+            vertex.selectionWeight = weight;
+        }
+        renderer.UpdateSelection(selectionVertices, true);
+        clear();
+        renderer.Draw(width, height);
+        const int without = countWireColor(red);
+        renderer.SetWireframeEnabled(true);
+        clear();
+        renderer.Draw(width, height);
+        const int with = countWireColor(red);
+        renderer.SetWireframeEnabled(false);
+        return with - without;
+    };
+    check(wireColorGain(1.0F, true) > 50 && wireColorGain(1.0F, false) < 10,
+          "Wireframe ignored a fully weighted selection made while it was hidden.");
+    check(wireColorGain(0.0F, false) > 50 && wireColorGain(0.0F, true) < 10,
+          "Wireframe kept stale weights after a selection change made while it was hidden.");
+    renderer.SetWireframeColors(glm::vec3(1.0F, 1.0F, 0.0F), glm::vec3(0.5F, 0.5F, 0.0F));
 
     grid.SetSelectionWeights(std::vector<float>(selectionVertices.size(), 0.0F), true);
     renderer.UploadGrid(*grid.GetSnapshot());

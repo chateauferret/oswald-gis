@@ -1,4 +1,5 @@
 #include "UIManager.hpp"
+#include "LatencyProfile.hpp"
 #include "ProjectFile.hpp"
 
 #include <imgui.h>
@@ -541,7 +542,6 @@ void UIManager::RescanScriptLibrary() {
             }
             auto tool = std::make_unique<ScriptedBrushTool>(entry.file.name);
             tool->SetScript(entry.file.script, entry.file.parameters);
-            tool->SetGpuScript(entry.file.gpuScript);
             tool->GetSettings().output = entry.file.output.value_or(ScriptedBrushSettings::Output::Normalized);
             tool->GetSettings().application = entry.file.application;
             tool->GetSettings().continuous = entry.file.continuous;
@@ -564,8 +564,6 @@ void UIManager::LoadScriptIntoEditor(const BrushScriptFile& file) {
     scriptName_ = file.name;
     scriptDescription_ = file.description;
     scriptDraft_ = file.script;
-    gpuScriptDraft_ = file.gpuScript.value_or("");
-    ++gpuScriptEditorRevision_;
     scriptApplication_ = file.application;
     scriptContinuous_ = file.continuous;
     scriptParameters_ = file.parameters;
@@ -586,7 +584,6 @@ void UIManager::LoadScriptIntoEditor(const BrushScriptFile& file) {
     // using the last compiled script.
     try {
         scriptedTool_->SetScript(file.script, scriptParameters_, scriptParameterValues_);
-        scriptedTool_->SetGpuScript(file.gpuScript);
         scriptedTool_->GetSettings().application = scriptApplication_;
         scriptedTool_->GetSettings().continuous = scriptContinuous_;
         scriptParametersInstalled_ = true;
@@ -603,14 +600,8 @@ BrushScriptFile UIManager::CurrentScriptFile() const {
     if (scriptedTool_ != nullptr) {
         output = scriptedTool_->GetSettings().output;
     }
-    std::optional<std::string> gpuScript;
-    if (gpuScriptDraft_ && !gpuScriptDraft_->empty()) {
-        gpuScript = *gpuScriptDraft_;
-    } else if (!gpuScriptDraft_ && scriptedTool_ != nullptr) {
-        gpuScript = scriptedTool_->GetGpuScript();
-    }
     return {scriptName_, scriptDescription_, std::move(script), output, scriptParameters_,
-            scriptApplication_, scriptContinuous_, std::move(gpuScript)};
+            scriptApplication_, scriptContinuous_};
 }
 
 void UIManager::SaveScriptToLibrary(const std::filesystem::path& path) {
@@ -885,35 +876,15 @@ void UIManager::RenderScriptEditor(ScriptedBrushTool& tool) {
     if (!scriptDraft_) {
         scriptDraft_ = compiled;
     }
-    if (!gpuScriptDraft_) {
-        gpuScriptDraft_ = tool.GetGpuScript().value_or("");
-    }
     ImGui::TextUnformatted("Script");
     ImGui::InputTextMultiline("##BrushScript", &*scriptDraft_,
                               ImVec2(-1.0F, ImGui::GetTextLineHeight() * 10.0F),
                               ImGuiInputTextFlags_AllowTabInput);
-    ImGui::TextUnformatted("GPU GLSL body (optional; returns a float)");
-    ImGui::TextWrapped(
-        "Use x/y/z, lat/lon, elevation, weight, distance, radius, lower/upper, elapsed, rate, "
-        "and param_<name>. Choice parameters are zero-based indices. The GPU shader compiles "
-        "on first use.");
-    ImGui::PushID(gpuScriptEditorRevision_);
-    ImGui::InputTextMultiline("##BrushGpuScript", &*gpuScriptDraft_,
-                              ImVec2(-1.0F, ImGui::GetTextLineHeight() * 8.0F),
-                              ImGuiInputTextFlags_AllowTabInput);
-    ImGui::PopID();
-    const auto installedGpuScript = tool.GetGpuScript().value_or("");
-    const bool modified = *scriptDraft_ != compiled || !matchingParameters ||
-                          *gpuScriptDraft_ != installedGpuScript;
+    const bool modified = *scriptDraft_ != compiled || !matchingParameters;
     ImGui::BeginDisabled(!modified);
     if (ImGui::Button("Compile")) {
         try {
-            if (!gpuScriptDraft_->empty() && gpuScriptDraft_->size() > 64 * 1024) {
-                throw std::invalid_argument("GPU brush body cannot exceed 64 KiB.");
-            }
             tool.SetScript(*scriptDraft_, scriptParameters_, scriptParameterValues_);
-            tool.SetGpuScript(gpuScriptDraft_->empty() ? std::nullopt :
-                              std::optional<std::string>(*gpuScriptDraft_));
             tool.GetSettings().application = scriptApplication_;
             tool.GetSettings().continuous = scriptContinuous_;
             scriptParametersInstalled_ = true;
@@ -928,7 +899,6 @@ void UIManager::RenderScriptEditor(ScriptedBrushTool& tool) {
     ImGui::SameLine();
     if (ImGui::Button("Revert")) {
         scriptDraft_ = compiled;
-        gpuScriptDraft_ = installedGpuScript;
         scriptParameters_ = tool.GetParameters();
         scriptParameterValues_ = tool.GetParameterValues();
         scriptApplication_ = tool.GetSettings().application;
@@ -941,7 +911,6 @@ void UIManager::RenderScriptEditor(ScriptedBrushTool& tool) {
     ImGui::SameLine();
     if (ImGui::Button("Default")) {
         scriptDraft_ = std::string(ScriptedBrushTool::DefaultScript);
-        gpuScriptDraft_->clear();
     }
     if (modified) {
         ImGui::TextColored(ImVec4(1.0F, 0.72F, 0.32F, 1.0F),
@@ -994,20 +963,7 @@ void UIManager::FillSelection(SphericalGrid& grid, GlobeRenderer& renderer) {
         auto settings = brushTools_.GetSettings();
         settings.coverage = BrushCoverage::Selection;
         const auto& tool = brushTools_.GetSelectedTool();
-        if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-            if (const auto* scripted = dynamic_cast<const ScriptedBrushTool*>(&tool);
-                scripted != nullptr && scripted->HasGpuScript()) {
-                if (!computeContext_) {
-                    computeContext_ = std::make_unique<ComputeContext>();
-                }
-                scripted->ApplyGpu(*computeContext_, *snapshot,
-                                   {0.0, 0.0, 1.0}, after, settings, 1.0);
-            } else {
-                tool.Apply(*snapshot, {0.0, 0.0, 1.0}, after, settings, 1.0);
-            }
-        } else {
-            tool.Apply(*snapshot, {0.0, 0.0, 1.0}, after, settings, 1.0);
-        }
+        tool.Apply(*snapshot, {0.0, 0.0, 1.0}, after, settings, 1.0);
         if (before != after) {
             undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
                 grid, renderer, std::move(before), std::move(after)));
@@ -1058,9 +1014,9 @@ void UIManager::RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
             }
         }
         float radius = static_cast<float>(settings.radius);
-        const float maximumRadius = settings.distanceUnit == BrushDistanceUnit::Kilometres
-                                        ? 20020.0F : 12500.0F;
-        ImGui::DragFloat("Outer radius", &radius, 10.0F, 0.1F,
+        const auto maximumRadius =
+            static_cast<float>(MaximumBrushRadius(settings.distanceUnit));
+        ImGui::DragFloat("Outer radius", &radius, 1.0F, 0.1F,
                          maximumRadius, "%.1f", ImGuiSliderFlags_AlwaysClamp);
         radius = clipUiValue(radius, 0.1F, maximumRadius, 500.0F);
         settings.radius = radius;
@@ -1193,14 +1149,13 @@ void UIManager::RenderSelectionPanel() {
                 }
             }
             float radius = static_cast<float>(selectionSettings_.radius);
-            const float maximumRadius = selectionSettings_.distanceUnit ==
-                                                BrushDistanceUnit::Kilometres
-                                            ? 20020.0F : 12500.0F;
-            if (ImGui::DragFloat("Outer radius", &radius, 10.0F, 0.1F,
-                                 maximumRadius, "%.1f")) {
-                selectionSettings_.radius = std::clamp(static_cast<double>(radius), 0.1,
-                                                        static_cast<double>(maximumRadius));
-            }
+            const auto maximumRadius =
+                static_cast<float>(MaximumBrushRadius(selectionSettings_.distanceUnit));
+            ImGui::DragFloat("Outer radius", &radius, 1.0F, 0.1F,
+                             maximumRadius, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+            radius = clipUiValue(radius, 0.1F, maximumRadius, 500.0F);
+            selectionSettings_.radius = radius;
+            showRangeTooltip(0.1F, maximumRadius);
             float falloff = static_cast<float>(selectionSettings_.falloffPercent);
             if (ImGui::SliderFloat("Falloff (%)", &falloff, 0.0F, 100.0F, "%.0f%%")) {
                 selectionSettings_.falloffPercent = falloff;
@@ -2229,7 +2184,10 @@ void UIManager::ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
 
     std::optional<glm::dvec3> cursorCenter;
     if (brushTools_.IsActive() && !captured) {
-        cursorCenter = pickView(io.MousePos, io.DisplaySize, mvp, projection);
+        {
+            const LatencyProfileScope timing(LatencyStage::BrushPick);
+            cursorCenter = pickView(io.MousePos, io.DisplaySize, mvp, projection);
+        }
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && cursorCenter) {
             Stroke stroke;
             const auto snapshot = grid.GetSnapshot();
@@ -2244,29 +2202,16 @@ void UIManager::ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
 
     if (stroke_ && brushTools_.IsActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
         !captured && cursorCenter) {
+        latencyProfileSynchronize(LatencyStage::SyncPrior);
         const auto snapshot = grid.GetSnapshot();
         const auto& tool = brushTools_.GetSelectedTool();
         std::vector<std::size_t> changed;
         // Tools leave their output untouched when Apply throws, so a failed dab is skipped.
         const auto applyTool = [&](std::vector<float>& values) {
+            const LatencyProfileScope timing(LatencyStage::BrushApply);
             try {
-                std::vector<std::size_t> result;
-                if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-                    if (const auto* scripted = dynamic_cast<const ScriptedBrushTool*>(&tool);
-                        scripted != nullptr && scripted->HasGpuScript()) {
-                        if (!computeContext_) {
-                            computeContext_ = std::make_unique<ComputeContext>();
-                        }
-                        result = scripted->ApplyGpu(*computeContext_, *snapshot,
-                            *cursorCenter, values, brushTools_.GetSettings(), io.DeltaTime);
-                    } else {
-                        result = tool.Apply(*snapshot, *cursorCenter, values,
-                            brushTools_.GetSettings(), io.DeltaTime);
-                    }
-                } else {
-                    result = tool.Apply(*snapshot, *cursorCenter, values,
-                        brushTools_.GetSettings(), io.DeltaTime);
-                }
+                auto result = tool.Apply(*snapshot, *cursorCenter, values,
+                    brushTools_.GetSettings(), io.DeltaTime);
                 brushError_.clear();
                 return result;
             } catch (const std::exception& error) {
@@ -2293,7 +2238,9 @@ void UIManager::ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
                 stroke_->scratch[index] = original;
             }
         }
+        latencyProfileCount(LatencyCounter::BrushChanged, changed.size());
         if (!changed.empty()) {
+            const LatencyProfileScope timing(LatencyStage::BrushUpload);
             renderer.UpdateLayerElevations(grid.GetElevationLayer(), stroke_->working, changed);
         }
     }
@@ -2304,10 +2251,16 @@ void UIManager::ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
         const double outerRadius = settings.radius;
         const double innerRadius = outerRadius * (1.0 - settings.falloffPercent / 100.0);
         constexpr ImU32 white = IM_COL32(255, 255, 255, 230);
-        drawBrushRing(*cursorCenter, outerRadius, planetRadius, modelMatrix, mvp,
-                      io.DisplaySize, white, projection, mapCenterLongitude);
-        drawBrushRing(*cursorCenter, innerRadius, planetRadius, modelMatrix, mvp,
-                      io.DisplaySize, white, projection, mapCenterLongitude);
+        {
+            const LatencyProfileScope timing(LatencyStage::RingOuter);
+            drawBrushRing(*cursorCenter, outerRadius, planetRadius, modelMatrix, mvp,
+                          io.DisplaySize, white, projection, mapCenterLongitude);
+        }
+        {
+            const LatencyProfileScope timing(LatencyStage::RingInner);
+            drawBrushRing(*cursorCenter, innerRadius, planetRadius, modelMatrix, mvp,
+                          io.DisplaySize, white, projection, mapCenterLongitude);
+        }
     }
 }
 
@@ -2335,7 +2288,10 @@ void UIManager::ProcessSelectionInput(SphericalGrid& grid, GlobeRenderer& render
 
     std::optional<glm::dvec3> cursorCenter;
     if (radiusMode || polygonMode) {
-        cursorCenter = pickView(io.MousePos, io.DisplaySize, mvp, projection);
+        {
+            const LatencyProfileScope timing(LatencyStage::SelectionPick);
+            cursorCenter = pickView(io.MousePos, io.DisplaySize, mvp, projection);
+        }
         if (!captured && isInsideViewport(io.MousePos, io.DisplaySize) &&
             ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !cursorCenter) {
             if (io.KeyShift) {
@@ -2373,33 +2329,24 @@ void UIManager::ProcessSelectionInput(SphericalGrid& grid, GlobeRenderer& render
 
     if (radiusMode && selectionStroke_ && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
         !captured && cursorCenter) {
+        latencyProfileSynchronize(LatencyStage::SyncPrior);
         const auto snapshot = grid.GetSnapshot();
         std::vector<std::size_t> changed;
-        if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-            if (!computeContext_) {
-                computeContext_ = std::make_unique<ComputeContext>();
-            }
-            const auto shaderDirectory =
-                colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
-            const auto updated = computeContext_->ApplyRadiusSelection(
-                snapshot, selectionStroke_->working, *cursorCenter, selectionSettings_.radius,
-                selectionSettings_.falloffPercent,
-                PlanetRadiusInUnit(*snapshot, selectionSettings_.distanceUnit), shaderDirectory);
-            for (std::size_t i = 0; i < updated.size(); ++i) {
-                if (updated[i] > selectionStroke_->working[i]) {
-                    selectionStroke_->working[i] = updated[i];
-                    changed.push_back(i);
-                }
-            }
-        } else {
+        {
+            const LatencyProfileScope timing(LatencyStage::SelectionApply);
             changed = radiusSelectionTool_.Apply(
                 *snapshot, *cursorCenter, selectionStroke_->working, selectionSettings_);
         }
+        latencyProfileCount(LatencyCounter::SelectionChanged, changed.size());
         if (!changed.empty()) {
-            for (std::size_t i = 0; i < selectionStroke_->working.size(); ++i) {
-                selectionStroke_->renderVertices[i].selectionWeight =
-                    selectionStroke_->working[i];
+            {
+                const LatencyProfileScope timing(LatencyStage::SelectionVertices);
+                for (std::size_t i = 0; i < selectionStroke_->working.size(); ++i) {
+                    selectionStroke_->renderVertices[i].selectionWeight =
+                        selectionStroke_->working[i];
+                }
             }
+            const LatencyProfileScope timing(LatencyStage::SelectionUpload);
             renderer.UpdateSelection(selectionStroke_->renderVertices, true);
         }
     }
@@ -2433,10 +2380,16 @@ void UIManager::ProcessSelectionInput(SphericalGrid& grid, GlobeRenderer& render
         const double innerRadius = outerRadius *
                                    (1.0 - selectionSettings_.falloffPercent / 100.0);
         constexpr ImU32 selectionRing = IM_COL32(255, 190, 40, 240);
-        drawBrushRing(*cursorCenter, outerRadius, planetRadius, modelMatrix, mvp,
-                      io.DisplaySize, selectionRing, projection, mapCenterLongitude);
-        drawBrushRing(*cursorCenter, innerRadius, planetRadius, modelMatrix, mvp,
-                      io.DisplaySize, selectionRing, projection, mapCenterLongitude);
+        {
+            const LatencyProfileScope timing(LatencyStage::RingOuter);
+            drawBrushRing(*cursorCenter, outerRadius, planetRadius, modelMatrix, mvp,
+                          io.DisplaySize, selectionRing, projection, mapCenterLongitude);
+        }
+        {
+            const LatencyProfileScope timing(LatencyStage::RingInner);
+            drawBrushRing(*cursorCenter, innerRadius, planetRadius, modelMatrix, mvp,
+                          io.DisplaySize, selectionRing, projection, mapCenterLongitude);
+        }
     }
 
     if (polygonMode && !polygonPoints_.empty()) {
@@ -3452,7 +3405,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         if (ImGui::Combo("Compute backend", &computeBackend, "Auto\0CPU\0GPU\0")) {
             pendingComputeBackend_ = static_cast<ComputeBackendPreference>(computeBackend);
         }
-        ImGui::TextWrapped("GPU runs the G2 filters and selection operations; other terrain operations remain on the CPU.");
+        ImGui::TextWrapped("GPU runs the G2 filters, histograms, and value/polygon selection; brushes and radius selection always run on the CPU.");
         int relaxation = static_cast<int>(options_.relaxationIterations);
         if (ImGui::SliderInt("Relaxation Passes (Lloyd)", &relaxation, 0, 20)) {
             options_.relaxationIterations = static_cast<std::uint32_t>(relaxation);
@@ -3572,22 +3525,30 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         isInsideViewport(io.MousePos, io.DisplaySize)) {
         const auto projection = camera_ == nullptr ? ViewProjection::Orthographic
                                : camera_->GetProjection();
-        const auto point = inspectHoverPoint(io.MousePos, io.DisplaySize, modelMatrix, zoom,
-                             projection);
+        const auto point = [&] {
+            const LatencyProfileScope timing(LatencyStage::HoverPick);
+            return inspectHoverPoint(io.MousePos, io.DisplaySize, modelMatrix, zoom, projection);
+        }();
         if (point) {
             const auto normalized = glm::normalize(*point);
             const double latitude = glm::degrees(std::atan2(normalized.z,
                 std::sqrt(normalized.x * normalized.x + normalized.y * normalized.y)));
             const double longitude = glm::degrees(std::atan2(normalized.y, normalized.x));
             const auto snapshot = grid.GetSnapshot();
-            const auto nearestIndex = snapshot->FindNearest(normalized);
+            const auto nearestIndex = [&] {
+                const LatencyProfileScope timing(LatencyStage::HoverNearest);
+                return snapshot->FindNearest(normalized);
+            }();
             const double elevation = grid.GetActiveCompositedElevation(nearestIndex,
                 stroke_ ? std::span<const float>(stroke_->working) : std::span<const float>{});
             const double feet = elevation * 3.28083989501312;
-            const std::string label = "Lat " + std::to_string(latitude) + "° / Lon " +
+            const std::string label = [&] {
+                const LatencyProfileScope timing(LatencyStage::HoverFormat);
+                return "Lat " + std::to_string(latitude) + "° / Lon " +
                                      std::to_string(longitude) + "°\nElev " +
                                      std::to_string(elevation) + " m / " +
                                      std::to_string(feet) + " ft";
+            }();
             ImGui::SetNextWindowPos(ImVec2(std::min(io.MousePos.x + 18.0F, io.DisplaySize.x - 260.0F),
                                            std::min(io.MousePos.y + 18.0F, io.DisplaySize.y - 80.0F)),
                                     ImGuiCond_Always);

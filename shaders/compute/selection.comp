@@ -11,8 +11,6 @@ uniform uint uVertexCount;
 uniform int uOperation;
 uniform int uHasSelection;
 uniform vec3 uBounds;
-uniform vec3 uCenter;
-uniform vec3 uRadius;
 uniform uint uPolygonCount;
 uniform float uReferenceWinding;
 
@@ -44,16 +42,6 @@ void main() {
         result[vertex] = 0.0;
     } else if (uOperation == 2) {
         result[vertex] = uHasSelection != 0 ? 1.0 - currentWeights[vertex] : 1.0;
-    } else if (uOperation == 3) {
-        vec3 point = normalize(positions[vertex].xyz);
-        float angle = atan(length(cross(uCenter, point)), dot(uCenter, point));
-        float distance = angle * uRadius.z;
-        float innerRadius = uRadius.x * (1.0 - uRadius.y / 100.0);
-        float weight = distance > uRadius.x ? 0.0 : 1.0;
-        if (distance <= uRadius.x && innerRadius < uRadius.x && distance > innerRadius) {
-            weight = clamp((uRadius.x - distance) / (uRadius.x - innerRadius), 0.0, 1.0);
-        }
-        result[vertex] = max(currentWeights[vertex], weight);
     } else if (uOperation == 4) {
         result[vertex] = polygonContains(normalize(positions[vertex].xyz)) ? 1.0 : 0.0;
     } else {

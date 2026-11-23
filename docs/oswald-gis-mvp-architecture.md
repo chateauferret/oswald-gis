@@ -129,8 +129,7 @@ The software is structured strictly around a Model-View-Controller design patter
   * The UI catches the error and shows it in the brush panel.
   * `gaussian(range, sigma, unit)` samples a Gaussian-weighted spherical neighbourhood from immutable pre-dab values; unit 0 means kilometres and 1 means miles. Invalid arguments fail the dab without partial writes.
   * Noise callbacks (`simplex`, `valuenoise`, `fbm`, `billow`, `valuefbm`, `ridged`, and `spectral`) are C++ functions shared with native CPU noise tools. `warp_x`, `warp_y`, and `warp_z` expose the same seeded domain-warp function used by native brushes. They remain exprtk callbacks on the CPU when GPU compute is selected, so script source and results do not depend on the compute-backend preference.
-  * Brush TOML files may add a multiline `gpu_script` GLSL body containing statements and a `return` expression. The generated compute shader exposes `x`, `y`, `z`, `lat`, `lon`, `elevation`, `weight`, `distance`, `radius`, `lower`, `upper`, `elapsed`, `rate`, plus numeric `param_<name>` values; choice values are zero-based indices. `x`, `y`, and `z` include configured brush domain warping. `simplex`, `valuenoise`, `fbm`, `billow`, `valuefbm`, `ridged`, `spectral`, and `warp_x/y/z` GLSL helpers are available. When GPU is selected, this body runs instead of exprtk; otherwise the exprtk script is unchanged and remains the CPU fallback. GPU helper noise is not bit-identical to FastNoise2. GPU bodies are trusted GLSL and should use bounded loops.
-  * All bundled brushes define `gpu_script`. The current GPU `gaussian()` helper checks every terrain vertex for every affected vertex, so its work grows as O(affected vertices × terrain vertices); a spatial index is needed for large grids.
+  * Brushes always run on the CPU through exprtk, whatever the compute backend preference. A legacy `gpu_script` key is ignored. The GLSL noise functions are kept in `shaders/compute/noise.glsl` for possible GPU grid fills; compute shaders loaded from a file can `#include "noise.glsl"`.
   * `UIManager` builds the registry from library scripts and retains a separate `Custom` instance (formerly Scripted Brush). Native brush classes remain reference implementations for tests, not automatically registered Brushes entries. `oswald_model` remains independent of exprtk.
   * Only Custom exposes the draft editor, Compile/Revert/Default, library Load/Save, and Import/Export. Library tools expose generated parameters without the editor. A failed compile keeps the previous script and parameters active; Revert restores them.
 * **Brush script files (`BrushScriptFile`, `BrushScriptLibrary`)**: Scripts are saved as TOML files with root keys `name`, `description`, `output`, `script`, optional `application` and boolean `continuous`, followed by optional `[[parameter]]` tables, as in [assets/brushes/fbm.toml](../assets/brushes/fbm.toml). Root keys must precede the parameter tables.
@@ -367,10 +366,12 @@ glVertexArrayElementBuffer(vao, ebo);
 
 ### 7.2 GLSL Shading Pipeline
 
-The maintained GLSL 450 core globe pipeline is
-[globe.vert](../shaders/globe.vert), [globe.geom](../shaders/globe.geom), and
-[globe.frag](../shaders/globe.frag). The geometry stage handles projection-specific
-triangle output, including equirectangular seam wrapping. The separate
+The GLSL 450 core orthographic globe pipeline uses
+[globe_vertex_only.vert](../shaders/globe_vertex_only.vert) and
+[globe.frag](../shaders/globe.frag). Equirectangular projection instead uses
+[globe.vert](../shaders/globe.vert), [globe.geom](../shaders/globe.geom),
+and the same fragment shader; its geometry stage handles seam wrapping.
+The separate
 [elevation.comp](../shaders/elevation.comp) shader composes visible layers;
 `wire.vert`/`wire.geom`/`wire.frag` render the optional wireframe.
 
@@ -488,7 +489,9 @@ Dear ImGui provides the main application interface overlay.
 
 The main menu also includes `Select -> Radius Selection`, `Polygon Selection`,
 `Clear Selection`, and `Invert Selection`. Radius selection has outer-radius
-and feather controls. Polygon selection accepts globe clicks and finishes on
+and feather controls. Brush and radius-selection outer radii are capped at
+500 km (about 310.7 miles) in their panels, because interactive brushes are for
+local edits; large areas are filled by other means. Polygon selection accepts globe clicks and finishes on
 a double-click or Enter; Escape cancels it.
 With either Select tool active, an unshifted left-click on empty viewport space
 outside the globe clears selection and any unfinished polygon. UI-captured

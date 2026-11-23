@@ -1,4 +1,5 @@
 #include "GlobeRenderer.hpp"
+#include "LatencyProfile.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -148,50 +149,38 @@ GlobeRenderer::Resources::~Resources() {
     glDeleteBuffers(1, &indexBuffer);
     glDeleteTextures(1, &colorTexture);
     glDeleteTextures(1, &selectionColorTexture);
-    if (program != 0) {
-        glDeleteProgram(program);
-    }
+    if (globeProgram != 0) glDeleteProgram(globeProgram);
+    if (mapProgram != 0) glDeleteProgram(mapProgram);
 }
 
-GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory) {
+GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
+                             GlobeShader globeShader) {
     if (!GLAD_GL_VERSION_4_5) {
         throw std::runtime_error("Globe rendering requires OpenGL 4.5.");
     }
-    Shader vertex(GL_VERTEX_SHADER);
-    Shader geometry(GL_GEOMETRY_SHADER);
-    Shader fragment(GL_FRAGMENT_SHADER);
-    compileShader(vertex, shaderDirectory / "globe.vert");
-    compileShader(geometry, shaderDirectory / "globe.geom");
-    compileShader(fragment, shaderDirectory / "globe.frag");
-    resources_.program = glCreateProgram();
-    glAttachShader(resources_.program, vertex.id);
-    glAttachShader(resources_.program, geometry.id);
-    glAttachShader(resources_.program, fragment.id);
-    glLinkProgram(resources_.program);
-    GLint linked = GL_FALSE;
-    glGetProgramiv(resources_.program, GL_LINK_STATUS, &linked);
-    if (linked != GL_TRUE) {
-        GLint length = 0;
-        glGetProgramiv(resources_.program, GL_INFO_LOG_LENGTH, &length);
-        std::string log(static_cast<std::size_t>(std::max(length, 1)), '\0');
-        glGetProgramInfoLog(resources_.program, length, nullptr, log.data());
-        throw std::runtime_error("Globe shader linking failed:\n" + log);
-    }
-    glDetachShader(resources_.program, vertex.id);
-    glDetachShader(resources_.program, geometry.id);
-    glDetachShader(resources_.program, fragment.id);
-    matrixLocation_ = uniform(resources_.program, "uModelViewProjection");
-    viewDirectionLocation_ = uniform(resources_.program, "uViewDirectionObject");
-    graticuleSpacingLocation_ = uniform(resources_.program, "uGraticuleSpacing");
-    graticuleColorLocation_ = uniform(resources_.program, "uGraticuleColor");
-    highlightedGraticuleColorLocation_ =
-        uniform(resources_.program, "uHighlightedGraticuleColor");
-    selectionActiveLocation_ = uniform(resources_.program, "uSelectionActive");
-    graticuleEnabledLocation_ = uniform(resources_.program, "uGraticuleEnabled");
-    equirectangularLocation_ = uniform(resources_.program, "uEquirectangular");
-    glProgramUniform1i(resources_.program, uniform(resources_.program, "uColorLut"), 1);
-    glProgramUniform1i(resources_.program,
-                       uniform(resources_.program, "uSelectionColorLut"), 2);
+    resources_.mapProgram = linkProgram(shaderDirectory / "globe.vert",
+                                        shaderDirectory / "globe.frag",
+                                        shaderDirectory / "globe.geom");
+    resources_.globeProgram = globeShader == GlobeShader::GeometryReference
+        ? linkProgram(shaderDirectory / "globe.vert", shaderDirectory / "globe.frag",
+                      shaderDirectory / "globe.geom")
+        : linkProgram(shaderDirectory / "globe_vertex_only.vert", shaderDirectory / "globe.frag");
+    const auto initUniforms = [](GLuint program) {
+        GlobeUniforms locations{
+            uniform(program, "uModelViewProjection"),
+            uniform(program, "uViewDirectionObject"),
+            uniform(program, "uGraticuleSpacing"),
+            uniform(program, "uGraticuleColor"),
+            uniform(program, "uHighlightedGraticuleColor"),
+            uniform(program, "uSelectionActive"),
+            uniform(program, "uGraticuleEnabled"),
+            uniform(program, "uEquirectangular")};
+        glProgramUniform1i(program, uniform(program, "uColorLut"), 1);
+        glProgramUniform1i(program, uniform(program, "uSelectionColorLut"), 2);
+        return locations;
+    };
+    globeUniforms_ = initUniforms(resources_.globeProgram);
+    mapUniforms_ = initUniforms(resources_.mapProgram);
 
     resources_.compositeProgram = linkProgram(shaderDirectory / "elevation.comp");
     compositeCountLocation_ = uniform(resources_.compositeProgram, "uVertexCount");
@@ -317,7 +306,8 @@ void GlobeRenderer::UploadMesh(std::span<const GridVertex> vertices,
     vertexCount_ = vertices.size();
     selectionActive_ = selectionActive;
     BuildVoronoi(vertices, indices);
-    UploadWireWeights(vertices);
+    selectionWeights_ = std::move(selectionWeights);
+    wireWeightsDirty_ = true;
 }
 
 void GlobeRenderer::BuildVoronoi(std::span<const GridVertex> vertices,
@@ -380,19 +370,24 @@ void GlobeRenderer::BuildVoronoi(std::span<const GridVertex> vertices,
     checkGl("Uploading Voronoi wireframe");
 }
 
-void GlobeRenderer::UploadWireWeights(std::span<const GridVertex> vertices) {
+void GlobeRenderer::UploadWireWeights() {
     std::vector<float> weights;
-    weights.reserve(wireSites_.size() * 2);
-    for (const auto& sites : wireSites_) {
-        const float weight = 0.5F * (vertices[sites[0]].selectionWeight +
-                                     vertices[sites[1]].selectionWeight);
-        weights.push_back(weight);
-        weights.push_back(weight);
+    {
+        const LatencyProfileScope timing(LatencyStage::WireWeightBuild);
+        weights.reserve(wireSites_.size() * 2);
+        for (const auto& sites : wireSites_) {
+            const float weight = 0.5F * (selectionWeights_[sites[0]] +
+                                         selectionWeights_[sites[1]]);
+            weights.push_back(weight);
+            weights.push_back(weight);
+        }
     }
+    const LatencyProfileScope timing(LatencyStage::WireWeightUpload);
     glNamedBufferData(resources_.wireWeightBuffer,
                       bufferSize(std::span<const float>(weights)), weights.data(),
                       GL_DYNAMIC_DRAW);
     checkGl("Uploading Voronoi selection weights");
+    wireWeightsDirty_ = false;
 }
 
 void GlobeRenderer::UpdateSelection(std::span<const GridVertex> vertices, bool active) {
@@ -400,18 +395,25 @@ void GlobeRenderer::UpdateSelection(std::span<const GridVertex> vertices, bool a
         throw std::invalid_argument("Selection update must match the uploaded vertex count.");
     }
     std::vector<float> selectionWeights;
-    selectionWeights.reserve(vertices.size());
-    for (const auto& vertex : vertices) {
-        if (!std::isfinite(vertex.selectionWeight) ||
-            vertex.selectionWeight < 0.0F || vertex.selectionWeight > 1.0F) {
-            throw std::invalid_argument("Selection weights must be finite and in the range [0, 1].");
+    {
+        const LatencyProfileScope timing(LatencyStage::SelectionValidate);
+        selectionWeights.reserve(vertices.size());
+        for (const auto& vertex : vertices) {
+            if (!std::isfinite(vertex.selectionWeight) ||
+                vertex.selectionWeight < 0.0F || vertex.selectionWeight > 1.0F) {
+                throw std::invalid_argument("Selection weights must be finite and in the range [0, 1].");
+            }
+            selectionWeights.push_back(vertex.selectionWeight);
         }
-        selectionWeights.push_back(vertex.selectionWeight);
     }
-    const auto bytes = bufferSize(std::span<const float>(selectionWeights));
-    glNamedBufferSubData(resources_.selectionBuffer, 0, bytes, selectionWeights.data());
-    checkGl("Updating globe selection");
-    UploadWireWeights(vertices);
+    {
+        const LatencyProfileScope timing(LatencyStage::SelectionBufferUpload);
+        const auto bytes = bufferSize(std::span<const float>(selectionWeights));
+        glNamedBufferSubData(resources_.selectionBuffer, 0, bytes, selectionWeights.data());
+        checkGl("Updating globe selection");
+    }
+    selectionWeights_ = std::move(selectionWeights);
+    wireWeightsDirty_ = true;
     selectionActive_ = active;
 }
 
@@ -651,18 +653,20 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     }
     glCullFace(GL_BACK);
     glFrontFace(GL_CCW);
-    glUseProgram(resources_.program);
-    glProgramUniformMatrix4fv(resources_.program, matrixLocation_, 1, GL_FALSE, glm::value_ptr(matrix));
-    glProgramUniform3fv(resources_.program, viewDirectionLocation_, 1,
+    const GLuint program = equirectangular_ ? resources_.mapProgram : resources_.globeProgram;
+    const auto& locations = equirectangular_ ? mapUniforms_ : globeUniforms_;
+    glUseProgram(program);
+    glProgramUniformMatrix4fv(program, locations.matrix, 1, GL_FALSE, glm::value_ptr(matrix));
+    glProgramUniform3fv(program, locations.viewDirection, 1,
                         glm::value_ptr(viewDirection));
-    glProgramUniform1f(resources_.program, graticuleSpacingLocation_,
+    glProgramUniform1f(program, locations.graticuleSpacing,
                        glm::radians(15.0F) / std::max(zoom, 1.0F));
-    glProgramUniform3fv(resources_.program, graticuleColorLocation_, 1,
+    glProgramUniform3fv(program, locations.graticuleColor, 1,
                         glm::value_ptr(graticuleColor_));
-    glProgramUniform3fv(resources_.program, highlightedGraticuleColorLocation_, 1,
+    glProgramUniform3fv(program, locations.highlightedGraticuleColor, 1,
                         glm::value_ptr(highlightedGraticuleColor_));
-    glProgramUniform1i(resources_.program, graticuleEnabledLocation_, graticuleEnabled_ ? 1 : 0);
-    glProgramUniform1i(resources_.program, equirectangularLocation_, equirectangular_ ? 1 : 0);
+    glProgramUniform1i(program, locations.graticuleEnabled, graticuleEnabled_ ? 1 : 0);
+    glProgramUniform1i(program, locations.equirectangular, equirectangular_ ? 1 : 0);
     glBindVertexArray(resources_.vao);
     bool renderedLayer = false;
     if (layerStackEnabled_) {
@@ -678,6 +682,7 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
         }
         if (topLayer != nullptr) {
             if (compositeDirty_ || composedLayers_ != visibleLayers) {
+                const LatencyGpuProfileScope timing(LatencyGpuStage::Composite);
                 glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
                 glUseProgram(resources_.compositeProgram);
                 glProgramUniform1ui(resources_.compositeProgram, compositeCountLocation_,
@@ -699,29 +704,39 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
                 composedLayers_ = std::move(visibleLayers);
                 compositeDirty_ = false;
             }
-            glUseProgram(resources_.program);
+            glUseProgram(program);
             glVertexArrayVertexBuffer(resources_.vao, 1,
                                       resources_.compositeElevationBuffer, 0, sizeof(float));
             glBindTextureUnit(1, GetLayerTexture(*topLayer->colorMap, false));
             glBindTextureUnit(2, GetLayerTexture(*topLayer->selectionColorMap, true));
-            glProgramUniform1i(resources_.program, selectionActiveLocation_,
+            glProgramUniform1i(program, locations.selectionActive,
                                selectionActive_ ? 1 : 0);
             glDisable(GL_BLEND);
-            glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
+            {
+                const LatencyGpuProfileScope timing(LatencyGpuStage::Globe);
+                glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
+            }
             renderedLayer = true;
         }
     } else {
         glBindTextureUnit(1, resources_.colorTexture);
         glBindTextureUnit(2, resources_.selectionColorTexture);
-        glProgramUniform1i(resources_.program, selectionActiveLocation_,
+        glProgramUniform1i(program, locations.selectionActive,
                            selectionActive_ ? 1 : 0);
-        glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
+        {
+            const LatencyGpuProfileScope timing(LatencyGpuStage::Globe);
+            glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
+        }
     }
     glVertexArrayVertexBuffer(resources_.vao, 1, resources_.elevationBuffer, 0, sizeof(float));
     glBindVertexArray(0);
 
     if (wireframeEnabled_ && wireVertexCount_ > 0 &&
         (!layerStackEnabled_ || renderedLayer)) {
+        if (wireWeightsDirty_) {
+            UploadWireWeights();
+        }
+        const LatencyGpuProfileScope timing(LatencyGpuStage::Wireframe);
         glUseProgram(resources_.wireProgram);
         glProgramUniformMatrix4fv(resources_.wireProgram, wireMatrixLocation_, 1, GL_FALSE,
                                   glm::value_ptr(matrix));

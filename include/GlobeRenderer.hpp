@@ -29,7 +29,10 @@ struct GlobeRenderLayer {
 
 class GlobeRenderer {
 public:
-    explicit GlobeRenderer(const std::filesystem::path& shaderDirectory);
+    // GeometryReference is retained for before/after profiling and visual comparison.
+    enum class GlobeShader { Optimized, GeometryReference };
+    explicit GlobeRenderer(const std::filesystem::path& shaderDirectory,
+                           GlobeShader globeShader = GlobeShader::Optimized);
     ~GlobeRenderer() = default;
     GlobeRenderer(const GlobeRenderer&) = delete;
     GlobeRenderer& operator=(const GlobeRenderer&) = delete;
@@ -77,24 +80,30 @@ private:
         std::unordered_map<const ElevationLayer*, GLuint> layerElevationBuffers;
         std::unordered_map<const ColorMap*, GLuint> layerColorTextures;
         std::unordered_map<const ColorMap*, GLuint> layerSelectionColorTextures;
-        GLuint program = 0;
+        GLuint globeProgram = 0;
+        GLuint mapProgram = 0;
         GLuint wireVao = 0;
         GLuint wirePositionBuffer = 0;
         GLuint wireWeightBuffer = 0;
         GLuint wireProgram = 0;
         ~Resources();
     } resources_;
-    GLint matrixLocation_ = -1;
+    struct GlobeUniforms {
+        GLint matrix;
+        GLint viewDirection;
+        GLint graticuleSpacing;
+        GLint graticuleColor;
+        GLint highlightedGraticuleColor;
+        GLint selectionActive;
+        GLint graticuleEnabled;
+        GLint equirectangular;
+    };
+    GlobeUniforms globeUniforms_{};
+    GlobeUniforms mapUniforms_{};
     GLint compositeCountLocation_ = -1;
     GLint compositeModeLocation_ = -1;
     bool compositeDirty_ = true;
     std::vector<std::pair<const ElevationLayer*, LayerBlendMode>> composedLayers_;
-    GLint viewDirectionLocation_ = -1;
-    GLint graticuleSpacingLocation_ = -1;
-    GLint graticuleColorLocation_ = -1;
-    GLint highlightedGraticuleColorLocation_ = -1;
-    GLint selectionActiveLocation_ = -1;
-    GLint graticuleEnabledLocation_ = -1;
     GLsizei indexCount_ = 0;
     std::size_t vertexCount_ = 0;
     bool hasColorMap_ = false;
@@ -112,7 +121,6 @@ private:
     glm::vec3 wireframeSelectedColor_{0.5F, 0.5F, 0.0F};
     GLint wireMatrixLocation_ = -1;
     GLint wireDepthBiasLocation_ = -1;
-    GLint equirectangularLocation_ = -1;
     GLint wireSelectionActiveLocation_ = -1;
     GLint wireUnselectedColorLocation_ = -1;
     GLint wireSelectedColorLocation_ = -1;
@@ -120,9 +128,13 @@ private:
     GLsizei wireVertexCount_ = 0;
     // Delaunay sites on either side of each Voronoi edge, used to blend selection weights.
     std::vector<std::array<std::uint32_t, 2>> wireSites_;
+    // CPU copy of the uploaded selection weights; wire weights are rebuilt from it only
+    // when the wireframe is drawn, so selection strokes don't pay for a hidden wireframe.
+    std::vector<float> selectionWeights_;
+    bool wireWeightsDirty_ = true;
 
     void UploadColorMap(const ColorMap& map, GLuint texture);
     GLuint GetLayerTexture(const ColorMap& map, bool selection);
     void BuildVoronoi(std::span<const GridVertex> vertices, std::span<const std::uint32_t> indices);
-    void UploadWireWeights(std::span<const GridVertex> vertices);
+    void UploadWireWeights();
 };

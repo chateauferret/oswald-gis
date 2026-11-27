@@ -132,6 +132,7 @@ private:
     ProjectMetadata pendingMetadata_;
     double pendingPlanetRadius_ = 6371.0;
     int pendingPointCount_ = static_cast<int>(GridOptions::defaultPointCount);
+    int pendingRelaxationIterations_ = 0;
     std::string planetError_;
     std::string projectFileName_;
     std::string projectDirectory_;

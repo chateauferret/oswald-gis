@@ -2555,6 +2555,8 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
         pendingMetadata_ = grid.GetMetadata();
         pendingPlanetRadius_ = grid.GetSnapshot()->GetOptions().planetRadius;
         pendingPointCount_ = static_cast<int>(grid.GetSnapshot()->GetOptions().pointCount);
+        pendingRelaxationIterations_ = static_cast<int>(
+            grid.GetSnapshot()->GetOptions().relaxationIterations);
         planetError_.clear();
         ImGui::OpenPopup("Planet");
         planetOpen_ = false;
@@ -2568,8 +2570,15 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
                                  static_cast<int>(GridOptions::minimumPointCount),
                                  static_cast<int>(GridOptions::maximumPointCount),
                                  "%d", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SliderInt("Relaxation Passes (Lloyd)", &pendingRelaxationIterations_,
+                                 0, 20);
+                ImGui::TextWrapped(
+                    "Relaxation evens out Poisson-distributed sites towards more regular Voronoi cells.");
                 ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 480.0F);
-                ImGui::TextWrapped("Changing point count interpolates the existing terrain layers and selection onto the new grid. Changing radius alone leaves the grid intact.");
+                ImGui::TextWrapped(
+                    "Changing point count or relaxation passes regenerates the grid while "
+                    "preserving existing terrain layers and selection. Changing radius alone "
+                    "leaves the grid intact.");
                 ImGui::PopTextWrapPos();
                 ImGui::EndTabItem();
             }
@@ -2585,7 +2594,10 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
         }
         const bool pointCountChanged =
             static_cast<std::size_t>(pendingPointCount_) != grid.GetSnapshot()->GetOptions().pointCount;
-        warnBeforeClearingHistory(pointCountChanged, undoStack_);
+        const bool relaxationChanged = static_cast<std::uint32_t>(pendingRelaxationIterations_) !=
+            grid.GetSnapshot()->GetOptions().relaxationIterations;
+        const bool samplingChanged = pointCountChanged || relaxationChanged;
+        warnBeforeClearingHistory(samplingChanged, undoStack_);
         if (!planetError_.empty()) {
             ImGui::TextWrapped("%s", planetError_.c_str());
         }
@@ -2602,7 +2614,9 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
                 options_ = grid.GetSnapshot()->GetOptions();
                 options_.planetRadius = pendingPlanetRadius_;
                 options_.pointCount = static_cast<std::size_t>(pendingPointCount_);
-                if (pointCountChanged) {
+                options_.relaxationIterations =
+                    static_cast<std::uint32_t>(pendingRelaxationIterations_);
+                if (samplingChanged) {
                     StartGridGeneration(grid, renderer, GridTransfer::PreserveLayers);
                 } else {
                     grid.SetPlanetRadius(pendingPlanetRadius_);
@@ -3406,11 +3420,6 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             pendingComputeBackend_ = static_cast<ComputeBackendPreference>(computeBackend);
         }
         ImGui::TextWrapped("GPU runs the G2 filters, histograms, and value/polygon selection; brushes and radius selection always run on the CPU.");
-        int relaxation = static_cast<int>(options_.relaxationIterations);
-        if (ImGui::SliderInt("Relaxation Passes (Lloyd)", &relaxation, 0, 20)) {
-            options_.relaxationIterations = static_cast<std::uint32_t>(relaxation);
-        }
-        ImGui::TextWrapped("Relaxation evens out Poisson-distributed sites towards more regular Voronoi cells.");
         ImGui::ColorEdit3("Graticule colour", glm::value_ptr(pendingGraticuleColor_));
         ImGui::ColorEdit3("Highlighted graticule colour",
                           glm::value_ptr(pendingHighlightedGraticuleColor_));

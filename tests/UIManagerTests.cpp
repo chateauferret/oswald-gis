@@ -492,6 +492,34 @@ void testDialog(bool densityOnly) {
         frame();
         key(ImGuiKey_Enter);
     };
+    const auto editPlanetSlider = [&](const char* label, const char* value) {
+        frame();
+        auto* dialog = ImGui::FindWindowByName("Planet");
+        check(dialog && dialog->Active, "Planet dialog is not active.");
+        const auto* tabs = ImGui::GetCurrentContext()->TabBars.GetByKey(dialog->GetID("PlanetTabs"));
+        check(tabs != nullptr, "Planet tabs were not rendered.");
+        const auto id = ImHashStr(label, 0, tabs->SelectedTabId);
+        const float x = dialog->DC.CursorStartPos.x + 12.0F;
+        for (float y = dialog->DC.CursorStartPos.y;
+             y < dialog->Pos.y + dialog->Size.y - 8.0F; y += 4.0F) {
+            ImGui::GetIO().AddMousePosEvent(x, y);
+            frame();
+            if (ImGui::GetCurrentContext()->HoveredId == id) {
+                ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+                ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+                frame();
+                ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+                frame();
+                key(ImGuiKey_A);
+                ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, false);
+                ImGui::GetIO().AddInputCharactersUTF8(value);
+                frame();
+                key(ImGuiKey_Enter);
+                return;
+            }
+        }
+        throw std::runtime_error(std::string("Planet slider was not interactive: ") + label);
+    };
     const auto hasHistoryWarning = [](const char* dialogName) {
         const auto* dialog = ImGui::FindWindowByName(dialogName);
         check(dialog && dialog->Active, "Expected dialog is not active.");
@@ -528,6 +556,20 @@ void testDialog(bool densityOnly) {
     };
     if (densityOnly) {
         grid.SetElevations(std::vector<float>(grid.GetSnapshot()->GetVertices().size(), 100.0F));
+        grid.SetSelectionWeights(std::vector<float>(grid.GetSnapshot()->GetVertices().size(), 0.25F));
+        selectMenuItem(0, 4, "Planet...");
+        planetTab("Geometry");
+        editPlanetSlider("Relaxation Passes (Lloyd)", "1");
+        clickDialogItem("Planet", "Apply");
+        check(grid.GetSnapshot()->GetOptions().relaxationIterations == 1 &&
+              grid.GetSnapshot()->GetVertices().size() == 1000 &&
+              grid.GetSnapshot()->HasSelection(),
+              "Changing Planet relaxation passes did not regenerate the grid with selection.");
+        for (const auto& vertex : grid.GetSnapshot()->GetVertices()) {
+            check(vertex.elevation == 100.0F && vertex.selectionWeight == 0.25F,
+                  "Planet relaxation change discarded edited terrain or selection.");
+        }
+        grid.SetElevations(std::vector<float>(grid.GetSnapshot()->GetVertices().size(), 100.0F));
         selectMenuItem(0, 4, "Planet...");
         planetTab("Geometry");
         enterPointCount();
@@ -539,6 +581,14 @@ void testDialog(bool densityOnly) {
         shortcut(ImGuiKey_Z);
         check(!ui.GetUndoStack().CanUndo() && ui.GetUndoStack().CanRedo(),
               "Expected redo-only history for the regeneration warning test.");
+        selectMenuItem(0, 4, "Planet...");
+        planetTab("Geometry");
+        editPlanetSlider("Relaxation Passes (Lloyd)", "2");
+        check(hasHistoryWarning("Planet"),
+              "Planet did not warn that changing relaxation passes clears history.");
+        key(ImGuiKey_Escape);
+        check(!dialogOpen() && grid.GetSnapshot()->GetOptions().relaxationIterations == 1,
+              "Cancelling a relaxation change modified the grid.");
         selectMenuItem(0, 4, "Planet...");
         planetTab("Geometry");
         replaceDialogText("Planet", "Planet radius (km)", "4000");

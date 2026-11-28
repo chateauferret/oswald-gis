@@ -372,6 +372,9 @@ UIManager::~UIManager() {
     if (gridFuture_.valid()) {
         gridFuture_.wait();
     }
+    if (stampTexture_) {
+        glDeleteTextures(1, &stampTexture_);
+    }
 }
 
 namespace {
@@ -534,7 +537,7 @@ void UIManager::RescanScriptLibrary() {
     std::vector<std::unique_ptr<BrushTool>> tools;
     for (const auto& entry : scriptLibrary_.entries) {
         try {
-            if (entry.file.name == "Custom" ||
+            if (entry.file.name == "Custom" || entry.file.name == "Raster Stamp" ||
                 std::any_of(tools.begin(), tools.end(), [&](const auto& tool) {
                     return tool->GetName() == entry.file.name;
                 })) {
@@ -974,6 +977,153 @@ void UIManager::FillSelection(SphericalGrid& grid, GlobeRenderer& renderer) {
     }
 }
 
+void UIManager::LoadStampImage(bool mask, const std::filesystem::path& path) {
+    try {
+        auto loaded = StampRaster::Load(path);
+        if (mask) {
+            stampMask_ = std::move(loaded);
+            stampMaskPath_ = path.string();
+        } else {
+            stampImage_ = std::move(loaded);
+            stampPath_ = path.string();
+        }
+        stampError_.clear();
+    } catch (const std::exception& error) {
+        if (mask) stampMask_.reset();
+        else stampImage_.reset();
+        stampError_ = error.what();
+    }
+    stampTextureDirty_ = true;
+}
+
+void UIManager::UpdateStampTexture() {
+    if (!stampTextureDirty_) return;
+    stampTextureDirty_ = false;
+    if (stampTexture_) {
+        glDeleteTextures(1, &stampTexture_);
+        stampTexture_ = 0;
+    }
+    if (!stampImage_) return;
+    try {
+        const RasterStamp stamp(*stampImage_, stampMask_ ? &*stampMask_ : nullptr,
+                                stampSettings_, {0.0, -1.0, 0.0}, 6371.0);
+        const double factor = std::min(1.0, 512.0 /
+            std::max(stampImage_->Width(), stampImage_->Height()));
+        const int width = std::max(1, static_cast<int>(stampImage_->Width() * factor));
+        const int height = std::max(1, static_cast<int>(stampImage_->Height() * factor));
+        std::vector<unsigned char> pixels(static_cast<std::size_t>(width) * height * 4);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const double u = (x + 0.5) / width;
+                const double v = (y + 0.5) / height;
+                const auto offset = (static_cast<std::size_t>(y) * width + x) * 4;
+                const auto value = static_cast<unsigned char>(
+                    std::lround(255.0 * std::clamp(stamp.Value(u, v), 0.0F, 1.0F)));
+                pixels[offset] = pixels[offset + 1] = pixels[offset + 2] = value;
+                pixels[offset + 3] = static_cast<unsigned char>(
+                    std::lround(200.0 * std::clamp(stamp.Weight(u, v), 0.0F, 1.0F)));
+            }
+        }
+        glCreateTextures(GL_TEXTURE_2D, 1, &stampTexture_);
+        if (!stampTexture_) throw std::runtime_error("Cannot create stamp preview texture.");
+        glTextureStorage2D(stampTexture_, 1, GL_RGBA8, width, height);
+        glTextureSubImage2D(stampTexture_, 0, 0, 0, width, height, GL_RGBA,
+                            GL_UNSIGNED_BYTE, pixels.data());
+        glTextureParameteri(stampTexture_, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTextureParameteri(stampTexture_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTextureParameteri(stampTexture_, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTextureParameteri(stampTexture_, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (glGetError() != GL_NO_ERROR) {
+            throw std::runtime_error("Cannot upload stamp preview texture.");
+        }
+        stampError_.clear();
+    } catch (const std::exception& error) {
+        if (stampTexture_) glDeleteTextures(1, &stampTexture_);
+        stampTexture_ = 0;
+        stampError_ = error.what();
+    }
+}
+
+void UIManager::RenderStampPanel() {
+    if (!stampActive_) return;
+    bool open = true;
+    ImGui::SetNextWindowSize(ImVec2(500.0F, 480.0F), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Raster Stamp###BrushParameters", &open)) {
+        ImGui::SetNextItemWidth(std::max(80.0F, ImGui::GetContentRegionAvail().x - 190.0F));
+        ImGui::InputText("Stamp file", &stampPath_);
+        if (ImGui::IsItemDeactivatedAfterEdit()) LoadStampImage(false, stampPath_);
+        ImGui::SameLine();
+        if (ImGui::Button("Browse##stamp")) {
+            rasterDialogTarget_ = RasterDialogTarget::Stamp;
+            rasterOpen_ = true;
+        }
+        int projection = static_cast<int>(stampSettings_.projection);
+        constexpr std::array projectionNames{"Orthographic", "Azimuthal equidistant",
+                                              "Equirectangular"};
+        if (ImGui::Combo("Projection", &projection, projectionNames.data(), projectionNames.size())) {
+            stampSettings_.projection = static_cast<StampProjection>(projection);
+            stampTextureDirty_ = true;
+        }
+        int operation = static_cast<int>(stampSettings_.operation);
+        constexpr std::array operationNames{"Replace", "Add", "Subtract", "Minimum", "Maximum"};
+        if (ImGui::Combo("Operation", &operation, operationNames.data(), operationNames.size())) {
+            stampSettings_.operation = static_cast<NoiseSettings::Operation>(operation);
+        }
+        int mask = static_cast<int>(stampSettings_.mask);
+        constexpr std::array maskNames{"None", "Image alpha", "Separate image", "Brush falloff"};
+        if (ImGui::Combo("Feather mask", &mask, maskNames.data(), maskNames.size())) {
+            stampSettings_.mask = static_cast<StampMask>(mask);
+            stampTextureDirty_ = true;
+        }
+        if (stampSettings_.mask == StampMask::Image) {
+            ImGui::SetNextItemWidth(std::max(80.0F, ImGui::GetContentRegionAvail().x - 190.0F));
+            ImGui::InputText("Mask file", &stampMaskPath_);
+            if (ImGui::IsItemDeactivatedAfterEdit()) LoadStampImage(true, stampMaskPath_);
+            ImGui::SameLine();
+            if (ImGui::Button("Browse##mask")) {
+                rasterDialogTarget_ = RasterDialogTarget::StampMask;
+                rasterOpen_ = true;
+            }
+        }
+        ImGui::BeginDisabled(stampSettings_.mask != StampMask::Falloff);
+        float falloff = static_cast<float>(stampSettings_.falloffPercent);
+        if (ImGui::SliderFloat("Falloff (%)", &falloff, 0.0F, 100.0F, "%.0f%%")) {
+            stampSettings_.falloffPercent = falloff;
+            stampTextureDirty_ = true;
+        }
+        ImGui::EndDisabled();
+        int unit = static_cast<int>(stampUnit_);
+        constexpr std::array units{"Kilometres", "Miles"};
+        if (ImGui::Combo("Distance unit", &unit, units.data(), units.size())) {
+            stampUnit_ = static_cast<BrushDistanceUnit>(unit);
+        }
+        const double multiplier = stampUnit_ == BrushDistanceUnit::Miles ? 1.609344 : 1.0;
+        double scale = stampSettings_.kilometresPerPixel / multiplier;
+        if (ImGui::InputDouble("Distance per pixel", &scale, 0.0, 0.0, "%.6g")) {
+            stampSettings_.kilometresPerPixel = scale * multiplier;
+            stampTextureDirty_ = true;
+        }
+        if (stampSettings_.projection != StampProjection::Equirectangular) {
+            float rotation = static_cast<float>(stampSettings_.clockwiseDegrees);
+            if (ImGui::SliderFloat("Clockwise rotation", &rotation, -180.0F, 180.0F, "%.1f deg")) {
+                stampSettings_.clockwiseDegrees = rotation;
+            }
+        }
+        ImGui::SliderFloat("Between", &stampSettings_.rangeBetween, -32767.0F, 32767.0F,
+                           "%.0f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat("And", &stampSettings_.rangeAnd, -32767.0F, 32767.0F,
+                           "%.0f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::TextWrapped("Click once to stamp; pause the pointer to preview. "
+                           "Middle-drag pans the view.");
+        UpdateStampTexture();
+        if (!stampError_.empty()) {
+            ImGui::TextColored(ImVec4(1, 0.4F, 0.4F, 1), "%s", stampError_.c_str());
+        }
+    }
+    ImGui::End();
+    if (!open) stampActive_ = false;
+}
+
 void UIManager::RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
     if (!brushTools_.IsActive()) {
         return;
@@ -1174,6 +1324,7 @@ void UIManager::RenderSelectionPanel() {
 
 void UIManager::SetSelectionMode(SelectionMode mode) {
     brushTools_.SetActive(false);
+    stampActive_ = false;
     selectionMode_ = mode;
     polygonPoints_.clear();
     polygonAdditive_ = false;
@@ -1879,6 +2030,7 @@ void UIManager::RenderLayerPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
                     } else {
                         grid.SetLayerVisible(layer.GetName(), false);
                         brushTools_.SetActive(false);
+                        stampActive_ = false;
                         undoStack_.Clear();
                     }
                 } else {
@@ -2143,6 +2295,82 @@ void UIManager::FinishPolygonSelection(SphericalGrid& grid, GlobeRenderer& rende
             std::move(after), true));
     }
     SetSelectionMode(SelectionMode::None);
+}
+
+void UIManager::ProcessStampInput(SphericalGrid& grid, GlobeRenderer& renderer,
+                                  const glm::mat4& modelMatrix, float zoom) {
+    if (!stampActive_) return;
+    const auto& io = ImGui::GetIO();
+    const glm::vec2 mouse(io.MousePos.x, io.MousePos.y);
+    if (mouse != stampLastMouse_ || io.MouseWheel != 0.0F ||
+        ImGui::IsMouseDown(ImGuiMouseButton_Middle) || io.WantCaptureMouse) {
+        stampLastMouse_ = mouse;
+        stampLastMotion_ = ImGui::GetTime();
+    }
+    if (io.WantCaptureMouse || !grid.HasActiveLayer() || !stampImage_) return;
+    const auto projection = camera_ ? camera_->GetProjection() : ViewProjection::Orthographic;
+    const auto mvp = brushMvp(io.DisplaySize, modelMatrix, zoom, projection);
+    const auto centre = pickView(io.MousePos, io.DisplaySize, mvp, projection);
+    if (!centre) return;
+    try {
+        const auto snapshot = grid.GetSnapshot();
+        const RasterStamp stamp(*stampImage_, stampMask_ ? &*stampMask_ : nullptr,
+                                stampSettings_, *centre, snapshot->GetOptions().planetRadius);
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            std::vector<float> before;
+            before.reserve(snapshot->GetVertices().size());
+            for (const auto& vertex : snapshot->GetVertices()) before.push_back(vertex.elevation);
+            auto after = before;
+            stamp.Apply(*snapshot, after);
+            if (before != after) {
+                undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
+                    grid, renderer, std::move(before), std::move(after)));
+            }
+            stampError_.clear();
+        }
+        if (!stampTexture_ || ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+            ImGui::IsMouseDown(ImGuiMouseButton_Middle) ||
+            ImGui::GetTime() - stampLastMotion_ < 0.35) return;
+
+        constexpr int subdivisions = 32;
+        const double mapLongitude = camera_ ? camera_->GetMapCenterLongitude() : 0.0;
+        auto* draw = ImGui::GetBackgroundDrawList();
+        const auto texture = reinterpret_cast<ImTextureID>(static_cast<std::uintptr_t>(stampTexture_));
+        for (int y = 0; y < subdivisions; ++y) {
+            for (int x = 0; x < subdivisions; ++x) {
+                const float u0 = static_cast<float>(x) / subdivisions;
+                const float u1 = static_cast<float>(x + 1) / subdivisions;
+                const float v0 = static_cast<float>(y) / subdivisions;
+                const float v1 = static_cast<float>(y + 1) / subdivisions;
+                const std::array<ImVec2, 4> uv{ImVec2(u0, v0), ImVec2(u1, v0),
+                                                ImVec2(u1, v1), ImVec2(u0, v1)};
+                std::array<ImVec2, 4> screen;
+                bool valid = true;
+                for (std::size_t i = 0; i < uv.size(); ++i) {
+                    const auto point = stamp.Point(uv[i].x, uv[i].y);
+                    bool visible = false;
+                    if (!point || !projectPoint(*point, modelMatrix, mvp, io.DisplaySize,
+                                                 screen[i], visible, projection, mapLongitude) ||
+                        !visible) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (!valid) continue;
+                // Avoid drawing a quad across the map's longitude seam.
+                for (std::size_t i = 0; i < screen.size(); ++i) {
+                    if (std::abs(screen[i].x - screen[(i + 1) % screen.size()].x) >
+                        io.DisplaySize.x * 0.5F) valid = false;
+                }
+                if (valid) {
+                    draw->AddImageQuad(texture, screen[0], screen[1], screen[2], screen[3],
+                                       uv[0], uv[1], uv[2], uv[3]);
+                }
+            }
+        }
+    } catch (const std::exception& error) {
+        stampError_ = error.what();
+    }
 }
 
 void UIManager::ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
@@ -2862,6 +3090,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         ImGui::GetIO().KeyCtrl && !ImGui::GetIO().WantTextInput) {
         if (ImGui::IsKeyPressed(ImGuiKey_O)) {
             if (ImGui::GetIO().KeyShift) {
+                rasterDialogTarget_ = RasterDialogTarget::Global;
                 rasterOpen_ = true;
                 errorMessage_.clear();
             } else {
@@ -2937,6 +3166,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Open Raster...", "Ctrl+Shift+O", false, grid.HasActiveLayer())) {
+                rasterDialogTarget_ = RasterDialogTarget::Global;
                 rasterOpen_ = true;
                 errorMessage_.clear();
             }
@@ -3046,6 +3276,12 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 }
             }
             ImGui::Separator();
+            if (ImGui::MenuItem("Raster Stamp", nullptr, stampActive_, !projectBusy)) {
+                const bool activate = !stampActive_;
+                SetSelectionMode(SelectionMode::None);
+                stampActive_ = activate;
+                stampLastMotion_ = ImGui::GetTime();
+            }
             if (ImGui::MenuItem("Refresh brushes", nullptr, false, !stroke_)) {
                 RescanScriptLibrary();
             }
@@ -3289,7 +3525,9 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             NavigateRasterDirectory(directory);
         }
         ImGui::TextWrapped("Supported images: PNG, JPEG, BMP, TGA, TIFF, PSD, GIF, HDR, PIC, "
-                           "binary PPM/PGM/PNM. Select an equirectangular raster.");
+                           "binary PPM/PGM/PNM. %s",
+                           rasterDialogTarget_ == RasterDialogTarget::Global ?
+                           "Select an equirectangular raster." : "Select a stamp image.");
 
         bool openSelection = false;
         std::filesystem::path nextDirectory;
@@ -3352,6 +3590,12 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         } else if (openSelection) {
             try {
                 const auto path = selectedRasterPath_;
+                if (rasterDialogTarget_ != RasterDialogTarget::Global) {
+                    LoadStampImage(rasterDialogTarget_ == RasterDialogTarget::StampMask, path);
+                    if (!stampError_.empty()) throw std::runtime_error(stampError_);
+                    errorMessage_.clear();
+                    ImGui::CloseCurrentPopup();
+                } else {
                 auto loaded = std::make_shared<ElevationRaster>(ElevationRaster::Load(path));
                 std::vector<float> elevations;
                 if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
@@ -3376,6 +3620,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                     std::move(elevations), raster_, loadedRasterPath_, std::move(loaded), path));
                 errorMessage_.clear();
                 ImGui::CloseCurrentPopup();
+                }
             } catch (const std::exception& error) {
                 errorMessage_ = error.what();
             }
@@ -3519,13 +3764,16 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         !glacialErosionDialog && !cratonicGroovingDialog && !cratonicScourDialog &&
         !noiseDialog && !projectModal) {
         RenderBrushPanel(grid, renderer);
+        RenderStampPanel();
         RenderSelectionPanel();
     }
-    if (!valueSelectionDialog && !fillFilterDialog && !fillBasinsDialog &&
+    if (!ImGui::IsPopupOpen("Open Raster") &&
+        !valueSelectionDialog && !fillFilterDialog && !fillBasinsDialog &&
         !inciseFlowDialog && !precipitonDialog && !thermalWeatheringDialog &&
         !glacialErosionDialog && !cratonicGroovingDialog && !cratonicScourDialog &&
         !noiseDialog && !projectModal) {
         ProcessBrushInput(grid, renderer, modelMatrix, zoom);
+        ProcessStampInput(grid, renderer, modelMatrix, zoom);
         ProcessSelectionInput(grid, renderer, modelMatrix, zoom);
     }
 

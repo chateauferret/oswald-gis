@@ -237,7 +237,7 @@ void testMemoryStatusBarWithDriver() {
           "Grid replacement must refresh the bar even if history was already empty.");
 }
 
-void testDialog(bool densityOnly) {
+void testDialog(bool densityOnly, bool stampOnly = false) {
     const GlfwSession glfw;
     const auto window = createTestWindow();
     GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
@@ -527,6 +527,61 @@ void testDialog(bool densityOnly) {
         return std::ranges::any_of(dialog->DrawList->VtxBuffer,
             [&](const ImDrawVert& vertex) { return vertex.col == warningColor; });
     };
+    if (stampOnly) {
+        selectMenuItem(3, 0, "Raster Stamp");
+        check(ui.IsBrushActive(), "Raster stamp did not activate.");
+        panelClick("Browse##stamp");
+        frame();
+        check(dialogOpen(), "Stamp file browser did not open.");
+        selectRow(0);
+        key(ImGuiKey_Enter);
+        selectRow(1);
+        key(ImGuiKey_Enter);
+        check(!dialogOpen(), "Stamp file browser did not load the image.");
+        panelClick("Distance per pixel");
+        shortcut(ImGuiKey_A);
+        ImGui::GetIO().AddInputCharactersUTF8("2000");
+        frame();
+        key(ImGuiKey_Enter);
+        auto* panel = ImGui::FindWindowByName("###BrushParameters");
+        ImGui::SetWindowPos(panel, ImVec2(10.0F, 50.0F));
+        frame();
+        const auto target = grid.GetSnapshot()->FindNearest({0.0, -1.0, 0.0});
+        const auto point = grid.GetSnapshot()->GetVertices()[target].position;
+        const auto display = ImGui::GetIO().DisplaySize;
+        const float horizontal = 1.15F * display.x / display.y;
+        const ImVec2 screen((point.x / horizontal + 1.0F) * display.x * 0.5F,
+                            (1.0F - point.z / 1.15F) * display.y * 0.5F);
+        ImGui::GetIO().AddMousePosEvent(screen.x, screen.y);
+        frame();
+        check(!ImGui::GetIO().WantCaptureMouse, "Stamp target is covered by a UI window.");
+        check(ImGui::GetBackgroundDrawList()->VtxBuffer.empty(),
+              "Stamp preview appeared while the pointer was moving.");
+        for (int i = 0; i < 30; ++i) frame();
+        check(!ImGui::GetBackgroundDrawList()->VtxBuffer.empty(),
+              "Stationary pointer did not display the stamp preview.");
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+        const auto stamped = grid.GetSnapshot();
+        check(stamped->GetVertices()[target].elevation > 32000.0F,
+              "Stamp click did not change the target vertex.");
+        ImGui::GetIO().AddMousePosEvent(screen.x + 100.0F, screen.y);
+        frame();
+        frame();
+        check(grid.GetSnapshot() == stamped, "Dragging applied an additional stamp.");
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+        shortcut(ImGuiKey_Z);
+        check(grid.GetSnapshot()->GetVertices()[target].elevation == 0.0F,
+              "Undo did not restore the layer.");
+        shortcut(ImGuiKey_Y);
+        check(grid.GetSnapshot()->GetVertices()[target].elevation > 32000.0F,
+              "Redo did not restore the stamp.");
+        selectMenuItem(3, 0, "Refresh brushes");
+        check(ui.IsBrushActive(), "Refreshing scripts deactivated the raster stamp.");
+        return;
+    }
+
     const auto verifyDensityChange = [&] {
         grid.SetSelectionWeights(std::vector<float>(grid.GetSnapshot()->GetVertices().size(), 0.25F));
         selectMenuItem(0, 4, "Planet...");
@@ -1995,14 +2050,15 @@ void testDialog(bool densityOnly) {
 int main(int argc, char** argv) {
     const bool memoryOnly = argc == 2 && std::string_view(argv[1]) == "--memory-status-bar";
     const bool densityOnly = argc == 2 && std::string_view(argv[1]) == "--planet-density";
+    const bool stampOnly = argc == 2 && std::string_view(argv[1]) == "--raster-stamp";
     const char* suite = memoryOnly ? "Memory status bar" :
-                        densityOnly ? "Planet density" : "Raster file dialog";
+                        densityOnly ? "Planet density" : stampOnly ? "Raster stamp" : "Raster file dialog";
     try {
         if (memoryOnly) {
             testMemoryStatusBar();
             testMemoryStatusBarWithDriver();
         } else {
-            testDialog(densityOnly);
+            testDialog(densityOnly, stampOnly);
         }
         std::cout << suite << " tests passed.\n";
         return 0;

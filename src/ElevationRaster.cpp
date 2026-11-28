@@ -4,6 +4,7 @@
 #include <stb_image_write.h>
 
 #include "ElevationRaster.hpp"
+#include "StampRaster.hpp"
 #include "AtomicFile.hpp"
 #include "ColorMap.hpp"
 #include "ParallelFor.hpp"
@@ -57,7 +58,8 @@ float luminance(const unsigned char* pixel) {
 }
 
 std::vector<float> loadTiff(const std::filesystem::path& path, int& width, int& height,
-                          bool& elevationSamples) {
+                          bool& elevationSamples, std::vector<float>* alpha = nullptr,
+                          bool* hasAlpha = nullptr) {
     Tiff image(TIFFOpen(path.string().c_str(), "rh"), TIFFClose);
     if (!image) {
         throw std::runtime_error("Cannot open TIFF: " + path.string());
@@ -83,6 +85,7 @@ std::vector<float> loadTiff(const std::filesystem::path& path, int& width, int& 
     width = static_cast<int>(w);
     height = static_cast<int>(h);
     if (sampleFormat == SAMPLEFORMAT_INT || sampleFormat == SAMPLEFORMAT_IEEEFP) {
+        if (hasAlpha) *hasAlpha = false;
         std::uint16_t bits = 0, channels = 0, photometric = 0;
         TIFFGetFieldDefaulted(image.get(), TIFFTAG_BITSPERSAMPLE, &bits);
         TIFFGetFieldDefaulted(image.get(), TIFFTAG_SAMPLESPERPIXEL, &channels);
@@ -130,16 +133,78 @@ std::vector<float> loadTiff(const std::filesystem::path& path, int& width, int& 
         throw std::runtime_error("Unsupported TIFF sample format.");
     }
     std::vector<std::uint32_t> rgba(static_cast<std::size_t>(w) * h);
+    std::uint16_t extraCount = 0;
+    std::uint16_t* extraTypes = nullptr;
+    const bool alphaPresent = TIFFGetField(image.get(), TIFFTAG_EXTRASAMPLES,
+                                            &extraCount, &extraTypes) &&
+        extraCount > 0 && extraTypes != nullptr &&
+        std::any_of(extraTypes, extraTypes + extraCount, [](std::uint16_t type) {
+            return type == EXTRASAMPLE_ASSOCALPHA || type == EXTRASAMPLE_UNASSALPHA;
+        });
+    if (hasAlpha) *hasAlpha = alphaPresent;
     if (!TIFFReadRGBAImageOriented(image.get(), w, h, rgba.data(), ORIENTATION_TOPLEFT, 1)) {
         throw std::runtime_error("Cannot decode TIFF: " + path.string());
     }
     std::vector<float> result(rgba.size());
+    if (alpha) alpha->resize(rgba.size());
     for (std::size_t i = 0; i < rgba.size(); ++i) {
-        const unsigned char rgb[]{
+        unsigned char rgb[]{
             static_cast<unsigned char>(TIFFGetR(rgba[i])),
             static_cast<unsigned char>(TIFFGetG(rgba[i])),
             static_cast<unsigned char>(TIFFGetB(rgba[i]))};
+        const float a = static_cast<float>(TIFFGetA(rgba[i])) / 255.0F;
+        if (alpha) (*alpha)[i] = a;
+        // libtiff's RGBA interface returns associated colour even for unassociated alpha.
+        if (alpha && alphaPresent && a > 0.0F) {
+            for (auto& channel : rgb) {
+                channel = static_cast<unsigned char>(
+                    std::min(255.0F, std::round(static_cast<float>(channel) / a)));
+            }
+        }
         result[i] = luminance(rgb);
+    }
+    // The RGBA convenience decoder premultiplies colour, losing unassociated RGB at
+    // zero alpha. Read common straight-alpha scanlines directly for stamp luminance.
+    const bool straightAlpha = alphaPresent &&
+        std::find(extraTypes, extraTypes + extraCount, EXTRASAMPLE_UNASSALPHA) !=
+            extraTypes + extraCount;
+    if (alpha && straightAlpha) {
+        std::uint16_t bits = 0, channels = 0, planar = 0, photometric = 0;
+        TIFFGetFieldDefaulted(image.get(), TIFFTAG_BITSPERSAMPLE, &bits);
+        TIFFGetFieldDefaulted(image.get(), TIFFTAG_SAMPLESPERPIXEL, &channels);
+        TIFFGetFieldDefaulted(image.get(), TIFFTAG_PLANARCONFIG, &planar);
+        TIFFGetField(image.get(), TIFFTAG_PHOTOMETRIC, &photometric);
+        if (extraCount != 1 || bits != 8 || planar != PLANARCONFIG_CONTIG || TIFFIsTiled(image.get()) ||
+            !((photometric == PHOTOMETRIC_RGB && channels == 4) ||
+              (photometric == PHOTOMETRIC_MINISBLACK && channels == 2))) {
+            throw std::runtime_error(
+                "Stamp TIFF with unassociated alpha must be stripped, 8-bit RGB or grayscale.");
+        }
+        Tiff scanlines(TIFFOpen(path.string().c_str(), "rh"), TIFFClose);
+        if (!scanlines) throw std::runtime_error("Cannot reopen stamp TIFF: " + path.string());
+        registerGeoTiffFields(scanlines.get());
+        if (!TIFFReadDirectory(scanlines.get())) {
+            throw std::runtime_error("Cannot read stamp TIFF directory: " + path.string());
+        }
+        std::vector<unsigned char> row(static_cast<std::size_t>(TIFFScanlineSize(scanlines.get())));
+        if (row.size() < static_cast<std::size_t>(w) * channels) {
+            throw std::runtime_error("Invalid stamp TIFF scanline size.");
+        }
+        for (std::uint32_t y = 0; y < h; ++y) {
+            if (TIFFReadScanline(scanlines.get(), row.data(), y, 0) < 0) {
+                throw std::runtime_error("Cannot decode stamp TIFF: " + path.string());
+            }
+            for (std::uint32_t x = 0; x < w; ++x) {
+                const auto destX = orientation == ORIENTATION_TOPRIGHT ||
+                    orientation == ORIENTATION_BOTRIGHT ? w - 1 - x : x;
+                const auto destY = orientation == ORIENTATION_BOTLEFT ||
+                    orientation == ORIENTATION_BOTRIGHT ? h - 1 - y : y;
+                const auto index = static_cast<std::size_t>(destY) * w + destX;
+                const auto* pixel = row.data() + static_cast<std::size_t>(x) * channels;
+                result[index] = channels == 4 ? luminance(pixel) : pixel[0] / 255.0F;
+                (*alpha)[index] = pixel[channels - 1] / 255.0F;
+            }
+        }
     }
     return result;
 }
@@ -400,6 +465,63 @@ void ElevationRaster::ExportRaster(const std::filesystem::path& path, const Sphe
         throw std::runtime_error("Failed to write the exported image.");
     }
     file.Commit();
+}
+
+StampRaster StampRaster::Load(const std::filesystem::path& path) {
+    if (path.empty()) {
+        throw std::invalid_argument("Stamp raster path must not be empty.");
+    }
+    StampRaster raster;
+    if (isTiff(path)) {
+        bool elevations = false;
+        raster.luminance_ = loadTiff(path, raster.width_, raster.height_, elevations,
+                                     &raster.alpha_, &raster.hasAlpha_);
+        if (elevations) {
+            for (float& value : raster.luminance_) value = (value + 32767.0F) / 65534.0F;
+        }
+    } else {
+        int channels = 0;
+        using Image = std::unique_ptr<unsigned char, decltype(&stbi_image_free)>;
+        Image image(stbi_load(path.string().c_str(), &raster.width_, &raster.height_,
+                              &channels, STBI_rgb_alpha), stbi_image_free);
+        if (!image) {
+            const char* reason = stbi_failure_reason();
+            throw std::runtime_error("Cannot load stamp raster '" + path.string() + "': " +
+                                     (reason ? reason : "unknown image error"));
+        }
+        if (raster.width_ <= 0 || raster.height_ <= 0 || raster.width_ > 32768 ||
+            raster.height_ > 32768 ||
+            static_cast<std::uint64_t>(raster.width_) * raster.height_ > 134'217'728) {
+            throw std::runtime_error("Stamp raster dimensions exceed the import limit.");
+        }
+        raster.hasAlpha_ = channels == 2 || channels == 4;
+        const auto count = static_cast<std::size_t>(raster.width_) * raster.height_;
+        raster.luminance_.resize(count);
+        raster.alpha_.resize(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            raster.luminance_[i] = luminance(image.get() + i * 4);
+            raster.alpha_[i] = static_cast<float>(image.get()[i * 4 + 3]) / 255.0F;
+        }
+    }
+    return raster;
+}
+
+float StampRaster::Luminance(double u, double v) const {
+    if (!std::isfinite(u) || !std::isfinite(v) || luminance_.empty()) {
+        throw std::invalid_argument("Invalid stamp raster coordinates.");
+    }
+    return sampleClamped(luminance_, width_, height_,
+                         std::clamp(u, 0.0, 1.0) * width_ - 0.5,
+                         std::clamp(v, 0.0, 1.0) * height_ - 0.5);
+}
+
+float StampRaster::Alpha(double u, double v) const {
+    if (!std::isfinite(u) || !std::isfinite(v) || !hasAlpha_) {
+        throw std::invalid_argument("Stamp raster has no alpha channel or coordinates are invalid.");
+    }
+    return sampleClamped(alpha_, width_, height_,
+                         std::clamp(u, 0.0, 1.0) * width_ - 0.5,
+                         std::clamp(v, 0.0, 1.0) * height_ - 0.5);
 }
 
 ElevationRaster ElevationRaster::Load(const std::filesystem::path& path) {

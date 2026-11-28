@@ -112,7 +112,7 @@ The software is structured strictly around a Model-View-Controller design patter
   * Before committing a stroke, the UI restores non-finite values and clamps all values.
   * Failures when committing a stroke, or during undo or redo, are reported in the UI and the grid stays unchanged.
   * The frame loop catches per-frame exceptions, logs them, and recovers ImGui state, so a runtime error does not terminate the application.
-* **Scripted brush (`ScriptedBrushTool`)**: The runtime used by every Brushes menu entry. Each instance owns a name, `ScriptEngine`, compiled script, parameter definitions/values, and application settings. Brushes are one-shot unless TOML specifies `continuous=true`.
+* **Scripted brush (`ScriptedBrushTool`)**: The runtime used by the TOML-defined Brushes menu entries and Custom. Each instance owns a name, `ScriptEngine`, compiled script, parameter definitions/values, and application settings. Brushes are one-shot unless TOML specifies `continuous=true`. Raster Stamp is a separate interactive tool.
   * Read-only inputs:
     * `x`, `y`, `z`: unit position, domain-warped when warping is enabled.
     * `lat`, `lon`: unwarped position in degrees.
@@ -586,7 +586,7 @@ externally; Custom still permits editing/compiling the script body and saving
 or exporting its definition. Per-tool values are independent. Refresh resets
 library tools to file defaults, but does not replace Custom's state.
 
-Every brush panel includes **Fill selection**. `UIManager` copies the current
+Every scripted brush panel includes **Fill selection**. `UIManager` copies the current
 `BrushSettings` with `coverage=BrushCoverage::Selection`, then calls the same
 brush `Apply` pipeline once with `elapsed=1`. The shared weighting code visits
 every selected vertex, using only its selection weight (or weight 1 everywhere
@@ -600,6 +600,35 @@ values change, supporting undo/redo. Script evaluation uses immutable pre-fill
 values and stages updates before writing; failures are reported in the panel
 without partial edits. The button is disabled during a stroke or without an
 active layer.
+
+### Raster Stamp
+
+Brushes -> Raster Stamp applies a raster once per click to the active layer; dragging
+does not repeat it. Select a file using the text field or raster browser. Source
+dimensions are preserved; luminance uses Rec. 709 and maps to the ordered
+Between/And elevation range. Int16 and Float32 elevation TIFFs are normalized
+from the supported elevation range. Replace, Add, Subtract, Minimum and Maximum
+use the same destination and clamping rules as noise brushes.
+
+The selected projection may be orthographic, azimuthal equidistant, or
+equirectangular on the project's spherical planet. Scale is kilometres or miles
+per pixel; changing units preserves the physical scale. Positive rotation is
+clockwise; equirectangular stamps do not rotate and their edges follow parallels
+and meridians. Projection regions outside the valid hemisphere, antipode or
+latitude range are clipped. Mask choices are none, source alpha, luminance of
+a separate same-sized image, or rectangular-edge falloff. The falloff percentage
+sets the width of the fade as a fraction of each half-dimension. Mask weight
+and selection weight are multiplied once. Stamps stage edits before committing
+one undoable command.
+
+The image preview appears after the pointer rests for 0.35 seconds and is hidden
+while moving or dragging. It uses the same inverse projection, footprint and
+mask as stamping, rendered as a textured spherical mesh. For preview only,
+images larger than 512 pixels are downsampled; the application samples the
+original image. Invalid files, missing alpha, mismatched masks and invalid
+settings are reported in the tool panel.
+Straight-alpha stamp TIFFs must currently be stripped 8-bit RGB or grayscale;
+unsupported layouts report an error rather than discarding transparent colour.
 
 ---
 

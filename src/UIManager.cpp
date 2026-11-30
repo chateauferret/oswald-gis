@@ -1044,8 +1044,76 @@ void UIManager::UpdateStampTexture() {
     }
 }
 
-void UIManager::RenderStampPanel() {
+bool UIManager::HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown,
+                                  bool captureMouse) {
+    if (captureMouse || (!shiftDown && !ctrlDown) ||
+        (!stampActive_ && !brushTools_.IsActive() && selectionMode_ != SelectionMode::Radius)) {
+        return false;
+    }
+    if (!std::isfinite(yOffset)) return true;
+
+    if (shiftDown) {
+        double* size = nullptr;
+        double minimum = 0.1;
+        double maximum = 0.0;
+        if (stampActive_) {
+            size = &stampScale_;
+            minimum = std::numeric_limits<double>::min();
+            maximum = std::numeric_limits<double>::max();
+        } else if (brushTools_.IsActive()) {
+            auto& settings = brushTools_.GetSettings();
+            size = &settings.radius;
+            maximum = static_cast<float>(MaximumBrushRadius(settings.distanceUnit));
+        } else {
+            size = &selectionSettings_.radius;
+            maximum = static_cast<float>(MaximumBrushRadius(selectionSettings_.distanceUnit));
+        }
+        if (std::isfinite(*size) && *size > 0.0 && yOffset != 0.0) {
+            const double logarithm = std::log(*size) + yOffset * std::log(1.1);
+            if (logarithm <= std::log(minimum)) *size = minimum;
+            else if (logarithm >= std::log(maximum)) *size = maximum;
+            else *size = std::exp(logarithm);
+            if (stampActive_) stampTextureDirty_ = true;
+        }
+    } else {
+        double& falloff = stampActive_ ? stampSettings_.falloffPercent :
+            brushTools_.IsActive() ? brushTools_.GetSettings().falloffPercent :
+                                     selectionSettings_.falloffPercent;
+        falloff = std::clamp(falloff + yOffset * 5.0, 0.0, 100.0);
+        if (stampActive_) stampTextureDirty_ = true;
+    }
+    return true;
+}
+
+bool UIManager::HandleStampScroll(double yOffset, bool altDown, bool captureMouse) {
+    if (!stampActive_ || !altDown || captureMouse) return false;
+    if (std::isfinite(yOffset) && stampSettings_.projection != StampProjection::Equirectangular) {
+        constexpr double degreesPerStep = 5.0;
+        const double delta = std::remainder(yOffset, 360.0 / degreesPerStep) * degreesPerStep;
+        stampSettings_.clockwiseDegrees = std::remainder(stampSettings_.clockwiseDegrees + delta, 360.0);
+    }
+    return true;
+}
+
+void UIManager::RenderStampPanel(const SphericalGrid& grid) {
     if (!stampActive_) return;
+    const double radius = grid.GetSnapshot()->GetOptions().planetRadius;
+    const auto kilometresPerUnit = [radius](StampScaleUnit unit) {
+        switch (unit) {
+        case StampScaleUnit::Kilometres: return 1.0;
+        case StampScaleUnit::Miles: return 1.609344;
+        case StampScaleUnit::Degrees: return radius * std::numbers::pi / 180.0;
+        }
+        throw std::logic_error("Invalid stamp scale unit.");
+    };
+    const auto updateScale = [&] {
+        const double kilometres = stampScale_ * kilometresPerUnit(stampUnit_);
+        if (stampSettings_.kilometresPerPixel != kilometres) {
+            stampSettings_.kilometresPerPixel = kilometres;
+            stampTextureDirty_ = true;
+        }
+    };
+    updateScale();
     bool open = true;
     ImGui::SetNextWindowSize(ImVec2(500.0F, 480.0F), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Raster Stamp###BrushParameters", &open)) {
@@ -1093,16 +1161,13 @@ void UIManager::RenderStampPanel() {
         }
         ImGui::EndDisabled();
         int unit = static_cast<int>(stampUnit_);
-        constexpr std::array units{"Kilometres", "Miles"};
+        constexpr std::array units{"Kilometres", "Miles", "Degrees"};
         if (ImGui::Combo("Distance unit", &unit, units.data(), units.size())) {
-            stampUnit_ = static_cast<BrushDistanceUnit>(unit);
+            stampUnit_ = static_cast<StampScaleUnit>(unit);
+            stampScale_ = stampSettings_.kilometresPerPixel / kilometresPerUnit(stampUnit_);
         }
-        const double multiplier = stampUnit_ == BrushDistanceUnit::Miles ? 1.609344 : 1.0;
-        double scale = stampSettings_.kilometresPerPixel / multiplier;
-        if (ImGui::InputDouble("Distance per pixel", &scale, 0.0, 0.0, "%.6g")) {
-            stampSettings_.kilometresPerPixel = scale * multiplier;
-            stampTextureDirty_ = true;
-        }
+        ImGui::InputDouble("Distance per pixel", &stampScale_, 0.0, 0.0, "%.6g");
+        updateScale();
         if (stampSettings_.projection != StampProjection::Equirectangular) {
             float rotation = static_cast<float>(stampSettings_.clockwiseDegrees);
             if (ImGui::SliderFloat("Clockwise rotation", &rotation, -180.0F, 180.0F, "%.1f deg")) {
@@ -1113,8 +1178,12 @@ void UIManager::RenderStampPanel() {
                            "%.0f", ImGuiSliderFlags_AlwaysClamp);
         ImGui::SliderFloat("And", &stampSettings_.rangeAnd, -32767.0F, 32767.0F,
                            "%.0f", ImGuiSliderFlags_AlwaysClamp);
-        ImGui::TextWrapped("Click once to stamp; pause the pointer to preview. "
-                           "Middle-drag pans the view.");
+        if (stampSettings_.projection == StampProjection::Equirectangular) {
+            ImGui::TextWrapped("Click once to stamp. Middle-drag pans; equirectangular stamps do not rotate.");
+        } else {
+            ImGui::TextWrapped("Click once to stamp. Middle-drag pans; Alt+wheel rotates.");
+        }
+        ImGui::TextWrapped("Shift+wheel changes scale; Ctrl+wheel changes falloff.");
         UpdateStampTexture();
         if (!stampError_.empty()) {
             ImGui::TextColored(ImVec4(1, 0.4F, 0.4F, 1), "%s", stampError_.c_str());
@@ -1264,7 +1333,7 @@ void UIManager::RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
                 "Without a selection, fill the active layer. Continuous brushes apply one second.\n"
                 "Scripts receive distance=0 and the configured radius.");
         }
-        ImGui::TextWrapped("Left-drag over the globe to apply this tool. Falloff sets the tapered portion of the outer radius: 0%% is a cylinder, 100%% is a cone.");
+        ImGui::TextWrapped("Left-drag over the globe to apply this tool. Shift+wheel changes radius; Ctrl+wheel changes falloff. Falloff sets the tapered portion of the outer radius: 0%% is a cylinder, 100%% is a cone.");
         if (tool.IsContinuous()) {
             ImGui::TextWrapped("The script runs continuously while held. The rate input is %.0f units per second, configured in File > Settings.",
                               settings.raiseLowerRate);
@@ -1311,6 +1380,7 @@ void UIManager::RenderSelectionPanel() {
                 selectionSettings_.falloffPercent = falloff;
             }
             ImGui::TextWrapped("Left-drag to select. Hold Shift when starting to add to the existing selection. The inner radius is fully selected; the outer edge feathers to zero.");
+            ImGui::TextWrapped("Shift+wheel changes radius; Ctrl+wheel changes falloff.");
         } else {
             ImGui::TextWrapped("Click the globe to add polygon points. Hold Shift on the first point to add to the existing selection. Double-click or press Enter to finish; press Escape to cancel.");
             ImGui::Text("Points: %zu", polygonPoints_.size());
@@ -2301,12 +2371,6 @@ void UIManager::ProcessStampInput(SphericalGrid& grid, GlobeRenderer& renderer,
                                   const glm::mat4& modelMatrix, float zoom) {
     if (!stampActive_) return;
     const auto& io = ImGui::GetIO();
-    const glm::vec2 mouse(io.MousePos.x, io.MousePos.y);
-    if (mouse != stampLastMouse_ || io.MouseWheel != 0.0F ||
-        ImGui::IsMouseDown(ImGuiMouseButton_Middle) || io.WantCaptureMouse) {
-        stampLastMouse_ = mouse;
-        stampLastMotion_ = ImGui::GetTime();
-    }
     if (io.WantCaptureMouse || !grid.HasActiveLayer() || !stampImage_) return;
     const auto projection = camera_ ? camera_->GetProjection() : ViewProjection::Orthographic;
     const auto mvp = brushMvp(io.DisplaySize, modelMatrix, zoom, projection);
@@ -2328,9 +2392,7 @@ void UIManager::ProcessStampInput(SphericalGrid& grid, GlobeRenderer& renderer,
             }
             stampError_.clear();
         }
-        if (!stampTexture_ || ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
-            ImGui::IsMouseDown(ImGuiMouseButton_Middle) ||
-            ImGui::GetTime() - stampLastMotion_ < 0.35) return;
+        if (!stampTexture_) return;
 
         constexpr int subdivisions = 32;
         const double mapLongitude = camera_ ? camera_->GetMapCenterLongitude() : 0.0;
@@ -3280,7 +3342,6 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 const bool activate = !stampActive_;
                 SetSelectionMode(SelectionMode::None);
                 stampActive_ = activate;
-                stampLastMotion_ = ImGui::GetTime();
             }
             if (ImGui::MenuItem("Refresh brushes", nullptr, false, !stroke_)) {
                 RescanScriptLibrary();
@@ -3764,7 +3825,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         !glacialErosionDialog && !cratonicGroovingDialog && !cratonicScourDialog &&
         !noiseDialog && !projectModal) {
         RenderBrushPanel(grid, renderer);
-        RenderStampPanel();
+        RenderStampPanel(grid);
         RenderSelectionPanel();
     }
     if (!ImGui::IsPopupOpen("Open Raster") &&

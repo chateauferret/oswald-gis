@@ -23,6 +23,19 @@
 #include <thread>
 #include <utility>
 
+class UIManagerTestAccess {
+public:
+    static BrushSettings& brush(UIManager& ui) { return ui.brushTools_.GetSettings(); }
+    static SelectionSettings& selection(UIManager& ui) { return ui.selectionSettings_; }
+    static StampSettings& stamp(UIManager& ui) { return ui.stampSettings_; }
+    static double scale(const UIManager& ui) { return ui.stampScale_; }
+    static void renderBrush(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        ui.RenderBrushPanel(grid, renderer);
+    }
+    static void renderSelection(UIManager& ui) { ui.RenderSelectionPanel(); }
+    static void renderStamp(UIManager& ui, const SphericalGrid& grid) { ui.RenderStampPanel(grid); }
+};
+
 namespace {
 
 void check(bool condition, const char* message) {
@@ -237,7 +250,7 @@ void testMemoryStatusBarWithDriver() {
           "Grid replacement must refresh the bar even if history was already empty.");
 }
 
-void testDialog(bool densityOnly, bool stampOnly = false) {
+void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly = false) {
     const GlfwSession glfw;
     const auto window = createTestWindow();
     GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
@@ -527,7 +540,128 @@ void testDialog(bool densityOnly, bool stampOnly = false) {
         return std::ranges::any_of(dialog->DrawList->VtxBuffer,
             [&](const ImDrawVert& vertex) { return vertex.col == warningColor; });
     };
+    if (brushScrollOnly) {
+        CameraController camera;
+        const auto scroll = [&](double offset, bool shift, bool ctrl, bool alt, bool captured) {
+            if (!ui.HandleBrushScroll(offset, shift, ctrl, captured) &&
+                !ui.HandleStampScroll(offset, alt, captured)) {
+                camera.HandleScroll(offset, captured);
+            }
+        };
+        const auto panelText = [&](int panel) {
+            std::string text;
+            auto& io = ImGui::GetIO();
+            io.ClipboardUserData = &text;
+            io.SetClipboardTextFn = [](void* data, const char* value) {
+                *static_cast<std::string*>(data) = value;
+            };
+            ImGui::NewFrame();
+            ImGui::LogToClipboard();
+            if (panel == 0) UIManagerTestAccess::renderBrush(ui, grid, renderer);
+            else if (panel == 1) UIManagerTestAccess::renderSelection(ui);
+            else UIManagerTestAccess::renderStamp(ui, grid);
+            ImGui::LogFinish();
+            ImGui::Render();
+            io.SetClipboardTextFn = nullptr;
+            io.ClipboardUserData = nullptr;
+            frame();
+            return text;
+        };
+        scroll(1.0, true, false, false, false);
+        check(camera.GetZoom() > 1.0F, "Shift+wheel without a brush did not zoom.");
+        camera.Reset();
+        selectMenuItem(3, 0, "Elevation Brush");
+        auto& brush = UIManagerTestAccess::brush(ui);
+        brush.radius = 100.0;
+        scroll(1.0, true, false, false, false);
+        scroll(1.0, false, true, false, false);
+        check(std::abs(brush.radius - 110.0) < 0.001 && brush.falloffPercent == 30.0 &&
+              camera.GetZoom() == 1.0F, "Brush wheel shortcuts changed the wrong values or zoomed.");
+        const auto text = panelText(0);
+        if (text.find("110.0") == std::string::npos || text.find("30%") == std::string::npos) {
+            throw std::runtime_error("Brush panel did not display wheel-adjusted values: " + text);
+        }
+        scroll(-1.0, true, false, false, false);
+        scroll(-2.0, false, true, false, false);
+        check(std::abs(brush.radius - 100.0) < 0.001 && brush.falloffPercent == 20.0,
+              "Negative wheel input did not decrease brush parameters.");
+        scroll(1.0, true, true, false, false);
+        check(std::abs(brush.radius - 110.0) < 0.001 && brush.falloffPercent == 20.0,
+              "Shift did not take precedence over Ctrl.");
+        scroll(1.0, true, false, false, true);
+        scroll(1.0, false, true, false, true);
+        check(std::abs(brush.radius - 110.0) < 0.001 && brush.falloffPercent == 20.0 &&
+              camera.GetZoom() == 1.0F, "Captured scrolling changed the brush or zoom.");
+        scroll(1000.0, true, false, false, false);
+        scroll(-1000.0, false, true, false, false);
+        check(brush.radius == 500.0 && brush.falloffPercent == 0.0,
+              "Brush wheel values did not clamp to their panel ranges.");
+        scroll(-1000.0, true, false, false, false);
+        scroll(1000.0, false, true, false, false);
+        check(std::abs(brush.radius - 0.1) < 1e-10 && brush.falloffPercent == 100.0,
+              "Brush wheel values did not clamp at the opposite bounds.");
+        brush.distanceUnit = BrushDistanceUnit::Miles;
+        brush.radius = 100.0;
+        scroll(0.5, true, false, false, false);
+        scroll(-0.5, false, true, false, false);
+        check(std::abs(brush.radius - 100.0 * std::sqrt(1.1)) < 0.001 &&
+              brush.falloffPercent == 97.5, "Fractional wheel input was not preserved.");
+        scroll(1000.0, true, false, false, false);
+        check(brush.radius == static_cast<float>(MaximumBrushRadius(BrushDistanceUnit::Miles)),
+              "Brush wheel did not respect the radius limit in miles.");
+        scroll(std::numeric_limits<double>::quiet_NaN(), true, false, false, false);
+        check(std::isfinite(brush.radius) && camera.GetZoom() == 1.0F,
+              "Non-finite wheel input changed the brush or zoom.");
+        scroll(1.0, false, false, false, false);
+        check(camera.GetZoom() > 1.0F, "Unmodified wheel did not zoom with a brush active.");
+        camera.Reset();
+
+        selectMenuItem(2, 0, "Radius Selection");
+        auto& selection = UIManagerTestAccess::selection(ui);
+        selection.radius = 100.0;
+        scroll(1.0, true, false, false, false);
+        scroll(1.0, false, true, false, false);
+        check(std::abs(selection.radius - 110.0) < 0.001 && selection.falloffPercent == 30.0 &&
+              camera.GetZoom() == 1.0F, "Radius selection wheel shortcuts failed.");
+        const auto selectionText = panelText(1);
+        check(selectionText.find("110.0") != std::string::npos &&
+              selectionText.find("30%") != std::string::npos,
+              "Selection panel did not display wheel-adjusted values.");
+        selectMenuItem(2, 1, "Polygon Selection");
+        scroll(1.0, true, false, false, false);
+        check(camera.GetZoom() > 1.0F, "Polygon selection unexpectedly intercepted wheel zoom.");
+        camera.Reset();
+
+        selectMenuItem(3, 0, "Raster Stamp");
+        scroll(1.0, true, false, false, false);
+        scroll(1.0, false, true, false, false);
+        check(std::abs(UIManagerTestAccess::scale(ui) - 1.1) < 0.001 &&
+              UIManagerTestAccess::stamp(ui).falloffPercent == 30.0 &&
+              camera.GetZoom() == 1.0F, "Stamp wheel shortcuts failed.");
+        const auto stampText = panelText(2);
+        check(stampText.find("1.1") != std::string::npos &&
+              stampText.find("30%") != std::string::npos &&
+              std::abs(UIManagerTestAccess::stamp(ui).kilometresPerPixel - 1.1) < 0.001,
+              "Stamp panel or scale did not reflect wheel-adjusted values.");
+        scroll(1.0, false, false, true, false);
+        check(UIManagerTestAccess::stamp(ui).clockwiseDegrees == 5.0 && camera.GetZoom() == 1.0F,
+              "Alt+wheel no longer rotates the stamp.");
+        scroll(1.0, false, true, true, false);
+        check(UIManagerTestAccess::stamp(ui).clockwiseDegrees == 5.0 &&
+              UIManagerTestAccess::stamp(ui).falloffPercent == 35.0,
+              "Ctrl did not take precedence over stamp rotation.");
+        return;
+    }
     if (stampOnly) {
+        CameraController camera;
+        const auto scroll = [&](double offset, bool alt, bool captured) {
+            if (!ui.HandleStampScroll(offset, alt, captured)) {
+                camera.HandleScroll(offset, captured);
+            }
+        };
+        scroll(1.0, true, false);
+        check(camera.GetZoom() > 1.0F, "Alt+wheel without the stamp did not zoom.");
+        camera.Reset();
         selectMenuItem(3, 0, "Raster Stamp");
         check(ui.IsBrushActive(), "Raster stamp did not activate.");
         panelClick("Browse##stamp");
@@ -552,14 +686,88 @@ void testDialog(bool densityOnly, bool stampOnly = false) {
         const float horizontal = 1.15F * display.x / display.y;
         const ImVec2 screen((point.x / horizontal + 1.0F) * display.x * 0.5F,
                             (1.0F - point.z / 1.15F) * display.y * 0.5F);
+        const auto previewVertex = [&] {
+            ImGui::GetIO().AddMousePosEvent(screen.x, screen.y);
+            frame();
+            const auto& vertices = ImGui::GetBackgroundDrawList()->VtxBuffer;
+            check(!vertices.empty(), "Stamp preview was not drawn.");
+            return vertices[0].pos;
+        };
+        const auto samePosition = [](ImVec2 a, ImVec2 b) {
+            return std::abs(a.x - b.x) < 0.02F && std::abs(a.y - b.y) < 0.02F;
+        };
+        const auto setScale = [&](const char* value) {
+            panelClick("Distance per pixel");
+            shortcut(ImGuiKey_A);
+            ImGui::GetIO().AddInputCharactersUTF8(value);
+            frame();
+            key(ImGuiKey_Enter);
+        };
+        const ImVec2 originalPreview = previewVertex();
+        check(ui.HandleBrushScroll(1.0, true, false, false),
+              "Shift+wheel did not adjust the stamp.");
+        check(!samePosition(previewVertex(), originalPreview),
+              "Shift+wheel did not resize the stamp preview.");
+        check(ui.HandleBrushScroll(-1.0, true, false, false),
+              "Negative Shift+wheel did not adjust the stamp.");
+        check(samePosition(previewVertex(), originalPreview),
+              "Opposite wheel input did not restore the stamp preview size.");
+        selectBrushCombo("Distance unit", 0, 2, "Degrees");
+        check(samePosition(previewVertex(), originalPreview),
+              "Changing kilometres to degrees changed the stamp size.");
+        setScale("10");
+        const ImVec2 degreesPreview = previewVertex();
+        check(!samePosition(degreesPreview, originalPreview),
+              "Editing the degree scale did not change the stamp size.");
+        click(screen.x, screen.y);
+        std::vector<float> degreeElevations;
+        for (const auto& vertex : grid.GetSnapshot()->GetVertices()) {
+            degreeElevations.push_back(vertex.elevation);
+        }
+        check(degreeElevations[target] > 32000.0F, "Degree-scale stamp did not apply.");
+        shortcut(ImGuiKey_Z);
+        grid.SetPlanetRadius(12742.0);
+        check(samePosition(previewVertex(), degreesPreview),
+              "Changing planet radius did not preserve the degree scale.");
+        grid.SetPlanetRadius(6371.0);
+        selectBrushCombo("Distance unit", 0, 0, "Kilometres");
+        setScale("1111.94926644559");
+        check(samePosition(previewVertex(), degreesPreview),
+              "Degrees per pixel did not match projected distance at the planet radius.");
+        click(screen.x, screen.y);
+        const auto kilometreStamp = grid.GetSnapshot();
+        for (std::size_t i = 0; i < degreeElevations.size(); ++i) {
+            check(kilometreStamp->GetVertices()[i].elevation == degreeElevations[i],
+                  "Degree and equivalent kilometre stamps changed different elevations.");
+        }
+        shortcut(ImGuiKey_Z);
+        selectBrushCombo("Distance unit", 0, 1, "Miles");
+        check(samePosition(previewVertex(), degreesPreview),
+              "Changing kilometres to miles changed the stamp size.");
+        selectBrushCombo("Distance unit", 0, 2, "Degrees");
+        check(samePosition(previewVertex(), degreesPreview),
+              "Changing miles to degrees changed the stamp size.");
+        selectBrushCombo("Distance unit", 0, 0, "Kilometres");
+        setScale("2000");
         ImGui::GetIO().AddMousePosEvent(screen.x, screen.y);
         frame();
         check(!ImGui::GetIO().WantCaptureMouse, "Stamp target is covered by a UI window.");
-        check(ImGui::GetBackgroundDrawList()->VtxBuffer.empty(),
-              "Stamp preview appeared while the pointer was moving.");
-        for (int i = 0; i < 30; ++i) frame();
         check(!ImGui::GetBackgroundDrawList()->VtxBuffer.empty(),
-              "Stationary pointer did not display the stamp preview.");
+              "Stamp preview did not appear immediately on the globe.");
+        const auto firstPreviewVertex = ImGui::GetBackgroundDrawList()->VtxBuffer[0].pos;
+        ImGui::GetIO().AddMousePosEvent(screen.x + 20.0F, screen.y);
+        frame();
+        const auto& movedPreview = ImGui::GetBackgroundDrawList()->VtxBuffer;
+        check(!movedPreview.empty() &&
+              (movedPreview[0].pos.x != firstPreviewVertex.x ||
+               movedPreview[0].pos.y != firstPreviewVertex.y),
+              "Stamp preview did not follow the moving pointer.");
+        ImGui::GetIO().AddMousePosEvent(-10.0F, -10.0F);
+        frame();
+        check(ImGui::GetBackgroundDrawList()->VtxBuffer.empty(),
+              "Stamp preview appeared outside the globe.");
+        ImGui::GetIO().AddMousePosEvent(screen.x, screen.y);
+        frame();
         ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
         frame();
         const auto stamped = grid.GetSnapshot();
@@ -567,9 +775,17 @@ void testDialog(bool densityOnly, bool stampOnly = false) {
               "Stamp click did not change the target vertex.");
         ImGui::GetIO().AddMousePosEvent(screen.x + 100.0F, screen.y);
         frame();
+        check(!ImGui::GetBackgroundDrawList()->VtxBuffer.empty(),
+              "Stamp preview disappeared while dragging.");
         frame();
         check(grid.GetSnapshot() == stamped, "Dragging applied an additional stamp.");
         ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Middle, true);
+        frame();
+        check(!ImGui::GetBackgroundDrawList()->VtxBuffer.empty(),
+              "Stamp preview disappeared during middle-button navigation.");
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Middle, false);
         frame();
         shortcut(ImGuiKey_Z);
         check(grid.GetSnapshot()->GetVertices()[target].elevation == 0.0F,
@@ -577,8 +793,71 @@ void testDialog(bool densityOnly, bool stampOnly = false) {
         shortcut(ImGuiKey_Y);
         check(grid.GetSnapshot()->GetVertices()[target].elevation > 32000.0F,
               "Redo did not restore the stamp.");
+        const auto checkRotation = [&](double value) {
+            frame();
+            auto* rotationPanel = ImGui::FindWindowByName("###BrushParameters");
+            const auto id = rotationPanel->GetID("Clockwise rotation");
+            ImGui::SetScrollY(rotationPanel, 0.0F);
+            frame();
+            bool found = false;
+            for (float y = rotationPanel->InnerRect.Min.y + 2.0F;
+                 y < rotationPanel->InnerRect.Max.y && !found; y += 5.0F) {
+                for (float x = rotationPanel->InnerRect.Min.x + 10.0F;
+                     x < rotationPanel->InnerRect.Max.x; x += 14.0F) {
+                    ImGui::GetIO().AddMousePosEvent(x, y);
+                    frame();
+                    if (ImGui::GetCurrentContext()->HoveredId == id) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            check(found, "Stamp rotation slider was not found.");
+            ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            frame();
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, false);
+            frame();
+            const auto* state = ImGui::GetInputTextState(id);
+            check(state != nullptr, "Stamp rotation slider did not enter text mode.");
+            check(std::abs(std::stod(state->InitialTextA.Data) - value) < 0.01,
+                  "Stamp rotation panel did not show the expected angle.");
+            key(ImGuiKey_Enter);
+        };
+        const ImVec2 unrotated = previewVertex();
+        scroll(1.0, true, false);
+        check(camera.GetZoom() == 1.0F, "Alt+wheel zoomed while the stamp was selected.");
+        checkRotation(5.0);
+        check(!samePosition(previewVertex(), unrotated), "Alt+wheel did not rotate the preview.");
+        scroll(35.0, true, false);
+        checkRotation(180.0);
+        scroll(1.0, true, false);
+        checkRotation(-175.0);
+        scroll(-2.0, true, false);
+        checkRotation(175.0);
+        scroll(0.5, true, false);
+        checkRotation(177.5);
+        scroll(1.0, true, true);
+        checkRotation(177.5);
+        check(camera.GetZoom() == 1.0F, "Captured mouse wheel zoomed the globe.");
+        scroll(1.0, false, false);
+        check(camera.GetZoom() > 1.0F, "Unmodified mouse wheel did not zoom.");
+        checkRotation(177.5);
+        camera.Reset();
+        selectBrushCombo("Projection", 0, 2, "Equirectangular");
+        scroll(1.0, true, false);
+        check(camera.GetZoom() == 1.0F, "Alt+wheel zoomed for an equirectangular stamp.");
+        selectBrushCombo("Projection", 0, 1, "Azimuthal equidistant");
+        checkRotation(177.5);
+        scroll(1.0, true, false);
+        checkRotation(-177.5);
         selectMenuItem(3, 0, "Refresh brushes");
         check(ui.IsBrushActive(), "Refreshing scripts deactivated the raster stamp.");
+        selectMenuItem(3, 0, "Raster Stamp");
+        check(!ui.IsBrushActive(), "Raster stamp did not deactivate.");
+        scroll(1.0, true, false);
+        check(camera.GetZoom() > 1.0F, "Alt+wheel still intercepted zoom after deactivation.");
         return;
     }
 
@@ -2051,14 +2330,16 @@ int main(int argc, char** argv) {
     const bool memoryOnly = argc == 2 && std::string_view(argv[1]) == "--memory-status-bar";
     const bool densityOnly = argc == 2 && std::string_view(argv[1]) == "--planet-density";
     const bool stampOnly = argc == 2 && std::string_view(argv[1]) == "--raster-stamp";
+    const bool brushScrollOnly = argc == 2 && std::string_view(argv[1]) == "--brush-scroll";
     const char* suite = memoryOnly ? "Memory status bar" :
-                        densityOnly ? "Planet density" : stampOnly ? "Raster stamp" : "Raster file dialog";
+                        densityOnly ? "Planet density" : stampOnly ? "Raster stamp" :
+                        brushScrollOnly ? "Brush scroll" : "Raster file dialog";
     try {
         if (memoryOnly) {
             testMemoryStatusBar();
             testMemoryStatusBarWithDriver();
         } else {
-            testDialog(densityOnly, stampOnly);
+            testDialog(densityOnly, stampOnly, brushScrollOnly);
         }
         std::cout << suite << " tests passed.\n";
         return 0;

@@ -562,6 +562,20 @@ void verifyCancellation() {
     }
     check(threw, "Cancelled generation did not throw.");
 
+    GridGenerationControl gridProgress;
+    SphericalGrid controlledGrid(options, &gridProgress);
+    check(gridProgress.GetProgress() == 1.0F &&
+              controlledGrid.GetSnapshot()->GetVertices().size() == options.pointCount &&
+              controlledGrid.GetElevationLayer().GetValues().size() == options.pointCount,
+          "Controlled grid construction did not finish with its initialized layer.");
+    threw = false;
+    try {
+        SphericalGrid cancelledGrid(options, &cancelled);
+    } catch (const GridGenerationCancelled&) {
+        threw = true;
+    }
+    check(threw, "Cancelled grid construction did not throw.");
+
     SphericalGrid grid({1000, 0.0, 1});
     const auto before = grid.GetSnapshot();
     check(grid.GetSnapshot() == before, "Snapshot changed unexpectedly.");

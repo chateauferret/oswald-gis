@@ -150,7 +150,8 @@ public:
         std::vector<std::vector<float>> values;
     };
 
-    explicit SphericalGrid(const GridOptions& options = {});
+    explicit SphericalGrid(const GridOptions& options = {},
+                           GridGenerationControl* control = nullptr);
     void GenerateGrid(const GridOptions& options);
     void InstallSnapshot(std::shared_ptr<const SphericalGridSnapshot> snapshot);
     // Prepare without modifying this grid. Install on the same grid, with no intervening edits.

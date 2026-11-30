@@ -429,7 +429,7 @@ SphericalGridSnapshot::SphericalGridSnapshot(const GridOptions& options,
                                              GridGenerationControl* control)
     : options_(options) {
     validateOptions(options);
-    const float stageCount = static_cast<float>(options.relaxationIterations) + 1.0F;
+    const float stageCount = static_cast<float>(options.relaxationIterations) + 2.0F;
     const auto checkpoint = [&](float completedStages) {
         if (control == nullptr) {
             return;
@@ -1054,11 +1054,13 @@ std::vector<std::size_t> SphericalGridSnapshot::FindWithinRadius(
     return result;
 }
 
-SphericalGrid::SphericalGrid(const GridOptions& options) {
+SphericalGrid::SphericalGrid(const GridOptions& options, GridGenerationControl* control) {
     auto elevationLayer = std::make_unique<ElevationLayer>();
     activeLayer_ = elevationLayer.get();
     layers_.push_back(std::move(elevationLayer));
-    GenerateGrid(options);
+    auto snapshot = std::make_shared<const SphericalGridSnapshot>(options, control);
+    activeLayer_->SetElevations(std::vector<float>(snapshot->GetVertices().size(), 0.0F));
+    snapshot_.store(std::move(snapshot));
 }
 
 void SphericalGrid::GenerateGrid(const GridOptions& options) {

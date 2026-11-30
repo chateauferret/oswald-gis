@@ -13,7 +13,9 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
+#include <future>
 #include <iostream>
 #include <memory>
 
@@ -69,11 +71,24 @@ void cursorPosition(GLFWwindow* window, double x, double y) {
     activeCamera->HandleCursorPosition(x, y, down, captured);
 }
 
-void scroll(GLFWwindow*, double, double yOffset) {
+void scroll(GLFWwindow* window, double, double yOffset) {
     if (activeCamera == nullptr) {
         return;
     }
     const bool captured = ImGui::GetCurrentContext() != nullptr && ImGui::GetIO().WantCaptureMouse;
+    const bool altDown = glfwGetKey(window, GLFW_KEY_LEFT_ALT) == GLFW_PRESS ||
+                         glfwGetKey(window, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS;
+    const bool shiftDown = glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+                           glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+    const bool ctrlDown = glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS ||
+                          glfwGetKey(window, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS;
+    if (activeUiManager != nullptr &&
+        activeUiManager->HandleBrushScroll(yOffset, shiftDown, ctrlDown, captured)) {
+        return;
+    }
+    if (activeUiManager != nullptr && activeUiManager->HandleStampScroll(yOffset, altDown, captured)) {
+        return;
+    }
     activeCamera->HandleScroll(yOffset, captured);
 }
 
@@ -102,14 +117,6 @@ struct ImGuiSession {
 } // namespace
 
 int runApplication() {
-    GridOptions gridOptions;
-    gridOptions.relaxationIterations = 5;
-    SphericalGrid grid(gridOptions);
-    const auto snapshot = grid.GetSnapshot();
-    std::cout << "Generated " << snapshot->GetVertices().size() << " vertices and "
-              << snapshot->GetTriangleIndices().size() / 3 << " spherical faces.\n"
-              << std::flush;
-
     glfwSetErrorCallback(reportGlfwError);
     if (glfwInit() != GLFW_TRUE) {
         std::cerr << "Failed to initialize GLFW.\n";
@@ -142,7 +149,6 @@ int runApplication() {
 
     glfwSetFramebufferSizeCallback(window.get(), resizeFramebuffer);
     CameraController camera;
-    activeCamera = &camera;
     glfwSetMouseButtonCallback(window.get(), mouseButton);
     glfwSetCursorPosCallback(window.get(), cursorPosition);
     glfwSetScrollCallback(window.get(), scroll);
@@ -152,6 +158,63 @@ int runApplication() {
     int framebufferHeight = 0;
     glfwGetFramebufferSize(window.get(), &framebufferWidth, &framebufferHeight);
     resizeFramebuffer(window.get(), framebufferWidth, framebufferHeight);
+
+    GridOptions gridOptions;
+    gridOptions.relaxationIterations = 5;
+    GridGenerationControl generationControl;
+    auto gridFuture = std::async(std::launch::async, [&] {
+        return std::make_unique<SphericalGrid>(gridOptions, &generationControl);
+    });
+    bool cancelRequested = false;
+    while (gridFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        glfwPollEvents();
+        if (glfwWindowShouldClose(window.get()) == GLFW_TRUE) {
+            generationControl.Cancel();
+            break;
+        }
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+        const auto display = ImGui::GetIO().DisplaySize;
+        ImGui::SetNextWindowPos(ImVec2(display.x * 0.5F, display.y * 0.5F),
+                                ImGuiCond_Always, ImVec2(0.5F, 0.5F));
+        ImGui::Begin("Generating Grid", nullptr,
+                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+        ImGui::Text("Generating %zu points...", gridOptions.pointCount);
+        ImGui::ProgressBar(generationControl.GetProgress(), ImVec2(320.0F, 0.0F));
+        ImGui::BeginDisabled(cancelRequested);
+        if (ImGui::Button("Cancel")) {
+            generationControl.Cancel();
+            cancelRequested = true;
+        }
+        ImGui::EndDisabled();
+        if (cancelRequested) {
+            ImGui::SameLine();
+            ImGui::TextUnformatted("Cancelling after the current stage.");
+        }
+        ImGui::End();
+        glfwGetFramebufferSize(window.get(), &framebufferWidth, &framebufferHeight);
+        glClearColor(0.06F, 0.08F, 0.12F, 1.0F);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        ImGui::Render();
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        glfwSwapBuffers(window.get());
+    }
+    if (generationControl.IsCancelled()) {
+        try {
+            gridFuture.get();
+        } catch (const GridGenerationCancelled&) {
+        }
+        return 0;
+    }
+    auto grid = gridFuture.get();
+    const auto snapshot = grid->GetSnapshot();
+    std::cout << "Generated " << snapshot->GetVertices().size() << " vertices and "
+              << snapshot->GetTriangleIndices().size() / 3 << " spherical faces.\n"
+              << std::flush;
+
+    activeCamera = &camera;
 
     const std::filesystem::path resources(OSWALD_RESOURCE_DIR);
     GlobeRenderer renderer(resources / "shaders");
@@ -175,7 +238,7 @@ int runApplication() {
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
         try {
-            if (ui.Render(grid, renderer, camera.GetModelMatrix(), camera.GetZoom())) {
+            if (ui.Render(*grid, renderer, camera.GetModelMatrix(), camera.GetZoom())) {
                 glfwSetWindowShouldClose(window.get(), GLFW_TRUE);
             }
         } catch (const std::exception& error) {

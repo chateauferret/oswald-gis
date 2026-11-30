@@ -601,6 +601,13 @@ values and stages updates before writing; failures are reported in the panel
 without partial edits. The button is disabled during a stroke or without an
 active layer.
 
+With the pointer outside UI controls, Shift+wheel multiplies the brush radius
+by 1.1 per upward wheel step (and divides it by 1.1 per downward step);
+Ctrl+wheel adjusts falloff by 5 percentage points per step,
+within the panel's ranges, instead of zooming. These shortcuts also work for
+radius selection. If both modifiers are held, Shift takes precedence. Ordinary
+wheel input still zooms, and scrolling over UI controls remains with the UI.
+
 ### Raster Stamp
 
 Brushes -> Raster Stamp applies a raster once per click to the active layer; dragging
@@ -611,17 +618,29 @@ from the supported elevation range. Replace, Add, Subtract, Minimum and Maximum
 use the same destination and clamping rules as noise brushes.
 
 The selected projection may be orthographic, azimuthal equidistant, or
-equirectangular on the project's spherical planet. Scale is kilometres or miles
-per pixel; changing units preserves the physical scale. Positive rotation is
-clockwise; equirectangular stamps do not rotate and their edges follow parallels
-and meridians. Projection regions outside the valid hemisphere, antipode or
+equirectangular on the project's spherical planet. Scale is kilometres, miles,
+or degrees per pixel; changing units preserves the physical scale. Degrees
+measure projected distance in units of the planet's radius (one degree is
+radius times pi/180); the spherical footprint depends on the projection.
+If the planet radius changes while degrees are selected, the angular scale is
+preserved. Positive rotation is clockwise. With the pointer outside UI controls,
+Alt+wheel rotates the stamp by 5 degrees per wheel step, wrapping through
++180/-180 instead of zooming. Equirectangular stamps do not rotate and their
+edges follow parallels and meridians; Alt+wheel leaves their rotation unchanged
+and does not zoom. Projection regions outside the valid hemisphere, antipode or
 latitude range are clipped. Mask choices are none, source alpha, luminance of
 a separate same-sized image, or rectangular-edge falloff. The falloff percentage
 sets the width of the fade as a fraction of each half-dimension. Mask weight
 and selection weight are multiplied once. Stamps stage edits before committing
 one undoable command.
 
-The image preview appears after the pointer rests for 0.35 seconds and is hidden
+Shift+wheel multiplies the stamp's distance-per-pixel scale by 1.1 per upward
+step and divides it by 1.1 per downward step;
+Ctrl+wheel adjusts its falloff by 5 percentage points, including when a
+different mask is selected. Shift takes precedence over Ctrl and Alt; Ctrl
+takes precedence over Alt.
+
+The image preview follows the pointer whenever it is over the globe, including
 while moving or dragging. It uses the same inverse projection, footprint and
 mask as stamping, rendered as a textured spherical mesh. For preview only,
 images larger than 512 pixels are downsampled; the application samples the
@@ -923,8 +942,11 @@ required to run the application.
 
 ### 10.4 Phase 2 Verification
 
-The application generates the default model at startup and prints its vertex
-and face counts. Phase 3 now renders this model in the viewport.
+The application opens its window before generating the default model on a
+worker thread. A progress window remains responsive during generation; Cancel
+or closing the window stops startup after the current generation stage. On
+success the application prints the vertex and face counts and renders the
+model in the viewport.
 
 ```bash
 cmake --build build/ninja --target oswald_gis spherical_grid_tests

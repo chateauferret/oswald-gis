@@ -43,6 +43,8 @@ public:
                 const glm::mat4& modelMatrix = glm::mat4(1.0F), float zoom = 1.0F);
     const UndoStack& GetUndoStack() const { return undoStack_; }
     bool IsBrushActive() const { return stampActive_ || brushTools_.IsActive() || selectionMode_ != SelectionMode::None; }
+    bool HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown, bool captureMouse);
+    bool HandleStampScroll(double yOffset, bool altDown, bool captureMouse);
     void SetCameraController(CameraController* camera) { camera_ = camera; }
     CameraController* GetCameraController() const { return camera_; }
     ComputeBackendPreference GetComputeBackendPreference() const {
@@ -55,6 +57,7 @@ private:
     friend class RasterImportCommand;
     friend class BrushStrokeCommand;
     friend class CursorLatencyProfileAccess;
+    friend class UIManagerTestAccess;
 
     struct Stroke {
         std::vector<float> original;
@@ -90,7 +93,7 @@ private:
     void RenderGridProgressDialog();
     void NavigateRasterDirectory(const std::filesystem::path& directory);
     void RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer);
-    void RenderStampPanel();
+    void RenderStampPanel(const SphericalGrid& grid);
     void ProcessStampInput(SphericalGrid& grid, GlobeRenderer& renderer,
                            const glm::mat4& modelMatrix, float zoom);
     void LoadStampImage(bool mask, const std::filesystem::path& path);
@@ -235,7 +238,9 @@ private:
     RasterDialogTarget rasterDialogTarget_ = RasterDialogTarget::Global;
     bool stampActive_ = false;
     StampSettings stampSettings_;
-    BrushDistanceUnit stampUnit_ = BrushDistanceUnit::Kilometres;
+    enum class StampScaleUnit { Kilometres, Miles, Degrees };
+    StampScaleUnit stampUnit_ = StampScaleUnit::Kilometres;
+    double stampScale_ = 1.0;
     std::string stampPath_;
     std::string stampMaskPath_;
     std::optional<StampRaster> stampImage_;
@@ -243,8 +248,6 @@ private:
     std::string stampError_;
     GLuint stampTexture_ = 0;
     bool stampTextureDirty_ = true;
-    glm::vec2 stampLastMouse_{-1.0F, -1.0F};
-    double stampLastMotion_ = 0.0;
     RasterFileBrowser rasterBrowser_;
     std::filesystem::path selectedRasterPath_;
     bool selectedRasterIsDirectory_ = false;

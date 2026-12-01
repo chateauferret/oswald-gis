@@ -293,6 +293,8 @@ void GlobeRenderer::UploadMesh(std::span<const GridVertex> vertices,
         glDeleteBuffers(1, &buffer);
     }
     resources_.layerElevationBuffers.clear();
+    // The stack's buffers were just freed; callers re-establish it with SetLayerStack.
+    ClearLayerStack();
     glNamedBufferData(resources_.positionBuffer, positionBytes, positions.data(), GL_STATIC_DRAW);
     glNamedBufferData(resources_.elevationBuffer, elevationBytes, elevations.data(), GL_DYNAMIC_DRAW);
     glNamedBufferData(resources_.compositeElevationBuffer, elevationBytes, nullptr, GL_DYNAMIC_DRAW);

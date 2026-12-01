@@ -438,23 +438,58 @@ void UIManager::StartGridGeneration(SphericalGrid& grid, GlobeRenderer& renderer
     gridFuture_ = std::async(std::launch::async, generate, gridControl_.get());
 }
 
+void UIManager::StartGridOptimisation(std::shared_ptr<const SphericalGridSnapshot> snapshot,
+                                      float spacingRatio) {
+    optimiseBefore_ = snapshot;
+    gridControl_ = std::make_unique<GridGenerationControl>();
+    gridCancelRequested_ = false;
+    gridProgressOpen_ = true;
+    gridFuture_ = std::async(std::launch::async,
+        [snapshot = std::move(snapshot), spacingRatio](GridGenerationControl* control)
+            -> GeneratedGrid {
+            return snapshot->OptimiseDensity(spacingRatio, control);
+        }, gridControl_.get());
+}
+
 void UIManager::PollGridGeneration(SphericalGrid& grid, GlobeRenderer& renderer) {
     if (!gridFuture_.valid() ||
         gridFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
         return;
     }
+    const auto optimiseBefore = std::move(optimiseBefore_);
+    optimiseBefore_.reset();
     try {
         auto generated = gridFuture_.get();
         if (gridControl_->IsCancelled()) {
             throw GridGenerationCancelled();
         }
-        InstallGeneratedGrid(grid, renderer, std::move(generated));
+        if (optimiseBefore) {
+            auto optimised = std::get<std::shared_ptr<const SphericalGridSnapshot>>(
+                std::move(generated));
+            if (optimised) {
+                undoStack_.Execute(std::make_unique<AdaptiveMeshCommand>(
+                    grid, renderer, optimiseBefore, std::move(optimised)));
+                SyncLayerStack(grid, renderer);
+            } else {
+                meshError_ = "There is no variation in terrain height to optimise for.";
+                meshErrorOpen_ = true;
+            }
+        } else {
+            InstallGeneratedGrid(grid, renderer, std::move(generated));
+        }
     } catch (const GridGenerationCancelled&) {
-        options_ = previousOptions_;
+        if (!optimiseBefore) {
+            options_ = previousOptions_;
+        }
     } catch (const std::exception& error) {
-        options_ = previousOptions_;
-        legendError_ = std::string("Grid generation failed: ") + error.what();
-        legendErrorOpen_ = true;
+        if (optimiseBefore) {
+            meshError_ = std::string("Optimisation failed: ") + error.what();
+            meshErrorOpen_ = true;
+        } else {
+            options_ = previousOptions_;
+            legendError_ = std::string("Grid generation failed: ") + error.what();
+            legendErrorOpen_ = true;
+        }
     }
     gridFuture_ = {};
     gridControl_.reset();
@@ -476,7 +511,11 @@ void UIManager::RenderGridProgressDialog() {
         return;
     }
     const float progress = gridControl_ ? gridControl_->GetProgress() : 0.0F;
-    ImGui::Text("Generating %zu points...", options_.pointCount);
+    if (optimiseBefore_) {
+        ImGui::Text("Optimising %zu points...", optimiseBefore_->GetVertices().size());
+    } else {
+        ImGui::Text("Generating %zu points...", options_.pointCount);
+    }
     ImGui::ProgressBar(progress, ImVec2(320.0F, 0.0F));
     ImGui::BeginDisabled(gridCancelRequested_);
     if (ImGui::Button("Cancel") && gridControl_) {
@@ -1568,6 +1607,44 @@ void UIManager::RenderAbsoluteMagnitudeNoiseDialog(SphericalGrid& grid, GlobeRen
     ImGui::SameLine();
     if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
         absoluteMagnitudeNoiseError_.clear();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void UIManager::RenderOptimiseGridDialog(SphericalGrid& grid, GlobeRenderer& renderer) {
+    if (optimiseGridOpen_) {
+        ImGui::OpenPopup("Optimise Grid");
+        optimiseGridOpen_ = false;
+    }
+    if (!ImGui::BeginPopupModal("Optimise Grid", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        return;
+    }
+    const auto snapshot = grid.GetSnapshot();
+    ImGui::SliderFloat("Spacing ratio", &pendingOptimiseRatio_, 1.0F, 16.0F, "%.1f",
+                       ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 480.0F);
+    ImGui::TextWrapped("Moves points from flat terrain and abyssal plains to steep terrain, keeping about the same number of points. The ratio is the average spacing between points in the flattest areas divided by that in the steepest; 1 gives uniform spacing. %s",
+                       snapshot->HasSelection() ? "Only the selected region is optimised."
+                                                : "With no selection, the whole grid is optimised.");
+    if (!optimiseGridError_.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0F, 0.35F, 0.3F, 1.0F));
+        ImGui::TextWrapped("%s", optimiseGridError_.c_str());
+        ImGui::PopStyleColor();
+    }
+    ImGui::PopTextWrapPos();
+    if (ImGui::Button("Optimise")) {
+        try {
+            StartGridOptimisation(snapshot, pendingOptimiseRatio_);
+            optimiseGridError_.clear();
+            ImGui::CloseCurrentPopup();
+        } catch (const std::exception& error) {
+            optimiseGridError_ = error.what();
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        optimiseGridError_.clear();
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
@@ -3462,6 +3539,10 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 }
             }
             ImGui::EndDisabled();
+            if (ImGui::MenuItem("Optimise...", nullptr, false, !projectBusy)) {
+                optimiseGridError_.clear();
+                optimiseGridOpen_ = true;
+            }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
@@ -3806,6 +3887,8 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     const bool noiseDialog = absoluteMagnitudeNoiseOpen_ ||
         ImGui::IsPopupOpen("Absolute Magnitude Noise");
     RenderAbsoluteMagnitudeNoiseDialog(grid, renderer);
+    const bool optimiseDialog = optimiseGridOpen_ || ImGui::IsPopupOpen("Optimise Grid");
+    RenderOptimiseGridDialog(grid, renderer);
     if (fillBasinsErrorOpen_) {
         ImGui::OpenPopup("Fill Basins Error");
         fillBasinsErrorOpen_ = false;
@@ -3823,7 +3906,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         !valueSelectionDialog && !fillFilterDialog && !fillBasinsDialog &&
         !inciseFlowDialog && !precipitonDialog && !thermalWeatheringDialog &&
         !glacialErosionDialog && !cratonicGroovingDialog && !cratonicScourDialog &&
-        !noiseDialog && !projectModal) {
+        !noiseDialog && !optimiseDialog && !projectModal) {
         RenderBrushPanel(grid, renderer);
         RenderStampPanel(grid);
         RenderSelectionPanel();
@@ -3832,7 +3915,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         !valueSelectionDialog && !fillFilterDialog && !fillBasinsDialog &&
         !inciseFlowDialog && !precipitonDialog && !thermalWeatheringDialog &&
         !glacialErosionDialog && !cratonicGroovingDialog && !cratonicScourDialog &&
-        !noiseDialog && !projectModal) {
+        !noiseDialog && !optimiseDialog && !projectModal) {
         ProcessBrushInput(grid, renderer, modelMatrix, zoom);
         ProcessStampInput(grid, renderer, modelMatrix, zoom);
         ProcessSelectionInput(grid, renderer, modelMatrix, zoom);

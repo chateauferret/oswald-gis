@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -697,6 +698,108 @@ void verifyDensityResampling() {
     }
 }
 
+double meanIncidentEdgeLength(const SphericalGridSnapshot& snapshot, auto inBand) {
+    const auto& vertices = snapshot.GetVertices();
+    const auto& edges = snapshot.GetHalfEdges();
+    double sum = 0.0;
+    std::size_t count = 0;
+    for (const auto& edge : edges) {
+        const auto& a = vertices[static_cast<std::size_t>(edge.originVertex)];
+        const auto& b = vertices[static_cast<std::size_t>(edges[static_cast<std::size_t>(
+            edge.nextEdge)].originVertex)];
+        if (inBand(a.position) && inBand(b.position)) {
+            sum += glm::length(a.position - b.position);
+            ++count;
+        }
+    }
+    check(count > 0, "No edges in the measured band.");
+    return sum / static_cast<double>(count);
+}
+
+void verifyOptimisation() {
+    SphericalGrid grid({6000, 0.0, 77, 8});
+    std::vector<float> elevations;
+    for (const auto& vertex : grid.GetSnapshot()->GetVertices()) {
+        const auto& p = vertex.position;
+        elevations.push_back(p.z > 0.4F ? 2000.0F * std::sin(25.0F * p.x) * std::sin(25.0F * p.y)
+                                        : 0.0F);
+    }
+    grid.SetElevations(elevations);
+    const auto original = grid.GetSnapshot();
+    expectInvalid([&] { original->OptimiseDensity(0.5F); });
+    expectInvalid([&] { original->OptimiseDensity(std::nanf("")); });
+
+    const auto optimised = original->OptimiseDensity(4.0F);
+    check(optimised != nullptr, "Optimisation returned no grid for varied terrain.");
+    verifyTopology(*optimised);
+    const double countRatio = static_cast<double>(optimised->GetVertices().size()) /
+                              static_cast<double>(original->GetVertices().size());
+    check(countRatio > 0.97 && countRatio < 1.03, "Optimisation changed the point count too much.");
+    const auto busy = [](const glm::vec3& p) { return p.z > 0.6F; };
+    const auto quiet = [](const glm::vec3& p) { return p.z < 0.0F; };
+    const double before = meanIncidentEdgeLength(*original, quiet) /
+                          meanIncidentEdgeLength(*original, busy);
+    const double after = meanIncidentEdgeLength(*optimised, quiet) /
+                         meanIncidentEdgeLength(*optimised, busy);
+    check(before < 1.3 && after > 2.0 && after < 6.0,
+          "Optimisation did not produce the requested spacing contrast.");
+    for (const auto& vertex : optimised->GetVertices()) {
+        check(std::isfinite(vertex.elevation) && vertex.selectionWeight == 0.0F,
+              "Optimisation produced invalid attributes.");
+    }
+
+    GridGenerationControl progress;
+    check(original->OptimiseDensity(4.0F, &progress) != nullptr &&
+          progress.GetProgress() >= 0.9F, "Optimisation did not report progress.");
+    GridGenerationControl cancelled;
+    cancelled.Cancel();
+    bool wasCancelled = false;
+    try {
+        original->OptimiseDensity(4.0F, &cancelled);
+    } catch (const GridGenerationCancelled&) {
+        wasCancelled = true;
+    }
+    check(wasCancelled, "Optimisation ignored cancellation.");
+
+    const auto uniformRatio = original->OptimiseDensity(1.0F);
+    check(uniformRatio != nullptr, "Unit ratio optimisation failed.");
+    verifyTopology(*uniformRatio);
+
+    SphericalGrid flat({2000, 0.0, 5});
+    check(flat.GetSnapshot()->OptimiseDensity(4.0F) == nullptr,
+          "Flat terrain should have nothing to optimise.");
+
+    std::vector<float> selection;
+    for (const auto& vertex : original->GetVertices()) {
+        selection.push_back(vertex.position.y > 0.0F ? 1.0F : 0.0F);
+    }
+    grid.SetSelectionWeights(selection, true);
+    const auto selected = grid.GetSnapshot();
+    const auto regional = selected->OptimiseDensity(4.0F);
+    check(regional != nullptr, "Regional optimisation failed.");
+    verifyTopology(*regional);
+    check(regional->HasSelection() && regional->GetVertices().size() > 5800 &&
+          regional->GetVertices().size() < 6200, "Regional optimisation changed the point count.");
+    std::size_t preserved = 0;
+    std::size_t unselected = 0;
+    std::unordered_set<std::uint64_t> kept;
+    const auto key = [](const glm::vec3& p) {
+        return std::hash<float>{}(p.x) ^ (std::hash<float>{}(p.y) << 1) ^
+               (std::hash<float>{}(p.z) << 2);
+    };
+    for (const auto& vertex : regional->GetVertices()) {
+        kept.insert(key(vertex.position));
+    }
+    for (const auto& vertex : selected->GetVertices()) {
+        if (vertex.selectionWeight < 0.5F) {
+            ++unselected;
+            preserved += kept.contains(key(vertex.position)) ? 1U : 0U;
+        }
+    }
+    check(unselected > 0 && preserved == unselected,
+          "Regional optimisation moved points outside the selection.");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -727,6 +830,7 @@ int main(int argc, char** argv) {
             verifyCancellation();
             verifyPlanetRadius();
             verifyDensityResampling();
+            verifyOptimisation();
         }
         std::cout << "Spherical grid tests passed.\n";
         return 0;

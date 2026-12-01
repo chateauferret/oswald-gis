@@ -6,12 +6,16 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <future>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -349,7 +353,8 @@ void triangulate(const std::vector<GridVertex>& vertices,
 
 // One Lloyd step: move every site to the centroid of its spherical Voronoi cell.
 void relaxOnce(std::vector<GridVertex>& vertices, const std::vector<std::uint32_t>& indices,
-               const std::vector<bool>* movable = nullptr, double damping = 1.0) {
+               const std::vector<bool>* movable = nullptr, double damping = 1.0,
+               const std::vector<double>* density = nullptr) {
     std::vector<glm::dvec3> sums(vertices.size(), glm::dvec3(0.0));
     for (std::size_t face = 0; face + 2 < indices.size(); face += 3) {
         const std::array<std::uint32_t, 3> corner{indices[face], indices[face + 1], indices[face + 2]};
@@ -366,6 +371,9 @@ void relaxOnce(std::vector<GridVertex>& vertices, const std::vector<std::uint32_
             continue;
         }
         const glm::dvec3 circumcenter = normal / length;
+        const double weight = density == nullptr
+            ? 1.0
+            : ((*density)[corner[0]] + (*density)[corner[1]] + (*density)[corner[2]]) / 3.0;
         // The cell of each site inside this triangle is the quad (site, mid, circumcenter, mid).
         for (std::size_t i = 0; i < 3; ++i) {
             const glm::dvec3& a = p[i];
@@ -373,7 +381,7 @@ void relaxOnce(std::vector<GridVertex>& vertices, const std::vector<std::uint32_
             const glm::dvec3 m2 = 0.5 * (a + p[(i + 2) % 3]);
             const auto accumulate = [&](const glm::dvec3& b, const glm::dvec3& c) {
                 // Signed area keeps obtuse triangles (circumcenter outside) correct.
-                const double area = 0.5 * glm::dot(glm::cross(b - a, c - a), a);
+                const double area = weight * 0.5 * glm::dot(glm::cross(b - a, c - a), a);
                 sums[corner[i]] += area * (a + b + c) / 3.0;
             };
             // Orient the fan consistently regardless of vertex winding.
@@ -1011,6 +1019,287 @@ std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::CoarsenSelec
             triangulate(vertices, edges, indices);
         }
     }
+    return std::shared_ptr<const SphericalGridSnapshot>(new SphericalGridSnapshot(
+        options_, std::move(vertices), std::move(indices),
+        std::move(refinementVertices), selectionActive_));
+}
+
+namespace {
+
+template <class Function>
+void parallelFor(std::size_t count, Function function) {
+    const std::size_t workers = std::clamp<std::size_t>(
+        std::thread::hardware_concurrency(), 1, std::max<std::size_t>(1, count / 4096));
+    std::vector<std::future<void>> tasks;
+    tasks.reserve(workers);
+    for (std::size_t worker = 0; worker < workers; ++worker) {
+        const std::size_t begin = count * worker / workers;
+        const std::size_t end = count * (worker + 1) / workers;
+        tasks.push_back(std::async(std::launch::async, [&function, begin, end] {
+            for (std::size_t i = begin; i < end; ++i) {
+                function(i);
+            }
+        }));
+    }
+    for (auto& task : tasks) {
+        task.get();
+    }
+}
+
+} // namespace
+
+std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::OptimiseDensity(
+    float spacingRatio, GridGenerationControl* control) const {
+    const auto checkCancelled = [control] {
+        if (control != nullptr && control->IsCancelled()) {
+            throw GridGenerationCancelled();
+        }
+    };
+    const auto reportProgress = [control](float progress) {
+        if (control != nullptr) {
+            control->SetProgress(progress);
+        }
+    };
+    if (!std::isfinite(spacingRatio) || spacingRatio < 1.0F || spacingRatio > 64.0F) {
+        throw std::invalid_argument("Optimisation spacing ratio must be finite and in [1, 64].");
+    }
+    const std::size_t count = vertices_.size();
+    if (count < 8) {
+        return nullptr;
+    }
+    std::vector<std::int32_t> firstEdges(count, -1);
+    for (std::size_t edge = 0; edge < halfEdges_.size(); ++edge) {
+        const auto origin = static_cast<std::size_t>(halfEdges_[edge].originVertex);
+        if (firstEdges[origin] < 0) {
+            firstEdges[origin] = static_cast<std::int32_t>(edge);
+        }
+    }
+    const auto forEachNeighbor = [&](std::size_t vertex, auto&& visit) {
+        if (firstEdges[vertex] < 0) {
+            return;
+        }
+        const auto first = firstEdges[vertex];
+        auto edge = first;
+        do {
+            const auto& current = halfEdges_[static_cast<std::size_t>(edge)];
+            visit(static_cast<std::size_t>(
+                halfEdges_[static_cast<std::size_t>(current.nextEdge)].originVertex));
+            edge = halfEdges_[static_cast<std::size_t>(current.twinEdge)].nextEdge;
+        } while (edge != first);
+    };
+
+    // With a selection, only interior selected sites are replaced; the seam and everything
+    // outside stay fixed so the optimised region joins the rest of the mesh.
+    std::vector<bool> inRegion(count, true);
+    std::vector<bool> movable(count, true);
+    if (selectionActive_) {
+        for (std::size_t i = 0; i < count; ++i) {
+            inRegion[i] = vertices_[i].selectionWeight >= 0.5F;
+            bool unselectedNeighbor = false;
+            forEachNeighbor(i, [&](std::size_t neighbor) {
+                unselectedNeighbor |= vertices_[neighbor].selectionWeight < 0.5F;
+            });
+            movable[i] = inRegion[i] && !unselectedNeighbor;
+        }
+    }
+    const std::size_t movableCount = static_cast<std::size_t>(
+        std::count(movable.begin(), movable.end(), true));
+    if (movableCount < 4) {
+        return nullptr;
+    }
+
+    reportProgress(0.02F);
+    checkCancelled();
+    // Steepness is the largest slope to any neighbor, smoothed so that each site reflects
+    // the terrain around it as well as at it.
+    std::vector<double> steepness(count, 0.0);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto a = unitDirection(glm::dvec3(vertices_[i].position));
+        forEachNeighbor(i, [&](std::size_t neighbor) {
+            const auto b = unitDirection(glm::dvec3(vertices_[neighbor].position));
+            const double arc = std::acos(std::clamp(glm::dot(a, b), -1.0, 1.0));
+            if (arc > 0.0) {
+                steepness[i] = std::max(steepness[i],
+                    std::abs(static_cast<double>(vertices_[neighbor].elevation) -
+                             vertices_[i].elevation) / arc);
+            }
+        });
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        auto smoothed = steepness;
+        for (std::size_t i = 0; i < count; ++i) {
+            double sum = 0.0;
+            std::size_t degree = 0;
+            forEachNeighbor(i, [&](std::size_t neighbor) {
+                sum += steepness[neighbor];
+                ++degree;
+            });
+            if (degree > 0) {
+                smoothed[i] = 0.5 * steepness[i] + 0.5 * sum / static_cast<double>(degree);
+            }
+        }
+        steepness = std::move(smoothed);
+    }
+    std::vector<double> regionSteepness;
+    regionSteepness.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (inRegion[i]) {
+            regionSteepness.push_back(steepness[i]);
+        }
+    }
+    const double maximumSteepness = *std::max_element(regionSteepness.begin(),
+                                                      regionSteepness.end());
+    if (maximumSteepness <= 1e-9) {
+        return nullptr;
+    }
+    // A high percentile keeps a few extreme cliffs from flattening everything else to "quiet".
+    const auto rank = regionSteepness.begin() +
+        static_cast<std::ptrdiff_t>((regionSteepness.size() - 1) * 95 / 100);
+    std::nth_element(regionSteepness.begin(), rank, regionSteepness.end());
+    const double scale = *rank > 1e-9 ? *rank : maximumSteepness;
+
+    // Point density is proportional to the inverse square of the desired spacing, which
+    // varies linearly from 1 (flattest) to 1/ratio (steepest).
+    std::vector<double> density(count, 1.0);
+    for (std::size_t i = 0; i < count; ++i) {
+        const double busy = std::clamp(steepness[i] / scale, 0.0, 1.0);
+        const double factor = 1.0 + (static_cast<double>(spacingRatio) - 1.0) * busy;
+        density[i] = factor * factor;
+    }
+
+    struct SourceFace {
+        std::array<std::uint32_t, 3> corners;
+        double cumulativeWeight;
+    };
+    std::vector<SourceFace> sourceFaces;
+    double totalWeight = 0.0;
+    for (std::size_t face = 0; face < triangleIndices_.size() / 3; ++face) {
+        const std::array<std::uint32_t, 3> corners{triangleIndices_[3 * face],
+            triangleIndices_[3 * face + 1], triangleIndices_[3 * face + 2]};
+        if (selectionActive_ && !(inRegion[corners[0]] && inRegion[corners[1]] &&
+                                  inRegion[corners[2]])) {
+            continue;
+        }
+        const auto a = unitDirection(glm::dvec3(vertices_[corners[0]].position));
+        const auto b = unitDirection(glm::dvec3(vertices_[corners[1]].position));
+        const auto c = unitDirection(glm::dvec3(vertices_[corners[2]].position));
+        const double area = 2.0 * std::atan2(std::abs(glm::dot(a, glm::cross(b, c))),
+            1.0 + glm::dot(a, b) + glm::dot(b, c) + glm::dot(c, a));
+        if (area > 0.0 && std::isfinite(area)) {
+            totalWeight += area * (density[corners[0]] + density[corners[1]] +
+                                   density[corners[2]]) / 3.0;
+            sourceFaces.push_back({corners, totalWeight});
+        }
+    }
+    if (sourceFaces.empty()) {
+        return nullptr;
+    }
+
+    reportProgress(0.06F);
+    checkCancelled();
+    std::vector<GridVertex> vertices;
+    std::vector<std::uint8_t> refinementVertices;
+    std::vector<bool> movableNew;
+    vertices.reserve(count);
+    refinementVertices.reserve(count);
+    movableNew.reserve(count);
+    std::unordered_set<std::uint64_t> occupied;
+    occupied.reserve(count * 2);
+    const auto quantize = [](const glm::vec3& position) {
+        const auto direction = unitDirection(glm::dvec3(position));
+        const auto axis = [](double value) {
+            return static_cast<std::uint64_t>(std::llround(value * 1.0e6) + 1'000'000);
+        };
+        return (axis(direction.x) << 42) | (axis(direction.y) << 21) | axis(direction.z);
+    };
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!movable[i]) {
+            vertices.push_back(vertices_[i]);
+            refinementVertices.push_back(refinementVertices_[i]);
+            movableNew.push_back(false);
+            occupied.insert(quantize(vertices_[i].position));
+        }
+    }
+    std::mt19937_64 random(options_.seed);
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    // Stratified along the cumulative weight so that each face receives its share of points.
+    for (std::size_t i = 0; i < movableCount; ++i) {
+        const double target = (static_cast<double>(i) + unit(random)) /
+                              static_cast<double>(movableCount) * totalWeight;
+        auto face = std::lower_bound(sourceFaces.begin(), sourceFaces.end(), target,
+            [](const SourceFace& candidate, double value) {
+                return candidate.cumulativeWeight < value;
+            });
+        if (face == sourceFaces.end()) {
+            --face;
+        }
+        const double r1 = std::sqrt(unit(random));
+        const double r2 = unit(random);
+        const auto a = unitDirection(glm::dvec3(vertices_[face->corners[0]].position));
+        const auto b = unitDirection(glm::dvec3(vertices_[face->corners[1]].position));
+        const auto c = unitDirection(glm::dvec3(vertices_[face->corners[2]].position));
+        const glm::vec3 position(unitDirection(
+            (1.0 - r1) * a + r1 * (1.0 - r2) * b + r1 * r2 * c));
+        if (!occupied.insert(quantize(position)).second) {
+            continue;
+        }
+        vertices.push_back({position, 0.0F, 0.0F});
+        refinementVertices.push_back(0);
+        movableNew.push_back(true);
+    }
+    if (vertices.size() < 4) {
+        return nullptr;
+    }
+
+    reportProgress(0.10F);
+    const GridInterpolator interpolator(*this);
+    std::vector<double> relaxationDensity(vertices.size(), 1.0);
+    std::vector<std::uint32_t> indices;
+    std::vector<HalfEdge> edges;
+    const int relaxationPasses = static_cast<int>(options_.relaxationIterations);
+    // Each pass is a triangulation plus a density-weighted Lloyd step; the final triangulation
+    // and attribute sampling account for the remainder of the progress range.
+    const auto passProgress = [&](int pass) {
+        return 0.10F + 0.80F * static_cast<float>(pass) / static_cast<float>(std::max(relaxationPasses, 1));
+    };
+    for (int pass = 0; pass <= relaxationPasses; ++pass) {
+        checkCancelled();
+        indices.clear();
+        edges.clear();
+        triangulate(vertices, edges, indices);
+        reportProgress(passProgress(pass) + 0.4F * (passProgress(1) - passProgress(0)));
+        if (pass == relaxationPasses) {
+            break;
+        }
+        checkCancelled();
+        parallelFor(vertices.size(), [&](std::size_t i) {
+            const auto sample = interpolator.Locate(vertices[i].position);
+            // Lloyd's algorithm yields point density proportional to the square root of
+            // its weight, so square the desired density.
+            const double target = sample.Apply([&](auto index) { return density[index]; });
+            relaxationDensity[i] = target * target;
+        });
+        checkCancelled();
+        relaxOnce(vertices, indices, &movableNew, 1.0, &relaxationDensity);
+        reportProgress(passProgress(pass + 1));
+    }
+
+    checkCancelled();
+    parallelFor(vertices.size(), [&](std::size_t i) {
+        if (!movableNew[i]) {
+            return;
+        }
+        const auto sample = interpolator.Locate(vertices[i].position);
+        vertices[i].elevation = std::clamp(
+            sample.Apply([&](auto index) { return vertices_[index].elevation; }),
+            -32767.0F, 32767.0F);
+        vertices[i].selectionWeight = selectionActive_
+            ? std::clamp(sample.Apply([&](auto index) {
+                  return vertices_[index].selectionWeight; }), 0.0F, 1.0F)
+            : 0.0F;
+    });
+    checkCancelled();
+    reportProgress(0.95F);
     return std::shared_ptr<const SphericalGridSnapshot>(new SphericalGridSnapshot(
         options_, std::move(vertices), std::move(indices),
         std::move(refinementVertices), selectionActive_));

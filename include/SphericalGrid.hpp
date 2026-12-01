@@ -118,6 +118,15 @@ public:
     std::shared_ptr<const SphericalGridSnapshot> CoarsenSelectedRegion(
         float maximumElevationDifference = 0.0F,
         std::size_t maxRemovedVertices = 0) const;
+    // Redistributes sites by terrain steepness while keeping the site count about the same:
+    // dense where elevation changes quickly, sparse where it is flat. spacingRatio (>= 1) is
+    // the ratio of the typical site spacing in the flattest areas to that in the steepest.
+    // Only the selection is optimised when one is active. Returns nullptr when there is nothing
+    // to optimise (flat terrain or a selection too small to contain interior sites).
+    // Reports progress and honours cancellation through the optional control, which is checked
+    // between stages (throwing GridGenerationCancelled); a Qhull pass in progress completes.
+    std::shared_ptr<const SphericalGridSnapshot> OptimiseDensity(
+        float spacingRatio, GridGenerationControl* control = nullptr) const;
 
 private:
     friend class ProjectFile;

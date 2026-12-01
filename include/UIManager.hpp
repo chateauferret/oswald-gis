@@ -86,6 +86,7 @@ private:
     using GridFuture = std::future<GeneratedGrid>;
 
     void StartGridGeneration(SphericalGrid& grid, GlobeRenderer& renderer, GridTransfer transfer);
+    void StartGridOptimisation(std::shared_ptr<const SphericalGridSnapshot> snapshot, float spacingRatio);
     void PollGridGeneration(SphericalGrid& grid, GlobeRenderer& renderer);
     void InstallGeneratedGrid(SphericalGrid& grid, GlobeRenderer& renderer,
                               GeneratedGrid generated);
@@ -116,6 +117,7 @@ private:
     void RenderCratonicGroovingDialog(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderCratonicScourDialog(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderAbsoluteMagnitudeNoiseDialog(SphericalGrid& grid, GlobeRenderer& renderer);
+    void RenderOptimiseGridDialog(SphericalGrid& grid, GlobeRenderer& renderer);
     void ApplyTerrainFilter(const Filter& filter, SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderLayerPanel(SphericalGrid& grid, GlobeRenderer& renderer);
     void ApplyActiveLayerColorMaps(SphericalGrid& grid, GlobeRenderer& renderer);
@@ -158,6 +160,8 @@ private:
     GridFuture gridFuture_;
     std::unique_ptr<GridGenerationControl> gridControl_;
     bool gridProgressOpen_ = false;
+    // Set while gridFuture_ is an optimisation of this snapshot rather than a generated grid.
+    std::shared_ptr<const SphericalGridSnapshot> optimiseBefore_;
     bool gridCancelRequested_ = false;
     UndoStack undoStack_;
     BrushToolManager brushTools_;
@@ -268,6 +272,9 @@ private:
     ElevationLayer* nameEditLayer_ = nullptr;
     std::array<char, 128> layerNameBuffer_{};
     std::string layerError_;
+    bool optimiseGridOpen_ = false;
+    float pendingOptimiseRatio_ = 4.0F;
+    std::string optimiseGridError_;
     std::string meshError_;
     bool meshErrorOpen_ = false;
     glm::vec3 graticuleColor_{0.75F};

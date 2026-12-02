@@ -6,6 +6,7 @@
 #include "RasterFileBrowser.hpp"
 #include "BrushTool.hpp"
 #include "StampRaster.hpp"
+#include "EditBuffer.hpp"
 #include "ScriptedBrushTool.hpp"
 #include "BrushScriptFile.hpp"
 #include "Filter.hpp"
@@ -42,7 +43,10 @@ public:
     bool Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 const glm::mat4& modelMatrix = glm::mat4(1.0F), float zoom = 1.0F);
     const UndoStack& GetUndoStack() const { return undoStack_; }
-    bool IsBrushActive() const { return stampActive_ || brushTools_.IsActive() || selectionMode_ != SelectionMode::None; }
+    bool IsBrushActive() const {
+        return pasteActive_ || stampActive_ || brushTools_.IsActive() ||
+               selectionMode_ != SelectionMode::None;
+    }
     bool HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown, bool captureMouse);
     bool HandleStampScroll(double yOffset, bool altDown, bool captureMouse);
     void SetCameraController(CameraController* camera) { camera_ = camera; }
@@ -95,10 +99,16 @@ private:
     void NavigateRasterDirectory(const std::filesystem::path& directory);
     void RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderStampPanel(const SphericalGrid& grid);
+    void RenderPastePanel();
     void ProcessStampInput(SphericalGrid& grid, GlobeRenderer& renderer,
+                           const glm::mat4& modelMatrix, float zoom);
+    void ProcessPasteInput(SphericalGrid& grid, GlobeRenderer& renderer,
                            const glm::mat4& modelMatrix, float zoom);
     void LoadStampImage(bool mask, const std::filesystem::path& path);
     void UpdateStampTexture();
+    void UpdateEditBufferTexture();
+    void BeginPaste();
+    void EndPaste(bool restorePreviousTools);
     void FillSelection(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderScriptEditor(ScriptedBrushTool& tool);
     void RenderScriptParameters(ScriptedBrushTool& tool, bool custom);
@@ -241,6 +251,16 @@ private:
     enum class RasterDialogTarget { Global, Stamp, StampMask };
     RasterDialogTarget rasterDialogTarget_ = RasterDialogTarget::Global;
     bool stampActive_ = false;
+    std::unique_ptr<EditBuffer> editBuffer_;
+    bool pasteActive_ = false;
+    bool pastePreviousStampActive_ = false;
+    bool pastePreviousBrushActive_ = false;
+    SelectionMode pastePreviousSelectionMode_ = SelectionMode::None;
+    double pasteScale_ = 1.0;
+    double pasteRotation_ = 0.0;
+    GLuint editBufferTexture_ = 0;
+    bool editBufferTextureDirty_ = true;
+    std::string editBufferError_;
     StampSettings stampSettings_;
     enum class StampScaleUnit { Kilometres, Miles, Degrees };
     StampScaleUnit stampUnit_ = StampScaleUnit::Kilometres;

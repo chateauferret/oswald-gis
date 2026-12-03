@@ -119,7 +119,7 @@ boundaries, script format, and build/test details.
 
    19.6. **Fill Selection.** Every scripted brush parameters panel, including Custom, has a **Fill selection** button. It applies the brush once using its current compiled script and parameter values over the selection, accounting for selection feathering exactly once and ignoring the brush footprint's radius/radial falloff. With no active selection it fills the entire active layer; an empty active selection changes nothing. Continuous brushes apply one second at their current speed/intensity. Scripts receive `distance=0`, the configured `radius`, and `elapsed=1`. Each changed fill is one undoable action, leaves selection and other layers untouched, and reports script failures without partial writes. The button is disabled without an active layer or during a brush stroke.
 
-   20.**Phase 20. Orthographic import and georeferencing**
+20. **Phase 20: Orthographic import and georeferencing**
 
    20.1. A brush tool which stamps a raster in orthographic projection onto the selected data layer. Parameters as follows:
       - the raster to be stamped: for now, a filename text box with a button which brings up a file selection dialog with a filter for supported raster filetypes;
@@ -135,7 +135,7 @@ boundaries, script format, and build/test details.
 
    **Implementation:** Brushes -> Raster Stamp supports orthographic, azimuthal equidistant, and equirectangular stamps. Equirectangular stamps use parallels and meridians and do not rotate. Degrees per pixel are converted to projected distance using the planet radius. Image luminance maps to the ordered Between/And range and uses the noise blend modes. Mask options are source alpha, a same-sized separate image's luminance, rectangular-edge falloff, or none. Selection weights multiply the mask once. The preview follows the pointer over the globe; each click commits one undoable edit. This is manual positioning, not automatic georeferencing from raster metadata.
 
-21. **Pashe 21. Cut, copy, paste and clear**
+21. **Phase 21: Cut, copy, paste and clear**
 
 21.1. An edit buffer is available for the storage of data cut or copied, and which can potentially be pasted later. The edit buffer stores the values of each vertex in the selection multiplied by the selection strngth at that vertex )i.e. including feathering). No interaction with the system clipboard is required. 
 
@@ -144,3 +144,11 @@ boundaries, script format, and build/test details.
 21.3. **Copy**. A menu item Edit -> Copy is enabled whenever there is a selection. When invoked, it takes the values of the currently active layer and copies them to the edit buffer. It leaves the selected region unchanged.
 
 21.4. **Paste**. A menu item Edit -> Paste is enabled whenever there is data in the edit buffer that the currently selected layer can accept. When invoked, the current brush and parameters are cached; and the contents of the edit buffer are displayed similarly to the stamp brush described at 20. above, so that the user can move the buffer content over the globe and click to paste it to the selected layer where required. Scaling and rotation can be applied in the same way as the stamp brush. After the buffer is pasted the paste brush is dismissed and the previous brush (if any) reselected. The contents of the buffer remain there until another buffer is cut or copied instead, so that the same content may be pasted multiple times. It is permissible for the buffer to be pasted onto a layer other than the one it was cut or copied from (provided that the target layer accepts the data in question).
+
+21.5. **Clear**. Edit -> Clear is enabled when a layer is active and a selection exists. It blends the active layer's selected values toward zero by each vertex's selection weight, so feathered selections transition smoothly. The operation is one undoable action and leaves the selection and edit buffer unchanged.
+
+21.6. **Mouse-drag operations**. Support mouse-drag workflows for Cut, Copy, and Paste on the globe. Cut/Copy capture the selected active-layer data into the edit buffer, including selection feathering; Paste displays a cursor-following preview and places the buffer at the drag destination. Preserve the existing scale/rotation controls, allow repeated pastes, and record each committed terrain change as one undoable action.
+
+22. **Phase 22: Density map overlay**
+
+Render the mesh density as an optional overlay on the globe, using per-vertex spherical Voronoi cell areas to derive density values and the configured density colour map to visualize them. Add a View-menu toggle and an opacity control, and composite the overlay with the terrain and selection rendering without modifying terrain, selection, or mesh data. Keep the visualization current when the mesh changes and support both Orthographic and Equirectangular projections.

@@ -316,6 +316,38 @@ private:
     bool afterActive_;
 };
 
+class TransformCommand final : public UndoableCommand {
+public:
+    TransformCommand(SphericalGrid& grid, GlobeRenderer& renderer,
+                     std::vector<float> before, std::vector<float> after,
+                     std::vector<float> beforeSelection, std::vector<float> afterSelection)
+        : grid_(grid), renderer_(renderer), before_(std::move(before)),
+          after_(std::move(after)), beforeSelection_(std::move(beforeSelection)),
+          afterSelection_(std::move(afterSelection)), layer_(&grid.GetElevationLayer()) {}
+
+    void redo() override { Apply(after_, afterSelection_); }
+    void undo() override { Apply(before_, beforeSelection_); }
+
+private:
+    void Apply(const std::vector<float>& elevations, const std::vector<float>& selection) {
+        const bool present = std::any_of(grid_.GetLayers().begin(), grid_.GetLayers().end(),
+            [&](const auto& layer) { return layer.get() == layer_; });
+        if (!present) throw std::logic_error("The transformed layer no longer exists.");
+        grid_.SetElevations(*layer_, elevations);
+        grid_.SetSelectionWeights(selection, true);
+        renderer_.UpdateLayerElevations(*layer_, elevations);
+        renderer_.UpdateSelection(grid_.GetSnapshot()->GetVertices(), true);
+    }
+
+    SphericalGrid& grid_;
+    GlobeRenderer& renderer_;
+    std::vector<float> before_;
+    std::vector<float> after_;
+    std::vector<float> beforeSelection_;
+    std::vector<float> afterSelection_;
+    ElevationLayer* layer_;
+};
+
 class AdaptiveMeshCommand final : public UndoableCommand {
 public:
     AdaptiveMeshCommand(SphericalGrid& grid, GlobeRenderer& renderer,
@@ -1144,19 +1176,109 @@ void UIManager::BeginPaste() {
     pastePreviousBrushActive_ = brushTools_.IsActive();
     pastePreviousSelectionMode_ = selectionMode_;
     pasteActive_ = true;
+    pasteScale_ = 1.0;
+    pasteRotation_ = 0.0;
     stampActive_ = false;
     brushTools_.SetActive(false);
     selectionMode_ = SelectionMode::None;
     polygonPoints_.clear();
 }
 
-void UIManager::EndPaste(bool restorePreviousTools) {
+void UIManager::EndPaste(bool restorePreviousTools, bool keepCapturedBuffer) {
     if (!pasteActive_) return;
     pasteActive_ = false;
+    pasteDragActive_ = false;
+    pastePointerDown_ = false;
+    pasteClearsSource_ = false;
+    pasteAdvanced_ = false;
+    transformMode_ = TransformMode::None;
+    pasteSourceSnapshot_.reset();
+    pasteSourceLayer_ = nullptr;
+    pasteSourceWeights_.clear();
+    if (keepCapturedBuffer) {
+        pastePreviousBuffer_.reset();
+    } else if (pasteBufferReplaced_) {
+        editBuffer_ = std::move(pastePreviousBuffer_);
+        editBufferTextureDirty_ = true;
+    }
+    pasteBufferReplaced_ = false;
     if (restorePreviousTools) {
         stampActive_ = pastePreviousStampActive_;
         brushTools_.SetActive(pastePreviousBrushActive_);
         selectionMode_ = pastePreviousSelectionMode_;
+    }
+}
+
+bool UIManager::BeginSelectionDrag(SphericalGrid& grid, const glm::mat4& modelMatrix,
+                                   float zoom) {
+    const auto& io = ImGui::GetIO();
+    if (!grid.HasActiveLayer() ||
+        (selectionMode_ != SelectionMode::None && transformMode_ == TransformMode::None) ||
+        io.WantCaptureMouse) {
+        return false;
+    }
+
+    const auto snapshot = grid.GetSnapshot();
+    if (!snapshot->HasSelection()) return false;
+    const auto projection = camera_ ? camera_->GetProjection() : ViewProjection::Orthographic;
+    const auto mvp = brushMvp(io.DisplaySize, modelMatrix, zoom, projection);
+    const auto centre = pickView(io.MousePos, io.DisplaySize, mvp, projection);
+    if (!centre) return false;
+    const auto sourceIndex = snapshot->FindNearest(*centre);
+    if (snapshot->GetVertices()[sourceIndex].selectionWeight <= 0.0F) return false;
+    if (transformMode_ != TransformMode::None) SetTransformCursor();
+    if (!ImGui::IsMouseClicked(ImGuiMouseButton_Left)) return false;
+
+    try {
+        auto buffer = std::make_unique<EditBuffer>();
+        buffer->Capture(*snapshot, grid.GetElevationLayer().GetValues());
+        std::vector<float> sourceWeights;
+        sourceWeights.reserve(snapshot->GetVertices().size());
+        for (const auto& vertex : snapshot->GetVertices()) {
+            sourceWeights.push_back(vertex.selectionWeight);
+        }
+
+        pastePreviousBuffer_ = std::move(editBuffer_);
+        editBuffer_ = std::move(buffer);
+        pasteBufferReplaced_ = true;
+        editBufferTextureDirty_ = true;
+        pasteSourceWeights_ = std::move(sourceWeights);
+        pasteClearsSource_ = !io.KeyCtrl;
+        pasteDragActive_ = true;
+        pastePointerDown_ = true;
+        BeginPaste();
+        pasteAdvanced_ = transformMode_ != TransformMode::None;
+        pasteCentre_ = editBuffer_->GetCentre();
+        pasteDragAnchor_ = *centre;
+        pasteLastPointer_ = {io.MousePos.x, io.MousePos.y};
+        pasteSourceSnapshot_ = snapshot;
+        pasteSourceLayer_ = &grid.GetElevationLayer();
+        editBufferError_.clear();
+        return true;
+    } catch (const std::exception& error) {
+        editBufferError_ = std::string("Drag selection failed: ") + error.what();
+        return false;
+    }
+}
+
+void UIManager::SetTransformCursor() const {
+    if (transformMode_ == TransformMode::Move) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+    } else if (transformMode_ == TransformMode::Scale) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNESW);
+    } else if (transformMode_ == TransformMode::Rotate) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+        auto* draw = ImGui::GetForegroundDrawList();
+        const auto mouse = ImGui::GetIO().MousePos;
+        const ImVec2 centre(mouse.x + 10.0F, mouse.y + 10.0F);
+        draw->PathArcTo(centre, 9.0F, 0.0F, 5.2F, 24);
+        draw->PathStroke(IM_COL32(0, 0, 0, 255), 0, 4.0F);
+        draw->PathArcTo(centre, 9.0F, 0.0F, 5.2F, 24);
+        draw->PathStroke(IM_COL32(255, 255, 255, 255), 0, 2.0F);
+        draw->AddTriangleFilled(ImVec2(centre.x + 8.0F, centre.y - 11.0F),
+                                ImVec2(centre.x - 1.0F, centre.y - 9.0F),
+                                ImVec2(centre.x + 6.0F, centre.y - 3.0F),
+                                IM_COL32(255, 255, 255, 255));
     }
 }
 
@@ -1167,17 +1289,14 @@ bool UIManager::HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown,
          selectionMode_ != SelectionMode::Radius)) {
         return false;
     }
+    if (pasteActive_) return true;
     if (!std::isfinite(yOffset)) return true;
 
     if (shiftDown) {
         double* size = nullptr;
         double minimum = 0.1;
         double maximum = 0.0;
-        if (pasteActive_) {
-            size = &pasteScale_;
-            minimum = 0.01;
-            maximum = 100.0;
-        } else if (stampActive_) {
+        if (stampActive_) {
             size = &stampScale_;
             minimum = std::numeric_limits<double>::min();
             maximum = std::numeric_limits<double>::max();
@@ -1208,14 +1327,7 @@ bool UIManager::HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown,
 
 bool UIManager::HandleStampScroll(double yOffset, bool altDown, bool captureMouse) {
     if ((!stampActive_ && !pasteActive_) || !altDown || captureMouse) return false;
-    if (pasteActive_) {
-        if (std::isfinite(yOffset)) {
-            constexpr double degreesPerStep = 5.0;
-            const double delta = std::remainder(yOffset, 360.0 / degreesPerStep) * degreesPerStep;
-            pasteRotation_ = std::remainder(pasteRotation_ + delta, 360.0);
-        }
-        return true;
-    }
+    if (pasteActive_) return true;
     if (std::isfinite(yOffset) && stampSettings_.projection != StampProjection::Equirectangular) {
         constexpr double degreesPerStep = 5.0;
         const double delta = std::remainder(yOffset, 360.0 / degreesPerStep) * degreesPerStep;
@@ -1322,85 +1434,155 @@ void UIManager::RenderStampPanel(const SphericalGrid& grid) {
     if (!open) stampActive_ = false;
 }
 
-void UIManager::RenderPastePanel() {
-    if (!pasteActive_) return;
-    bool open = true;
-    ImGui::SetNextWindowSize(ImVec2(360.0F, 150.0F), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Paste###EditBuffer", &open)) {
-        ImGui::SetNextItemWidth(180.0F);
-        ImGui::InputDouble("Scale", &pasteScale_, 0.1, 1.0, "%.3f");
-        pasteScale_ = std::clamp(std::isfinite(pasteScale_) ? pasteScale_ : 1.0, 0.01, 100.0);
-        ImGui::SetNextItemWidth(180.0F);
-        ImGui::InputDouble("Rotation", &pasteRotation_, 1.0, 5.0, "%.1f deg");
-        pasteRotation_ = std::remainder(
-            std::clamp(std::isfinite(pasteRotation_) ? pasteRotation_ : 0.0, -180.0, 180.0),
-            360.0);
-        ImGui::TextWrapped("Move the pointer over the globe and click to paste. "
-                           "Shift+wheel scales; Alt+wheel rotates.");
-        if (!editBufferError_.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0F, 0.4F, 0.4F, 1.0F));
-            ImGui::TextWrapped("%s", editBufferError_.c_str());
-            ImGui::PopStyleColor();
-        }
-        if (ImGui::Button("Cancel paste")) {
-            EndPaste(true);
-        }
-    }
-    ImGui::End();
-    if (!open) EndPaste(true);
-}
-
 void UIManager::ProcessPasteInput(SphericalGrid& grid, GlobeRenderer& renderer,
                                   const glm::mat4& modelMatrix, float zoom) {
-    if (!pasteActive_ || !editBuffer_ || editBuffer_->IsEmpty() ||
-        ImGui::GetIO().WantCaptureMouse || !grid.HasActiveLayer()) {
+    if (!pasteActive_) return;
+    const auto& io = ImGui::GetIO();
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        EndPaste(true, false);
         return;
     }
-    const auto& io = ImGui::GetIO();
+    if (pasteSourceSnapshot_ &&
+        (grid.GetSnapshot() != pasteSourceSnapshot_ || !grid.HasActiveLayer() ||
+         &grid.GetElevationLayer() != pasteSourceLayer_)) {
+        editBufferError_ = "Transform cancelled because the source layer or grid changed.";
+        EndPaste(true, false);
+        return;
+    }
+    if (!editBuffer_ || editBuffer_->IsEmpty() || !grid.HasActiveLayer()) return;
+
     const auto projection = camera_ ? camera_->GetProjection() : ViewProjection::Orthographic;
     const auto mvp = brushMvp(io.DisplaySize, modelMatrix, zoom, projection);
     const auto centre = pickView(io.MousePos, io.DisplaySize, mvp, projection);
-    if (!centre) return;
-
-    try {
-        const auto snapshot = grid.GetSnapshot();
-        const auto radius = snapshot->GetOptions().planetRadius;
+    const auto radius = grid.GetSnapshot()->GetOptions().planetRadius;
+    const auto previewHit = [&] {
+        if (!centre) return false;
         const StampProjectionTransform transform(
-            StampProjection::AzimuthalEquidistant, *centre, radius, pasteRotation_);
-        const double width = editBuffer_->GetWidth() * pasteScale_;
-        const double height = editBuffer_->GetHeight() * pasteScale_;
+            StampProjection::AzimuthalEquidistant, pasteCentre_, radius, pasteRotation_);
+        const auto position = transform.Project(*centre);
+        if (!position) return false;
+        const auto sample = editBuffer_->GetSample(*position / pasteScale_);
+        return sample && sample->weight > 0.0F;
+    };
+    const bool hit = pasteAdvanced_ && !io.WantCaptureMouse && previewHit();
+    if (pasteAdvanced_ && !io.WantCaptureMouse && (hit || pastePointerDown_)) {
+        SetTransformCursor();
+    }
+    const bool finishAdvanced = pasteAdvanced_ && !io.WantCaptureMouse && centre &&
+                                ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+    if (!io.WantCaptureMouse && centre &&
+        ImGui::IsMouseClicked(ImGuiMouseButton_Left) && (!pasteAdvanced_ || hit)) {
+        pastePointerDown_ = true;
+        pasteDragAnchor_ = *centre;
+        pasteLastPointer_ = {io.MousePos.x, io.MousePos.y};
+    }
 
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+    if (pasteAdvanced_ && pastePointerDown_ && !io.WantCaptureMouse &&
+        ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        const glm::vec2 pointer(io.MousePos.x, io.MousePos.y);
+        const auto delta = pointer - pasteLastPointer_;
+        const double amount = static_cast<double>(delta.x) - delta.y;
+        if (transformMode_ == TransformMode::Rotate) {
+            pasteRotation_ = std::remainder(pasteRotation_ + amount * 0.5, 360.0);
+        } else if (transformMode_ == TransformMode::Scale) {
+            pasteScale_ = std::exp(std::clamp(std::log(pasteScale_) + amount * 0.01,
+                                             std::log(0.01), std::log(100.0)));
+        } else if (transformMode_ == TransformMode::Move && centre) {
+            const auto axis = glm::cross(pasteDragAnchor_, *centre);
+            const double sine = glm::length(axis);
+            const double cosine = std::clamp(glm::dot(pasteDragAnchor_, *centre), -1.0, 1.0);
+            if (sine > 1e-12) {
+                const auto normal = axis / sine;
+                pasteCentre_ = glm::normalize(pasteCentre_ * cosine +
+                    glm::cross(normal, pasteCentre_) * sine +
+                    normal * glm::dot(normal, pasteCentre_) * (1.0 - cosine));
+            }
+        }
+        if (centre) pasteDragAnchor_ = *centre;
+        pasteLastPointer_ = pointer;
+    }
+
+    const bool released = pastePointerDown_ &&
+                          ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+    if (released && pasteAdvanced_) pastePointerDown_ = false;
+    if (finishAdvanced || (released && !pasteAdvanced_)) {
+        pastePointerDown_ = false;
+        if (io.WantCaptureMouse || !centre) {
+            if (pasteDragActive_) EndPaste(true, false);
+            return;
+        }
+
+        try {
+            const auto snapshot = grid.GetSnapshot();
+            const StampProjectionTransform transform(
+                StampProjection::AzimuthalEquidistant,
+                pasteAdvanced_ ? pasteCentre_ : *centre, radius, pasteRotation_);
             std::vector<float> before;
-            before.reserve(snapshot->GetVertices().size());
-            for (const auto& vertex : snapshot->GetVertices()) before.push_back(vertex.elevation);
+            const auto activeValues = grid.GetElevationLayer().GetValues();
+            before.assign(activeValues.begin(), activeValues.end());
             auto after = before;
+            if (pasteClearsSource_) {
+                if (pasteSourceWeights_.size() != after.size()) {
+                    throw std::logic_error("The source selection no longer matches the grid.");
+                }
+                for (std::size_t i = 0; i < after.size(); ++i) {
+                    const float weight = std::clamp(pasteSourceWeights_[i], 0.0F, 1.0F);
+                    after[i] *= 1.0F - weight;
+                }
+            }
             const double sourceCentreX =
                 editBuffer_->GetMinimumX() + editBuffer_->GetWidth() / 2.0;
             const double sourceCentreY =
                 editBuffer_->GetMinimumY() + editBuffer_->GetHeight() / 2.0;
+            std::vector<float> afterSelection(before.size(), 0.0F);
+            bool placedAny = false;
             for (std::size_t i = 0; i < snapshot->GetVertices().size(); ++i) {
                 const auto position = transform.Project(
                     glm::dvec3(snapshot->GetVertices()[i].position));
                 if (!position) continue;
                 const auto source = editBuffer_->GetSample({
-                    sourceCentreX + position->x / pasteScale_,
-                    sourceCentreY + position->y / pasteScale_});
+                    (pasteAdvanced_ ? 0.0 : sourceCentreX) + position->x / pasteScale_,
+                    (pasteAdvanced_ ? 0.0 : sourceCentreY) + position->y / pasteScale_});
                 if (!source || source->weight <= 0.0F) continue;
                 const double value = source->weightedValue / source->weight;
+                const double weight = std::clamp(source->weight, 0.0F, 1.0F);
+                if (weight <= 0.0) continue;
+                placedAny = true;
+                afterSelection[i] = static_cast<float>(weight);
                 after[i] = static_cast<float>(std::clamp(
-                    before[i] + source->weight * (value - before[i]),
+                    after[i] + weight * (value - after[i]),
                     -32767.0, 32767.0));
             }
-            if (before != after) {
+            if (!placedAny) {
+                throw std::runtime_error("The paste footprint does not cover any mesh vertices.");
+            }
+            if (pasteAdvanced_) {
+                undoStack_.Execute(std::make_unique<TransformCommand>(
+                    grid, renderer, std::move(before), std::move(after),
+                    pasteSourceWeights_, std::move(afterSelection)));
+            } else if (before != after) {
                 undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
                     grid, renderer, std::move(before), std::move(after)));
             }
             editBufferError_.clear();
-            EndPaste(true);
+            EndPaste(true, true);
+            return;
+        } catch (const std::exception& error) {
+            editBufferError_ = std::string("Paste failed: ") + error.what();
+            EndPaste(true, false);
             return;
         }
+    }
 
+    if ((!centre || io.WantCaptureMouse) && !pasteAdvanced_) return;
+
+    try {
+        const auto snapshot = grid.GetSnapshot();
+        const StampProjectionTransform transform(
+            StampProjection::AzimuthalEquidistant,
+            pasteAdvanced_ ? pasteCentre_ : *centre, radius, pasteRotation_);
+        const double width = editBuffer_->GetWidth() * pasteScale_;
+        const double height = editBuffer_->GetHeight() * pasteScale_;
         UpdateEditBufferTexture();
         if (!editBufferTexture_) return;
         constexpr int subdivisions = 32;
@@ -1420,7 +1602,12 @@ void UIManager::ProcessPasteInput(SphericalGrid& grid, GlobeRenderer& renderer,
                 bool valid = true;
                 for (std::size_t i = 0; i < uv.size(); ++i) {
                     const glm::dvec2 position(
-                        (uv[i].x - 0.5) * width, (0.5 - uv[i].y) * height);
+                        (uv[i].x - 0.5) * width +
+                            (pasteAdvanced_ ? (editBuffer_->GetMinimumX() +
+                                editBuffer_->GetWidth() / 2.0) * pasteScale_ : 0.0),
+                        (0.5 - uv[i].y) * height +
+                            (pasteAdvanced_ ? (editBuffer_->GetMinimumY() +
+                                editBuffer_->GetHeight() / 2.0) * pasteScale_ : 0.0));
                     const auto point = transform.Unproject(position);
                     bool visible = false;
                     if (!point || !projectPoint(*point, modelMatrix, mvp, io.DisplaySize,
@@ -1647,6 +1834,7 @@ void UIManager::RenderSelectionPanel() {
 
 void UIManager::SetSelectionMode(SelectionMode mode) {
     EndPaste(false);
+    transformMode_ = TransformMode::None;
     brushTools_.SetActive(false);
     stampActive_ = false;
     selectionMode_ = mode;
@@ -3140,7 +3328,9 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
                 request.options.pointCount != grid.GetSnapshot()->GetOptions().pointCount ||
                 request.options.relaxationIterations != grid.GetSnapshot()->GetOptions().relaxationIterations;
             if (!colorMapDirectory_.empty()) {
-                renderer.SetDensityColorMap(GetColorMap(request.densityColorMap));
+                densityColorMapName_ = request.densityColorMap;
+                renderer.SetDensityColorMap(GetColorMap(densityColorMapName_));
+                densityColorMapConfigured_ = true;
             }
             if (samplingChanged) {
                 StartGridGeneration(grid, renderer, GridTransfer::PreserveLayers);
@@ -3354,6 +3544,16 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     renderer.SetGraticuleEnabled(viewportGraticule_);
     renderer.SetEquirectangular(camera_ != nullptr &&
                                 camera_->GetProjection() == ViewProjection::Equirectangular);
+    renderer.SetDensityEnabled(densityMapEnabled_);
+    renderer.SetDensityOpacity(densityMapOpacity_);
+    if (!densityColorMapConfigured_ && !colorMapDirectory_.empty()) {
+        try {
+            renderer.SetDensityColorMap(GetColorMap(densityColorMapName_));
+            densityColorMapConfigured_ = true;
+        } catch (const std::exception&) {
+            // The density map is optional; the user can select another .map in Planet.
+        }
+    }
 
     PollGridGeneration(grid, renderer);
     // The generation worker reads the current layers until its result is ready.
@@ -3363,6 +3563,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     }
     bool requestExit = false;
     const auto runHistory = [&](bool (UndoStack::*step)(), const char* name) {
+        EndPaste(true);
         try {
             (undoStack_.*step)();
         } catch (const std::exception& error) {
@@ -3372,7 +3573,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     };
     const auto undo = [&] { runHistory(&UndoStack::Undo, "Undo"); };
     const auto redo = [&] { runHistory(&UndoStack::Redo, "Redo"); };
-    const bool projectBusy = stroke_.has_value() || selectionStroke_.has_value();
+    const bool projectBusy = stroke_.has_value() || selectionStroke_.has_value() || pasteActive_;
     if (!projectBusy && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
         ImGui::GetIO().KeyCtrl && !ImGui::GetIO().WantTextInput) {
         if (ImGui::IsKeyPressed(ImGuiKey_O)) {
@@ -3552,6 +3753,24 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 else BeginPaste();
             }
             ImGui::EndDisabled();
+            if (ImGui::BeginMenu("Transform", grid.HasActiveLayer() &&
+                                snapshot->HasSelection() && !stroke_ && !selectionStroke_)) {
+                constexpr std::array names{"Move", "Rotate", "Scale"};
+                constexpr std::array modes{TransformMode::Move, TransformMode::Rotate,
+                                            TransformMode::Scale};
+                for (std::size_t i = 0; i < names.size(); ++i) {
+                    if (ImGui::MenuItem(names[i], nullptr, transformMode_ == modes[i])) {
+                        if (transformMode_ == modes[i]) {
+                            EndPaste(true);
+                            transformMode_ = TransformMode::None;
+                        } else {
+                            transformMode_ = modes[i];
+                            pastePointerDown_ = false;
+                        }
+                    }
+                }
+                ImGui::EndMenu();
+            }
             if (!editBufferError_.empty()) {
                 ImGui::TextWrapped("%s", editBufferError_.c_str());
             }
@@ -3790,6 +4009,18 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                     camera_->SetProjection(ViewProjection::Equirectangular);
                 }
                 ImGui::EndMenu();
+            }
+            if (ImGui::MenuItem("Density map", nullptr, densityMapEnabled_)) {
+                densityMapEnabled_ = !densityMapEnabled_;
+                renderer.SetDensityEnabled(densityMapEnabled_);
+            }
+            if (densityMapEnabled_) {
+                float densityOpacityPercent = densityMapOpacity_ * 100.0F;
+                if (ImGui::SliderFloat("Density opacity", &densityOpacityPercent, 0.0F, 100.0F,
+                                       "%.0f%%")) {
+                    densityMapOpacity_ = std::clamp(densityOpacityPercent / 100.0F, 0.0F, 1.0F);
+                    renderer.SetDensityOpacity(densityMapOpacity_);
+                }
             }
             ImGui::BeginDisabled(!grid.HasActiveLayer());
             if (ImGui::BeginMenu("Legend")) {
@@ -4134,14 +4365,17 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     }
     const bool fillBasinsDialog = ImGui::IsPopupOpen("Fill Basins Error");
     RenderGridProgressDialog();
+    if (pasteActive_ && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        EndPaste(true, false);
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        transformMode_ = TransformMode::None;
+    }
     if (!ImGui::IsPopupOpen("Open Raster") && !ImGui::IsPopupOpen("Settings") &&
         !valueSelectionDialog && !fillFilterDialog && !fillBasinsDialog &&
         !inciseFlowDialog && !precipitonDialog && !thermalWeatheringDialog &&
         !glacialErosionDialog && !cratonicGroovingDialog && !cratonicScourDialog &&
         !noiseDialog && !optimiseDialog && !projectModal) {
-        if (pasteActive_) {
-            RenderPastePanel();
-        } else {
+        if (!pasteActive_) {
             RenderBrushPanel(grid, renderer);
             RenderStampPanel(grid);
             RenderSelectionPanel();
@@ -4155,9 +4389,13 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         if (pasteActive_) {
             ProcessPasteInput(grid, renderer, modelMatrix, zoom);
         } else {
-            ProcessBrushInput(grid, renderer, modelMatrix, zoom);
-            ProcessStampInput(grid, renderer, modelMatrix, zoom);
-            ProcessSelectionInput(grid, renderer, modelMatrix, zoom);
+            if (BeginSelectionDrag(grid, modelMatrix, zoom)) {
+                ProcessPasteInput(grid, renderer, modelMatrix, zoom);
+            } else if (transformMode_ == TransformMode::None) {
+                ProcessBrushInput(grid, renderer, modelMatrix, zoom);
+                ProcessStampInput(grid, renderer, modelMatrix, zoom);
+                ProcessSelectionInput(grid, renderer, modelMatrix, zoom);
+            }
         }
     }
 

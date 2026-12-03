@@ -29,6 +29,15 @@ public:
     static SelectionSettings& selection(UIManager& ui) { return ui.selectionSettings_; }
     static StampSettings& stamp(UIManager& ui) { return ui.stampSettings_; }
     static double scale(const UIManager& ui) { return ui.stampScale_; }
+    static bool pasteActive(const UIManager& ui) { return ui.pasteActive_; }
+    static int transformMode(const UIManager& ui) { return static_cast<int>(ui.transformMode_); }
+    static double transformScale(const UIManager& ui) { return ui.pasteScale_; }
+    static double transformRotation(const UIManager& ui) { return ui.pasteRotation_; }
+    static glm::dvec3 transformCentre(const UIManager& ui) { return ui.pasteCentre_; }
+    static bool brushActive(const UIManager& ui) { return ui.brushTools_.IsActive(); }
+    static void setBrushActive(UIManager& ui, bool active) {
+        ui.brushTools_.SetActive(active);
+    }
     static void renderBrush(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
         ui.RenderBrushPanel(grid, renderer);
     }
@@ -250,7 +259,8 @@ void testMemoryStatusBarWithDriver() {
           "Grid replacement must refresh the bar even if history was already empty.");
 }
 
-void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly = false) {
+void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly = false,
+                bool editBufferDragOnly = false, bool affineOnly = false) {
     const GlfwSession glfw;
     const auto window = createTestWindow();
     GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
@@ -540,6 +550,360 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         return std::ranges::any_of(dialog->DrawList->VtxBuffer,
             [&](const ImDrawVert& vertex) { return vertex.col == warningColor; });
     };
+    if (affineOnly) {
+        CameraController camera;
+        ui.SetCameraController(&camera);
+        const auto movePointer = [&](float x, float y) {
+            ImGui::GetIO().AddMousePosEvent(x, y);
+            frame();
+        };
+        const auto button = [&](bool down) {
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, down);
+            frame();
+        };
+        const auto hoverItem = [&](ImGuiWindow* popup, const char* label) {
+            for (float y = popup->InnerRect.Min.y + 1; y < popup->InnerRect.Max.y; y += 2) {
+                movePointer(popup->DC.CursorStartPos.x + 20.0F, y);
+                if (ImGui::GetCurrentContext()->HoveredId == popup->GetID(label)) return;
+            }
+            throw std::runtime_error(std::string("Menu item was not interactive: ") + label);
+        };
+        const auto editMenu = [&] {
+            auto* bar = ImGui::FindWindowByName("##MainMenuBar");
+            const auto spacing = ImGui::GetStyle().ItemSpacing.x;
+            const float x = bar->DC.CursorStartPos.x + spacing * 0.5F +
+                ImGui::CalcTextSize("File").x + spacing * 2.0F +
+                ImGui::CalcTextSize("Edit").x * 0.5F;
+            click(x, bar->Pos.y + bar->Size.y * 0.5F);
+            frame();
+            return ImGui::GetCurrentContext()->OpenPopupStack.back().Window;
+        };
+        const auto chooseTransform = [&](const char* label, int expectedMode) {
+            auto* menu = editMenu();
+            hoverItem(menu, "Transform");
+            for (int i = 0; i < 20; ++i) frame();
+            auto& popups = ImGui::GetCurrentContext()->OpenPopupStack;
+            check(popups.size() == 2, "Edit -> Transform submenu did not open.");
+            hoverItem(popups.back().Window, label);
+            button(true);
+            button(false);
+            frame();
+            check(UIManagerTestAccess::transformMode(ui) == expectedMode,
+                  "Transform menu did not select the requested exclusive mode.");
+        };
+        const auto valuesOf = [&] {
+            const auto values = grid.GetElevationLayer().GetValues();
+            return std::vector<float>(values.begin(), values.end());
+        };
+        const auto weightsOf = [&] {
+            std::vector<float> result;
+            for (const auto& vertex : grid.GetSnapshot()->GetVertices()) {
+                result.push_back(vertex.selectionWeight);
+            }
+            return result;
+        };
+
+        auto* menu = editMenu();
+        hoverItem(menu, "Transform");
+        for (int i = 0; i < 20; ++i) frame();
+        check(ImGui::GetCurrentContext()->OpenPopupStack.size() == 1,
+              "Transform submenu was enabled without a selection.");
+        key(ImGuiKey_Escape);
+
+        for (const auto projection : {ViewProjection::Orthographic,
+                                      ViewProjection::Equirectangular}) {
+            camera.SetProjection(projection);
+            const auto geometry = grid.GetSnapshot();
+            const auto count = geometry->GetVertices().size();
+            std::vector<float> selection(count, 0.0F);
+            std::vector<float> elevations(count, 100.0F);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto& position = geometry->GetVertices()[i].position;
+                const double angle = std::acos(std::clamp(-static_cast<double>(position.y),
+                                                         -1.0, 1.0));
+                if (angle < 0.22) {
+                    selection[i] = angle < 0.1 ? 1.0F : 0.5F;
+                    elevations[i] = 1000.0F + static_cast<float>(i);
+                }
+            }
+            grid.SetElevations(elevations);
+            grid.SetSelectionWeights(selection);
+            renderer.UploadGrid(*grid.GetSnapshot());
+            const auto original = grid.GetSnapshot();
+            const auto history = ui.GetUndoStack().UndoCount();
+            UIManagerTestAccess::setBrushActive(ui, true);
+            frame();
+            auto* panel = ImGui::FindWindowByName("###BrushParameters");
+            ImGui::SetWindowPos(panel, ImVec2(900.0F, 40.0F), ImGuiCond_Always);
+            frame();
+
+            chooseTransform("Move", 1);
+            movePointer(640, 400);
+            check(ImGui::GetMouseCursor() == ImGuiMouseCursor_ResizeAll,
+                  "Move mode did not show a move cursor over the selection.");
+            const bool copy = projection == ViewProjection::Equirectangular;
+            if (copy) {
+                ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+                frame();
+            }
+            button(true);
+            movePointer(720, 400);
+            button(false);
+            if (copy) {
+                ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, false);
+                frame();
+            }
+            check(UIManagerTestAccess::pasteActive(ui) &&
+                  grid.GetSnapshot() == original &&
+                  ui.GetUndoStack().UndoCount() == history,
+                  "Advanced move committed on release or modified the document during preview.");
+            const auto movedCentre = UIManagerTestAccess::transformCentre(ui);
+
+            chooseTransform("Rotate", 2);
+            movePointer(720, 400);
+            check(ImGui::GetMouseCursor() == ImGuiMouseCursor_None,
+                  "Rotate mode did not replace the pointer with the rotation cursor.");
+            button(true);
+            movePointer(750, 380);
+            check(UIManagerTestAccess::transformRotation(ui) > 0.0,
+                  "Moving right/up did not rotate clockwise.");
+            movePointer(720, 400);
+            check(std::abs(UIManagerTestAccess::transformRotation(ui)) < 1e-8,
+                  "Moving left/down did not reverse the rotation.");
+            movePointer(750, 380);
+            button(false);
+            const auto rotation = UIManagerTestAccess::transformRotation(ui);
+            check(grid.GetSnapshot() == original &&
+                  glm::length(UIManagerTestAccess::transformCentre(ui) - movedCentre) < 1e-10,
+                  "Switching to Rotate moved or committed the preview.");
+
+            chooseTransform("Scale", 3);
+            movePointer(720, 400);
+            check(ImGui::GetMouseCursor() == ImGuiMouseCursor_ResizeNESW,
+                  "Scale mode did not show a scale cursor.");
+            button(true);
+            movePointer(740, 380);
+            check(UIManagerTestAccess::transformScale(ui) > 1.0,
+                  "Moving right/up did not enlarge the preview.");
+            movePointer(720, 400);
+            check(std::abs(UIManagerTestAccess::transformScale(ui) - 1.0) < 1e-8,
+                  "Moving left/down did not shrink the preview.");
+            movePointer(740, 380);
+            button(false);
+            const auto scale = UIManagerTestAccess::transformScale(ui);
+            chooseTransform("Move", 1);
+            check(UIManagerTestAccess::transformRotation(ui) == rotation &&
+                  UIManagerTestAccess::transformScale(ui) == scale,
+                  "Changing transform mode discarded accumulated rotation or scale.");
+
+            EditBuffer buffer;
+            buffer.Capture(*original, elevations);
+            StampProjectionTransform transform(StampProjection::AzimuthalEquidistant,
+                movedCentre, original->GetOptions().planetRadius, rotation);
+            auto expected = elevations;
+            std::vector<float> expectedSelection(count, 0.0F);
+            bool feathered = false;
+            for (std::size_t i = 0; i < count; ++i) {
+                if (!copy) expected[i] *= 1.0F - selection[i];
+                const auto point = transform.Project(glm::dvec3(original->GetVertices()[i].position));
+                const auto sample = point ? buffer.GetSample(*point / scale) : std::nullopt;
+                if (!sample || sample->weight <= 0.0F) continue;
+                expectedSelection[i] = sample->weight;
+                feathered |= sample->weight > 0.0F && sample->weight < 1.0F;
+                expected[i] += sample->weight *
+                    (sample->weightedValue / sample->weight - expected[i]);
+            }
+            check(feathered && expectedSelection != selection,
+                  "Test fixture did not produce a moved, feathered destination selection.");
+
+            movePointer(720, 400);
+            for (int i = 0; i < 30; ++i) frame();
+            button(true);
+            button(false);
+            button(true);
+            check(!UIManagerTestAccess::pasteActive(ui) &&
+                  UIManagerTestAccess::transformMode(ui) == 0 &&
+                  UIManagerTestAccess::brushActive(ui) &&
+                  ui.GetUndoStack().UndoCount() == history + 1,
+                  "Double-click did not commit one transform and restore the previous brush.");
+            UIManagerTestAccess::setBrushActive(ui, false);
+            button(false);
+            const auto committed = valuesOf();
+            const auto committedSelection = weightsOf();
+            for (std::size_t i = 0; i < count; ++i) {
+                check(std::abs(committed[i] - expected[i]) < 0.001F &&
+                      std::abs(committedSelection[i] - expectedSelection[i]) < 1e-5F,
+                      "Transform commit did not match the preview geometry and feathering.");
+            }
+            auto& targetLayer = grid.GetElevationLayer();
+            const auto targetName = std::string(targetLayer.GetName());
+            grid.AddElevationLayer("Undo target check", "default.map", "grayscale.map");
+            grid.SetActiveLayer("Undo target check");
+            const auto otherValues = valuesOf();
+            shortcut(ImGuiKey_Z);
+            check(std::ranges::equal(targetLayer.GetValues(), elevations) &&
+                  valuesOf() == otherValues && weightsOf() == selection &&
+                  grid.GetActiveLayer().GetName() == "Undo target check",
+                  "Undo did not restore the source layer and selection after switching layers.");
+            shortcut(ImGuiKey_Y);
+            check(std::ranges::equal(targetLayer.GetValues(), committed) &&
+                  valuesOf() == otherValues && weightsOf() == committedSelection,
+                  "Redo did not restore transformed terrain and selection on the original layer.");
+            shortcut(ImGuiKey_Z);
+            grid.SetActiveLayer(targetName);
+            grid.RemoveLayer("Undo target check");
+
+            chooseTransform("Scale", 3);
+            movePointer(640, 400);
+            button(true);
+            movePointer(660, 380);
+            button(false);
+            key(ImGuiKey_Escape);
+            check(!UIManagerTestAccess::pasteActive(ui) && valuesOf() == elevations &&
+                  weightsOf() == selection && ui.GetUndoStack().UndoCount() == history,
+                  "Escape changed terrain, selection, or undo history during an advanced transform.");
+        }
+        return;
+    }
+    if (editBufferDragOnly) {
+        const auto sourceCentre = glm::dvec3(0.0, -1.0, 0.0);
+        const auto sourceIndex = grid.GetSnapshot()->FindNearest(sourceCentre);
+        std::vector<float> selection(grid.GetSnapshot()->GetVertices().size(), 0.0F);
+        const auto selectedIndices = grid.GetSnapshot()->FindWithinRadius(
+            sourceCentre, 1000.0, grid.GetSnapshot()->GetOptions().planetRadius);
+        for (const auto index : selectedIndices) selection[index] = 0.5F;
+        selection[sourceIndex] = 1.0F;
+        const auto featherIndex = *std::min_element(selectedIndices.begin(), selectedIndices.end(),
+            [&](auto left, auto right) {
+                return grid.GetSnapshot()->GetVertices()[left].position.x <
+                       grid.GetSnapshot()->GetVertices()[right].position.x;
+            });
+        grid.SetSelectionWeights(selection);
+        renderer.UpdateSelection(grid.GetSnapshot()->GetVertices(), true);
+        std::vector<float> elevations(selection.size(), 100.0F);
+        for (const auto index : selectedIndices) elevations[index] = 1200.0F;
+        grid.SetElevations(elevations);
+        renderer.UpdateLayerElevations(grid.GetElevationLayer(), elevations);
+        const auto changedOutsideSelection = [&](std::span<const float> values) {
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                if (selection[i] == 0.0F && values[i] > 100.0F) return true;
+            }
+            return false;
+        };
+        UIManagerTestAccess::setBrushActive(ui, true);
+        frame();
+        ImGui::SetWindowPos(ImGui::FindWindowByName("###BrushParameters"),
+                            ImVec2(900.0F, 40.0F), ImGuiCond_Always);
+        frame();
+
+        const auto drag = [&](bool copy, bool cancel) {
+            ImGui::GetIO().AddMousePosEvent(640.0F, 400.0F);
+            frame();
+            if (copy) ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            frame();
+            if (!UIManagerTestAccess::pasteActive(ui)) {
+                const auto* hovered = ImGui::GetCurrentContext()->HoveredWindow;
+                throw std::runtime_error(std::string(
+                    "Dragging a selected region did not start an edit-buffer operation (capture=") +
+                    (ImGui::GetIO().WantCaptureMouse ? "true" : "false") + ", hovered=" +
+                    (hovered == nullptr ? "none" : hovered->Name) + ").");
+            }
+            const auto brushFalloff = UIManagerTestAccess::brush(ui).falloffPercent;
+            const auto selectionFalloff = UIManagerTestAccess::selection(ui).falloffPercent;
+            check(ui.HandleBrushScroll(1.0, true, false, false) &&
+                  ui.HandleStampScroll(1.0, true, false) &&
+                  ui.HandleBrushScroll(1.0, false, true, false) &&
+                  UIManagerTestAccess::brush(ui).falloffPercent == brushFalloff &&
+                  UIManagerTestAccess::selection(ui).falloffPercent == selectionFalloff,
+                  "Modifier-wheel input changed brush feathering while dragging a selection.");
+            ImGui::GetIO().AddMousePosEvent(720.0F, 400.0F);
+            frame();
+            const auto* pastePanel = ImGui::FindWindowByName("###EditBuffer");
+            check(pastePanel == nullptr || !pastePanel->Active,
+                  "Dragging a selection opened a paste dialog.");
+            if (cancel) {
+                key(ImGuiKey_Escape);
+            } else {
+                ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+                frame();
+            }
+            if (copy) {
+                ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, false);
+                frame();
+            }
+            check(!UIManagerTestAccess::pasteActive(ui),
+                  "Completing or cancelling a drag left paste mode active.");
+        };
+
+        drag(true, false);
+        const auto copiedValues = grid.GetElevationLayer().GetValues();
+        const bool copiedToDestination = changedOutsideSelection(copiedValues);
+        if (!(grid.GetElevationLayer().GetValues()[sourceIndex] == 1200.0F &&
+              copiedToDestination && ui.GetUndoStack().Size() == 1 &&
+              ui.IsBrushActive())) {
+            throw std::runtime_error(std::string("Ctrl-drag check failed: source=") +
+                std::to_string(grid.GetElevationLayer().GetValues()[sourceIndex]) +
+                ", destination=" + (copiedToDestination ? "true" : "false") +
+                ", history=" + std::to_string(ui.GetUndoStack().Size()) +
+                ", brush=" + (ui.IsBrushActive() ? "true" : "false"));
+        }
+        shortcut(ImGuiKey_Z);
+        check(grid.GetElevationLayer().GetValues()[sourceIndex] == 1200.0F,
+              "Undoing a copied drag changed its source.");
+
+        elevations.assign(selection.size(), 100.0F);
+        for (const auto index : selectedIndices) elevations[index] = 1200.0F;
+        grid.SetElevations(elevations);
+        renderer.UpdateLayerElevations(grid.GetElevationLayer(), elevations);
+        UIManagerTestAccess::setBrushActive(ui, true);
+        drag(false, false);
+        check(grid.GetElevationLayer().GetValues()[sourceIndex] == 0.0F &&
+              grid.GetElevationLayer().GetValues()[featherIndex] == 600.0F &&
+              changedOutsideSelection(grid.GetElevationLayer().GetValues()) &&
+              ui.GetUndoStack().UndoCount() == 1 && ui.IsBrushActive(),
+              "A non-Ctrl drag did not clear the source in one undoable move.");
+        shortcut(ImGuiKey_Z);
+        check(grid.GetElevationLayer().GetValues()[sourceIndex] == 1200.0F,
+              "Undoing a moved selection did not restore its source.");
+
+        UIManagerTestAccess::setBrushActive(ui, true);
+        drag(false, true);
+        check(grid.GetElevationLayer().GetValues()[sourceIndex] == 1200.0F &&
+              ui.IsBrushActive() && !ui.GetUndoStack().CanUndo(),
+              "Escape did not cancel the drag and restore its previous brush.");
+        UIManagerTestAccess::setBrushActive(ui, false);
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+        for (const float x : {800.0F, 840.0F}) {
+            auto* bar = ImGui::FindWindowByName("##MainMenuBar");
+            const auto spacing = ImGui::GetStyle().ItemSpacing.x;
+            click(bar->DC.CursorStartPos.x + spacing * 0.5F +
+                      ImGui::CalcTextSize("File").x + spacing * 2.0F +
+                      ImGui::CalcTextSize("Edit").x * 0.5F,
+                  bar->Pos.y + bar->Size.y * 0.5F);
+            frame();
+            auto* menu = ImGui::GetCurrentContext()->OpenPopupStack.back().Window;
+            for (float y = menu->InnerRect.Min.y + 1; y < menu->InnerRect.Max.y; y += 2) {
+                ImGui::GetIO().AddMousePosEvent(menu->DC.CursorStartPos.x + 20, y);
+                frame();
+                if (ImGui::GetCurrentContext()->HoveredId == menu->GetID("Paste")) break;
+            }
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            frame();
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            frame();
+            check(UIManagerTestAccess::pasteActive(ui),
+                  "The captured edit buffer was not available for another menu paste.");
+            click(x, 400);
+            check(!UIManagerTestAccess::pasteActive(ui),
+                  "Repeated paste did not commit on mouse release.");
+        }
+        check(ui.GetUndoStack().UndoCount() == 2 &&
+              grid.GetElevationLayer().GetValues()[sourceIndex] == 1200.0F,
+              "Repeated pastes did not each record one action while leaving the source intact.");
+        return;
+    }
     if (brushScrollOnly) {
         CameraController camera;
         const auto scroll = [&](double offset, bool shift, bool ctrl, bool alt, bool captured) {
@@ -2331,15 +2695,19 @@ int main(int argc, char** argv) {
     const bool densityOnly = argc == 2 && std::string_view(argv[1]) == "--planet-density";
     const bool stampOnly = argc == 2 && std::string_view(argv[1]) == "--raster-stamp";
     const bool brushScrollOnly = argc == 2 && std::string_view(argv[1]) == "--brush-scroll";
+    const bool editBufferDragOnly = argc == 2 && std::string_view(argv[1]) == "--edit-buffer-drag";
+    const bool affineOnly = argc == 2 && std::string_view(argv[1]) == "--affine-transforms";
     const char* suite = memoryOnly ? "Memory status bar" :
                         densityOnly ? "Planet density" : stampOnly ? "Raster stamp" :
-                        brushScrollOnly ? "Brush scroll" : "Raster file dialog";
+                        brushScrollOnly ? "Brush scroll" :
+                        editBufferDragOnly ? "Edit-buffer drag" :
+                        affineOnly ? "Affine transform" : "Raster file dialog";
     try {
         if (memoryOnly) {
             testMemoryStatusBar();
             testMemoryStatusBarWithDriver();
         } else {
-            testDialog(densityOnly, stampOnly, brushScrollOnly);
+            testDialog(densityOnly, stampOnly, brushScrollOnly, editBufferDragOnly, affineOnly);
         }
         std::cout << suite << " tests passed.\n";
         return 0;

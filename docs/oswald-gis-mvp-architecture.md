@@ -553,17 +553,44 @@ changing elevations; Cancel or Escape dismisses the dialog without applying.
 
 The navigation system provides interactive orthographic globe manipulation:
 
-* **Mouse Drag (Left Button)**: Rotates globe around X/Y axes. Pitch is clamped to $[-1.45, +1.45]$ radians ($\sim \pm 83^\circ$) to prevent polar inversion.
+* **Left-Button Drag**: Reserved for editing, including moving or copying a selection; never pans or rotates the view.
 * **Mouse Wheel**: Adjusts orthographic zoom scale factor smoothly.
-* **Middle-Button Drag**: Rotates the globe regardless of the selected tool,
-  respecting UI mouse capture. Middle and right clicks do not clear selection;
+* **Middle-Button Drag**: The only drag gesture that rotates the globe, regardless of the selected tool.
+  Pitch is clamped to $[-1.45, +1.45]$ radians ($\sim \pm 83^\circ$), and
+  UI mouse capture is respected. Middle and right clicks do not clear selection;
   only an uncaptured left click without Shift on empty viewport space clears it.
 * **Double Click (Left Button)**: Casts an orthographic ray from cursor screen space into 3D world space. If the ray intersects unit sphere $S^2$, the controller smoothly rotates the globe to center the clicked coordinate.
 
 `View -> Projection` switches between Orthographic and Equirectangular.
-In Equirectangular view, dragging pans, longitude wraps, latitude is bounded,
+In Equirectangular view, middle-button dragging pans, longitude wraps, latitude is bounded,
 the wheel scales the map, and double-click recenters geographically. Brush,
 selection, and hover picking use the selected projection.
+
+#### Selection transforms
+
+Dragging inside an existing selection moves the active layer's data. Hold Ctrl
+when starting the drag to copy instead. A move blends the source toward zero
+using its selection weights; a copy leaves the source intact. Simple drags
+commit on release, retain the edit buffer for repeated `Edit -> Paste`, and
+restore the previous brush. Escape cancels without changing terrain or selection.
+
+`Edit -> Transform` is available with an active layer and selection. Its checked
+`Move`, `Rotate`, and `Scale` modes are mutually exclusive. In these modes the
+preview persists between drags and while choosing another transform mode.
+Move uses a four-way cursor, Rotate a circular-arrow cursor, and Scale a diagonal
+resize cursor. Rotation increases clockwise by 0.5 degrees per pixel moved right
+or up; scale changes exponentially by the combined right/up displacement and is
+bounded to 0.01–100 times the captured size. Left/down movement reverses these
+changes. Rotation and scaling use the captured selection's weighted centre.
+No Shift/Alt drag or wheel modifiers are needed.
+
+Double-click the globe to commit the advanced preview at its current position.
+The transformed feathering replaces the original selection, even for a copy.
+Terrain and selection changes are recorded together as one undoable action.
+Undo and redo update the original target layer even if another layer is active.
+Escape discards the preview and restores the previous brush and edit buffer.
+Both projections use the same spherical transform and captured selection mask;
+unselected holes remain excluded from the mask.
 
 ### 8.3 Consistent UI Controls
 

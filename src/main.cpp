@@ -58,12 +58,13 @@ void mouseButton(GLFWwindow* window, int button, int action, int) {
     glfwGetWindowSize(window, &width, &height);
     const bool captured = ImGui::GetCurrentContext() != nullptr && ImGui::GetIO().WantCaptureMouse;
     activeCamera->HandleMouseButton(action == GLFW_PRESS, x, y, glfwGetTime(), width, height,
-                                    captured, button == GLFW_MOUSE_BUTTON_LEFT);
+                                    captured, button == GLFW_MOUSE_BUTTON_LEFT,
+                                    button == GLFW_MOUSE_BUTTON_MIDDLE);
     navigationButton = action == GLFW_PRESS && !captured ? button : -1;
 }
 
 void cursorPosition(GLFWwindow* window, double x, double y) {
-    if (activeCamera == nullptr || navigationButton == -1) {
+    if (activeCamera == nullptr || navigationButton != GLFW_MOUSE_BUTTON_MIDDLE) {
         return;
     }
     const bool down = glfwGetMouseButton(window, navigationButton) == GLFW_PRESS;
@@ -221,6 +222,7 @@ int runApplication() {
     renderer.UploadGrid(*snapshot);
     renderer.SetColorMap(ColorMap::Load(resources / "assets/colormaps/default.map"));
     renderer.SetSelectionColorMap(ColorMap::Load(resources / "assets/colormaps/grayscale.map"));
+    renderer.SetDensityColorMap(ColorMap::Load(resources / "assets/colormaps/density.map"));
     UIManager ui(snapshot->GetOptions(), resources / "assets/colormaps");
     activeUiManager = &ui;
     ui.SetCameraController(&camera);

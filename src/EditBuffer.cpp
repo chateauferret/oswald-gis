@@ -63,6 +63,20 @@ void EditBuffer::Capture(const SphericalGridSnapshot& grid, std::span<const floa
         throw std::invalid_argument("Clipboard capture has no projectable selected vertices.");
     }
 
+    // Keep holes in the mask instead of interpolating across them as selected data.
+    for (const auto& vertex : vertices) {
+        if (vertex.selectionWeight > 0.0F) continue;
+        const auto position = projection.Project(glm::dvec3(vertex.position));
+        if (!position || position->x < minimum.x || position->x > maximum.x ||
+            position->y < minimum.y || position->y > maximum.y) {
+            continue;
+        }
+        points.emplace_back(static_cast<float>(position->x),
+                            static_cast<float>(position->y), 0.0F);
+        weightedValues.push_back(0.0F);
+        weights.push_back(0.0F);
+    }
+
     indexPoints_ = std::move(points);
     weightedValues_ = std::move(weightedValues);
     weights_ = std::move(weights);

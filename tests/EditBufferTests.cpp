@@ -1,4 +1,5 @@
 #include "EditBuffer.hpp"
+#include "StampProjection.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -59,12 +60,33 @@ void testInvalidCapture() {
           "Clipboard accepted value data with the wrong vertex count.");
 }
 
+void testSelectionHole() {
+    SphericalGrid grid({1000, 0.0, 903});
+    const auto snapshot = grid.GetSnapshot();
+    const auto centre = glm::dvec3(snapshot->GetVertices()[0].position);
+    std::vector<float> selection(snapshot->GetVertices().size(), 0.0F);
+    for (const auto index : snapshot->FindWithinRadius(centre, 2500.0)) {
+        selection[index] = 0.5F;
+    }
+    selection[0] = 0.0F;
+    grid.SetSelectionWeights(selection);
+    EditBuffer buffer;
+    buffer.Capture(*grid.GetSnapshot(), std::vector<float>(selection.size(), 200.0F));
+    const StampProjectionTransform projection(StampProjection::AzimuthalEquidistant,
+        buffer.GetCentre(), snapshot->GetOptions().planetRadius, 0.0);
+    const auto point = projection.Project(centre);
+    const auto sample = point ? buffer.GetSample(*point) : std::nullopt;
+    check(sample && sample->weight == 0.0F && sample->weightedValue == 0.0F,
+          "Clipboard capture filled an unselected hole in the selection mask.");
+}
+
 } // namespace
 
 int main() {
     try {
         testWeightedCaptureAndSample();
         testInvalidCapture();
+        testSelectionHole();
     } catch (const std::exception& error) {
         std::cerr << "Edit buffer test failed: " << error.what() << '\n';
         return 1;

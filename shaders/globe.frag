@@ -11,6 +11,7 @@ uniform sampler1D uDensityColorLut;
 uniform bool uSelectionActive;
 uniform bool uGraticuleEnabled;
 uniform bool uDensityEnabled;
+uniform float uDensityOpacity;
 uniform float uGraticuleSpacing;
 uniform vec3 uViewDirectionObject;
 uniform vec3 uGraticuleColor;
@@ -55,12 +56,14 @@ float highlightedLine(float angle) {
 }
 
 void main() {
-    vec3 color = uDensityEnabled
-        ? GetHypsometricColor(-32767.0 + gDensity, uDensityColorLut)
-        : GetHypsometricColor(gElevation, uColorLut);
+    vec3 color = GetHypsometricColor(gElevation, uColorLut);
     if (uSelectionActive) {
         color = mix(GetHypsometricColor(gElevation, uSelectionColorLut), color,
                 clamp(gSelectionWeight, 0.0, 1.0));
+    }
+    if (uDensityEnabled) {
+        vec3 densityColor = GetHypsometricColor(-32767.0 + gDensity, uDensityColorLut);
+        color = mix(color, densityColor, clamp(uDensityOpacity, 0.0, 1.0));
     }
 
     vec3 normal = normalize(gObjectPosition);

@@ -147,8 +147,20 @@ boundaries, script format, and build/test details.
 
 21.5. **Clear**. Edit -> Clear is enabled when a layer is active and a selection exists. It blends the active layer's selected values toward zero by each vertex's selection weight, so feathered selections transition smoothly. The operation is one undoable action and leaves the selection and edit buffer unchanged.
 
-21.6. **Mouse-drag operations**. Support mouse-drag workflows for Cut, Copy, and Paste on the globe. Cut/Copy capture the selected active-layer data into the edit buffer, including selection feathering; Paste displays a cursor-following preview and places the buffer at the drag destination. Preserve the existing scale/rotation controls, allow repeated pastes, and record each committed terrain change as one undoable action.
+22. **Interactive affine transforms**
 
-22. **Phase 22: Density map overlay**
+22.1. **Simple move/copy**. Dragging a selected region moves its active-layer data, including selection feathering; hold Ctrl while starting the drag to copy it and leave the original intact. A normal drag clears the source toward zero by the selection weights. The cursor-following preview is placed at the drag destination. Escape cancels and restores the previously active brush. Allow repeated pastes, and record each committed terrain change as one undoable action.
+
+22.2. **Advanced transforms**. Add a menu item "Transform" to the Edit menu. Enable it only when there is a selection. Under it, add subitems "Move", "Rotate" and "Scale". These three subitems are checkable. If one of them is checked, uncheck the other two.
+
+22.3. When "Move" is checked, the mouse pointer when over the selected region or dragging it shows the "move" pointer. Dragging behaves as at 22.1 with the exception that the preview is not emplaced at the end of the drag.
+
+22.4. When "Rotate" is checked, the mouse pointer when over the selected region or dragging it shows the "rotate" pointer. Dragging shows a preview which rotates clockwise with the mouse moving up or to the right, anti-clockwise if down or to thhe left.
+
+22.5. When "Scale" the mouse pointer when over the selected region or dragging it shows the "scale" pointer. Dragging shows a preview which scales larger with the mouse moving up or to the right, smaller if down or to thhe left.
+
+22.6. The user can change transform type during the interaction by picking a different menu sub-item. Interaction is ended by a doiuble-click. When interaction is ended, the transformed preview is emplaced at that location and remains selected (including the feathering selection weights) instead of the source region.
+
+23. **Phase 23: Density map overlay**
 
 Render the mesh density as an optional overlay on the globe, using per-vertex spherical Voronoi cell areas to derive density values and the configured density colour map to visualize them. Add a View-menu toggle and an opacity control, and composite the overlay with the terrain and selection rendering without modifying terrain, selection, or mesh data. Keep the visualization current when the mesh changes and support both Orthographic and Equirectangular projections.

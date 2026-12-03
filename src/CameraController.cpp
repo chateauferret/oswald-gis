@@ -23,7 +23,8 @@ double wrapLongitude(double longitude) {
 
 void CameraController::HandleMouseButton(bool pressed, double cursorX, double cursorY,
                                          double time, int viewportWidth, int viewportHeight,
-                                         bool captureMouse, bool allowRecentering) {
+                                         bool captureMouse, bool allowRecentering,
+                                         bool allowDragging) {
     viewportWidth_ = viewportWidth;
     viewportHeight_ = viewportHeight;
     if (!std::isfinite(cursorX) || !std::isfinite(cursorY) || !std::isfinite(time)) {
@@ -57,7 +58,7 @@ void CameraController::HandleMouseButton(bool pressed, double cursorX, double cu
     lastClickY_ = cursorY;
     lastCursorX_ = cursorX;
     lastCursorY_ = cursorY;
-    dragging_ = true;
+    dragging_ = allowDragging;
 }
 
 void CameraController::HandleCursorPosition(double cursorX, double cursorY,

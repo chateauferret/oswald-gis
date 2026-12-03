@@ -171,6 +171,7 @@ public:
                                        GridGenerationControl* control = nullptr) const;
     void InstallResampledGrid(ResampledGrid result);
     void SetElevations(std::span<const float> elevations);
+    void SetElevations(ElevationLayer& layer, std::span<const float> elevations);
     void SetPlanetRadius(double radiusKilometres);
     void SetSelectionWeights(std::span<const float> selectionWeights, bool active = true);
     std::shared_ptr<const SphericalGridSnapshot> GetSnapshot() const;

@@ -8,7 +8,7 @@ class CameraController {
 public:
     void HandleMouseButton(bool pressed, double cursorX, double cursorY, double time,
                            int viewportWidth, int viewportHeight, bool captureMouse,
-                           bool allowRecentering = true);
+                           bool allowRecentering = true, bool allowDragging = true);
     void HandleCursorPosition(double cursorX, double cursorY, bool buttonDown,
                               bool captureMouse);
     void HandleScroll(double yOffset, bool captureMouse);

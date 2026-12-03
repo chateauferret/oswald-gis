@@ -50,6 +50,9 @@ public:
     void SetSelectionColorMap(const ColorMap& map);
     void SetDensityColorMap(const ColorMap& map);
     void SetDensityEnabled(bool enabled);
+    bool IsDensityEnabled() const { return densityEnabled_; }
+    void SetDensityOpacity(float opacity);
+    float GetDensityOpacity() const { return densityOpacity_; }
     void SetLayerStack(std::vector<GlobeRenderLayer> layers);
     void ClearLayerStack();
     void SetLayerVisible(bool visible) { layerVisible_ = visible; }
@@ -102,6 +105,7 @@ private:
         GLint graticuleEnabled;
         GLint equirectangular;
         GLint densityEnabled;
+        GLint densityOpacity;
     };
     GlobeUniforms globeUniforms_{};
     GlobeUniforms mapUniforms_{};
@@ -120,6 +124,7 @@ private:
     bool wireframeEnabled_ = false;
     bool graticuleEnabled_ = true;
     bool densityEnabled_ = false;
+    float densityOpacity_ = 0.35F;
     bool hasDensityColorMap_ = false;
     bool equirectangular_ = false;
     glm::vec3 graticuleColor_{0.75F};

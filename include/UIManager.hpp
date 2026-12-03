@@ -45,7 +45,8 @@ public:
                 const glm::mat4& modelMatrix = glm::mat4(1.0F), float zoom = 1.0F);
     const UndoStack& GetUndoStack() const { return undoStack_; }
     bool IsBrushActive() const {
-        return pasteActive_ || stampActive_ || brushTools_.IsActive() ||
+        return pasteActive_ || transformMode_ != TransformMode::None ||
+               stampActive_ || brushTools_.IsActive() ||
                selectionMode_ != SelectionMode::None;
     }
     bool HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown, bool captureMouse);
@@ -71,6 +72,7 @@ private:
     };
 
     enum class SelectionMode { None, Radius, Polygon };
+    enum class TransformMode { None, Move, Rotate, Scale };
 
     struct SelectionStroke {
         std::vector<float> before;
@@ -100,16 +102,17 @@ private:
     void NavigateRasterDirectory(const std::filesystem::path& directory);
     void RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderStampPanel(const SphericalGrid& grid);
-    void RenderPastePanel();
     void ProcessStampInput(SphericalGrid& grid, GlobeRenderer& renderer,
                            const glm::mat4& modelMatrix, float zoom);
     void ProcessPasteInput(SphericalGrid& grid, GlobeRenderer& renderer,
                            const glm::mat4& modelMatrix, float zoom);
+    bool BeginSelectionDrag(SphericalGrid& grid, const glm::mat4& modelMatrix, float zoom);
+    void SetTransformCursor() const;
     void LoadStampImage(bool mask, const std::filesystem::path& path);
     void UpdateStampTexture();
     void UpdateEditBufferTexture();
     void BeginPaste();
-    void EndPaste(bool restorePreviousTools);
+    void EndPaste(bool restorePreviousTools, bool keepCapturedBuffer = false);
     void FillSelection(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderScriptEditor(ScriptedBrushTool& tool);
     void RenderScriptParameters(ScriptedBrushTool& tool, bool custom);
@@ -243,17 +246,34 @@ private:
     CameraController* camera_ = nullptr;
     bool viewportWireframe_ = false;
     bool viewportGraticule_ = true;
+    bool densityMapEnabled_ = false;
+    float densityMapOpacity_ = 0.35F;
+    std::string densityColorMapName_ = "density.map";
+    bool densityColorMapConfigured_ = false;
     bool rasterOpen_ = false;
     enum class RasterDialogTarget { Global, Stamp, StampMask };
     RasterDialogTarget rasterDialogTarget_ = RasterDialogTarget::Global;
     bool stampActive_ = false;
     std::unique_ptr<EditBuffer> editBuffer_;
     bool pasteActive_ = false;
+    bool pasteDragActive_ = false;
+    bool pastePointerDown_ = false;
+    bool pasteClearsSource_ = false;
+    bool pasteBufferReplaced_ = false;
+    TransformMode transformMode_ = TransformMode::None;
+    bool pasteAdvanced_ = false;
+    double pasteScale_ = 1.0;
+    double pasteRotation_ = 0.0;
+    glm::dvec3 pasteCentre_{0.0, -1.0, 0.0};
+    glm::dvec3 pasteDragAnchor_{0.0, -1.0, 0.0};
+    glm::vec2 pasteLastPointer_{0.0F};
+    std::shared_ptr<const SphericalGridSnapshot> pasteSourceSnapshot_;
+    const ElevationLayer* pasteSourceLayer_ = nullptr;
     bool pastePreviousStampActive_ = false;
     bool pastePreviousBrushActive_ = false;
     SelectionMode pastePreviousSelectionMode_ = SelectionMode::None;
-    double pasteScale_ = 1.0;
-    double pasteRotation_ = 0.0;
+    std::vector<float> pasteSourceWeights_;
+    std::unique_ptr<EditBuffer> pastePreviousBuffer_;
     GLuint editBufferTexture_ = 0;
     bool editBufferTextureDirty_ = true;
     std::string editBufferError_;

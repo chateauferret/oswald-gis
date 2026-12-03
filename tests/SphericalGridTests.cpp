@@ -623,6 +623,28 @@ void verifyPlanetRadius() {
           "Elevation edits discarded the configured radius.");
 }
 
+void verifyLayerElevationEdits() {
+    SphericalGrid grid({1000, 0.0, 19});
+    auto& original = grid.GetElevationLayer();
+    grid.AddElevationLayer("Other", "default.map", "grayscale.map");
+    grid.SetActiveLayer("Other");
+    const auto snapshot = grid.GetSnapshot();
+    const std::vector<float> elevations(1000, 123.0F);
+    grid.SetElevations(original, elevations);
+    check(grid.GetSnapshot() == snapshot && original.GetValues()[0] == 123.0F &&
+          grid.GetElevationLayer().GetValues()[0] == 0.0F &&
+          grid.GetActiveLayer().GetName() == "Other",
+          "Editing an inactive layer changed the active layer or its snapshot.");
+    expectInvalid([&] { grid.SetElevations(original, std::span(elevations).first(1)); });
+    ElevationLayer foreign;
+    expectInvalid([&] { grid.SetElevations(foreign, elevations); });
+    check(grid.GetSnapshot() == snapshot && original.GetValues()[0] == 123.0F,
+          "Invalid layer edits changed the grid.");
+    grid.SetActiveLayer("Elevation");
+    check(grid.GetSnapshot()->GetVertices()[0].elevation == 123.0F,
+          "Activating an edited layer did not publish its elevations.");
+}
+
 void verifyDensityResampling() {
     SphericalGrid grid({1300, 0.3, 18});
     const auto plane = [](glm::dvec3 p) { return 1000.0 + glm::dot(p, glm::dvec3(500, 300, -400)); };
@@ -829,6 +851,7 @@ int main(int argc, char** argv) {
             verifyRelaxation();
             verifyCancellation();
             verifyPlanetRadius();
+            verifyLayerElevationEdits();
             verifyDensityResampling();
             verifyOptimisation();
         }

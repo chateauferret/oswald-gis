@@ -76,6 +76,29 @@ void testMiddleButtonNavigation() {
           "Captured middle-button input rotated the globe.");
 }
 
+void testLeftButtonDoesNotPan() {
+    for (const auto projection : {ViewProjection::Orthographic,
+                                  ViewProjection::Equirectangular}) {
+        CameraController camera;
+        camera.SetProjection(projection);
+        camera.HandleMouseButton(true, 400, 300, 1.0, 800, 600, false, true, false);
+        camera.HandleCursorPosition(500, 350, true, false);
+        check(camera.GetYaw() == 0.0F && camera.GetPitch() == 0.0F &&
+              camera.GetMapCenterLongitude() == 0.0 &&
+              camera.GetMapCenterLatitude() == 0.0,
+              "Left-button dragging moved the view.");
+        camera.HandleMouseButton(false, 500, 350, 1.1, 800, 600, false, true, false);
+
+        camera.HandleMouseButton(true, 520, 300, 2.0, 800, 600, false, true, false);
+        camera.HandleMouseButton(false, 520, 300, 2.05, 800, 600, false, true, false);
+        camera.HandleMouseButton(true, 520, 300, 2.2, 800, 600, false, true, false);
+        check(projection == ViewProjection::Orthographic
+                  ? std::abs(camera.GetYaw()) > 0.01F
+                  : std::abs(camera.GetMapCenterLongitude()) > 0.01,
+              "Disabling left-button dragging also disabled double-click recentering.");
+    }
+}
+
 void testDoubleClickRecentering() {
     CameraController camera;
     constexpr int width = 800;
@@ -137,6 +160,7 @@ int main() {
         testDragAndCapture();
         testPitchClampAndZoom();
         testMiddleButtonNavigation();
+        testLeftButtonDoesNotPan();
         testDoubleClickRecentering();
         testEquirectangularNavigation();
         std::cout << "Camera controller tests passed.\n";

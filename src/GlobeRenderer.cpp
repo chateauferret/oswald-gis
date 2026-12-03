@@ -177,7 +177,8 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
             uniform(program, "uSelectionActive"),
             uniform(program, "uGraticuleEnabled"),
             uniform(program, "uEquirectangular"),
-            uniform(program, "uDensityEnabled")};
+            uniform(program, "uDensityEnabled"),
+            uniform(program, "uDensityOpacity")};
         glProgramUniform1i(program, uniform(program, "uColorLut"), 1);
         glProgramUniform1i(program, uniform(program, "uSelectionColorLut"), 2);
         glProgramUniform1i(program, uniform(program, "uDensityColorLut"), 3);
@@ -258,6 +259,7 @@ std::uint64_t GlobeRenderer::GetTerrainBufferBytes() const {
     };
     for (const auto buffer : {resources_.positionBuffer, resources_.elevationBuffer,
                               resources_.compositeElevationBuffer, resources_.selectionBuffer,
+                              resources_.densityBuffer,
                               resources_.indexBuffer, resources_.wirePositionBuffer,
                               resources_.wireWeightBuffer}) {
         addBuffer(buffer);
@@ -324,6 +326,56 @@ void GlobeRenderer::UploadMesh(std::span<const GridVertex> vertices,
     BuildVoronoi(vertices, indices);
     selectionWeights_ = std::move(selectionWeights);
     wireWeightsDirty_ = true;
+
+    const auto triangleArea = [](glm::dvec3 a, glm::dvec3 b, glm::dvec3 c) {
+        a = glm::normalize(a); b = glm::normalize(b); c = glm::normalize(c);
+        const double numerator = std::abs(glm::dot(a, glm::cross(b, c)));
+        const double denominator = 1.0 + glm::dot(a, b) + glm::dot(b, c) + glm::dot(c, a);
+        return 2.0 * std::atan2(numerator, denominator);
+    };
+    std::vector<double> areas(vertices.size(), 0.0);
+    for (std::size_t face = 0; face + 2 < indices.size(); face += 3) {
+        const std::array<std::uint32_t, 3> corner{indices[face], indices[face + 1], indices[face + 2]};
+        std::array<glm::dvec3, 3> p{};
+        for (std::size_t i = 0; i < 3; ++i) {
+            p[i] = glm::normalize(glm::dvec3(vertices[corner[i]].position));
+        }
+        glm::dvec3 normal = glm::cross(p[1] - p[0], p[2] - p[0]);
+        if (glm::dot(normal, p[0] + p[1] + p[2]) < 0.0) normal = -normal;
+        if (glm::length(normal) == 0.0) continue;
+        const glm::dvec3 circumcenter = glm::normalize(normal);
+        for (std::size_t i = 0; i < 3; ++i) {
+            const glm::dvec3& a = p[i];
+            const glm::dvec3 m1 = glm::normalize(a + p[(i + 1) % 3]);
+            const glm::dvec3 m2 = glm::normalize(a + p[(i + 2) % 3]);
+            const double sign = glm::dot(glm::cross(m1 - a, m2 - a), a) >= 0.0 ? 1.0 : -1.0;
+            if (sign > 0.0) {
+                areas[corner[i]] += triangleArea(a, m1, circumcenter);
+                areas[corner[i]] += triangleArea(a, circumcenter, m2);
+            } else {
+                areas[corner[i]] += triangleArea(a, circumcenter, m1);
+                areas[corner[i]] += triangleArea(a, m2, circumcenter);
+            }
+        }
+    }
+    double minimum = std::numeric_limits<double>::infinity();
+    double maximum = 0.0;
+    for (double area : areas) {
+        if (std::isfinite(area) && area > 0.0) {
+            minimum = std::min(minimum, area);
+            maximum = std::max(maximum, area);
+        }
+    }
+    std::vector<float> density(vertices.size(), 0.0F);
+    if (std::isfinite(minimum) && maximum > minimum) {
+        for (std::size_t i = 0; i < areas.size(); ++i) {
+            const double relative = (areas[i] - minimum) / (maximum - minimum);
+            density[i] = static_cast<float>(std::clamp((1.0 - relative) * 65536.0, 0.0, 65536.0));
+        }
+    }
+    glNamedBufferData(resources_.densityBuffer, bufferSize(std::span<const float>(density)),
+                      density.data(), GL_DYNAMIC_DRAW);
+    checkGl("Uploading globe density");
 }
 
 void GlobeRenderer::BuildVoronoi(std::span<const GridVertex> vertices,
@@ -607,6 +659,10 @@ void GlobeRenderer::SetDensityEnabled(bool enabled) {
     densityEnabled_ = enabled;
 }
 
+void GlobeRenderer::SetDensityOpacity(float opacity) {
+    densityOpacity_ = std::isfinite(opacity) ? std::clamp(opacity, 0.0F, 1.0F) : 0.0F;
+}
+
 void GlobeRenderer::UploadColorMap(const ColorMap& map, GLuint texture) {
     const auto stops = map.GetStops();
     if (stops.size() < 2) {
@@ -693,6 +749,7 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     glProgramUniform1i(program, locations.graticuleEnabled, graticuleEnabled_ ? 1 : 0);
     glProgramUniform1i(program, locations.equirectangular, equirectangular_ ? 1 : 0);
     glProgramUniform1i(program, locations.densityEnabled, densityEnabled_ ? 1 : 0);
+    glProgramUniform1f(program, locations.densityOpacity, densityOpacity_);
     if (densityEnabled_) {
         if (!hasDensityColorMap_) {
             throw std::logic_error("Upload a density colour map before drawing the density overlay.");

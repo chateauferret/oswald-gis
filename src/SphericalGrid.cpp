@@ -1456,9 +1456,25 @@ void SphericalGrid::SetElevations(std::span<const float> elevations) {
     if (activeLayer_ == nullptr) {
         throw std::logic_error("Cannot edit raster data without an active layer.");
     }
+    SetElevations(*activeLayer_, elevations);
+}
+
+void SphericalGrid::SetElevations(ElevationLayer& layer, std::span<const float> elevations) {
+    const auto found = std::find_if(layers_.begin(), layers_.end(),
+        [&](const auto& candidate) { return candidate.get() == &layer; });
+    if (found == layers_.end()) {
+        throw std::invalid_argument("Cannot edit a layer outside this grid.");
+    }
     const auto current = GetSnapshot();
+    if (elevations.size() != current->GetVertices().size()) {
+        throw std::invalid_argument("Elevation data must match the grid vertices.");
+    }
+    if (&layer != activeLayer_) {
+        layer.SetElevations(elevations);
+        return;
+    }
     auto snapshot = std::make_shared<const SphericalGridSnapshot>(*current, elevations);
-    activeLayer_->SetElevations(elevations);
+    layer.SetElevations(elevations);
     snapshot_.store(std::move(snapshot));
 }
 

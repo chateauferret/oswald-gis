@@ -128,6 +128,9 @@ public:
     std::shared_ptr<const SphericalGridSnapshot> OptimiseDensity(
         float spacingRatio, GridGenerationControl* control = nullptr) const;
 
+    std::vector<double> GetVoronoiAreas() const;
+    std::vector<float> GetDensityValues() const;
+
 private:
     friend class ProjectFile;
     friend class SphericalGrid;

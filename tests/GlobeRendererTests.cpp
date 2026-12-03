@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -951,12 +952,69 @@ void testGpu() {
               "Equirectangular projection did not render a continuous, horizontally wrapped map.");
 }
 
+void testGlacialLinkProbe(std::string_view omittedStage) {
+    const GlfwSession session;
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    const std::unique_ptr<GLFWwindow, decltype(&glfwDestroyWindow)> window(
+        glfwCreateWindow(64, 64, "Glacial link probe", nullptr, nullptr), glfwDestroyWindow);
+    check(window != nullptr, "Cannot create GPU link-probe context.");
+    glfwMakeContextCurrent(window.get());
+    check(gladLoadGL(glfwGetProcAddress) != 0 && GLAD_GL_VERSION_4_5,
+          "Link probe requires OpenGL 4.5.");
+
+    const auto shaderPath = resources / "shaders/compute/glacial.comp";
+    std::ifstream input(shaderPath);
+    check(static_cast<bool>(input), "Cannot read glacial compute shader.");
+    std::string source(std::istreambuf_iterator<char>(input), {});
+
+    if (omittedStage == "helpers") {
+        const auto mainPosition = source.find("void main() {");
+        check(mainPosition != std::string::npos, "Cannot find glacial main function.");
+        const auto opening = source.find('{', mainPosition);
+        std::size_t cursor = opening;
+        int depth = 0;
+        do {
+            if (source[cursor] == '{') ++depth;
+            if (source[cursor] == '}') --depth;
+            ++cursor;
+        } while (cursor < source.size() && depth > 0);
+        check(depth == 0, "Cannot find end of glacial main function.");
+        source.replace(mainPosition, cursor - mainPosition, "void main() {}\n");
+    } else {
+        const std::string marker = omittedStage == "4"
+            ? "    } else {"
+            : "if (uPass == " + std::string(omittedStage) + ") {";
+        auto branch = source.find(marker, source.find("void main() {") );
+        check(branch != std::string::npos, "Cannot find requested glacial pass.");
+        const auto opening = source.find('{', branch);
+        std::size_t cursor = opening;
+        int depth = 0;
+        do {
+            if (source[cursor] == '{') ++depth;
+            if (source[cursor] == '}') --depth;
+            ++cursor;
+        } while (cursor < source.size() && depth > 0);
+        check(depth == 0, "Cannot find end of requested glacial pass.");
+        source.replace(opening + 1, cursor - opening - 2, "\n        // omitted for link probe\n    ");
+    }
+
+    std::cerr << "Linking glacial shader with stage " << omittedStage << " omitted...\n";
+    ComputeContext compute;
+    (void)compute.LoadProgram(source, "glacial-link-probe-" + std::string(omittedStage));
+    std::cerr << "Link completed.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--gpu") {
             testGpu();
+        } else if (argc == 3 && std::string_view(argv[1]) == "--link-probe") {
+            testGlacialLinkProbe(argv[2]);
         } else {
             testColorMap();
         }

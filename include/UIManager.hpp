@@ -12,6 +12,7 @@
 #include "Filter.hpp"
 #include "SelectionTool.hpp"
 #include "UndoStack.hpp"
+#include "PlanetDialog.hpp"
 #include "CameraController.hpp"
 
 #include <filesystem>
@@ -149,12 +150,7 @@ private:
     RasterFileBrowser projectBrowser_;
     ProjectAction projectAction_ = ProjectAction::Open;
     bool projectDialogOpen_ = false;
-    bool planetOpen_ = false;
-    ProjectMetadata pendingMetadata_;
-    double pendingPlanetRadius_ = 6371.0;
-    int pendingPointCount_ = static_cast<int>(GridOptions::defaultPointCount);
-    int pendingRelaxationIterations_ = 0;
-    std::string planetError_;
+    PlanetDialog planetDialog_;
     std::string projectFileName_;
     std::string projectDirectory_;
     std::string projectError_;

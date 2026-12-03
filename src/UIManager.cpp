@@ -1,4 +1,5 @@
 #include "UIManager.hpp"
+#include "PlanetDialog.hpp"
 #include "LatencyProfile.hpp"
 #include "ProjectFile.hpp"
 
@@ -3132,90 +3133,23 @@ void UIManager::PerformProjectAction(SphericalGrid& grid, GlobeRenderer& rendere
 }
 
 void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& renderer) {
-    if (planetOpen_) {
-        pendingMetadata_ = grid.GetMetadata();
-        pendingPlanetRadius_ = grid.GetSnapshot()->GetOptions().planetRadius;
-        pendingPointCount_ = static_cast<int>(grid.GetSnapshot()->GetOptions().pointCount);
-        pendingRelaxationIterations_ = static_cast<int>(
-            grid.GetSnapshot()->GetOptions().relaxationIterations);
-        planetError_.clear();
-        ImGui::OpenPopup("Planet");
-        planetOpen_ = false;
-    }
-    ImGui::SetNextWindowSize(ImVec2(540, 320), ImGuiCond_FirstUseEver);
-    if (ImGui::BeginPopupModal("Planet", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        if (ImGui::BeginTabBar("PlanetTabs")) {
-            if (ImGui::BeginTabItem("Geometry")) {
-                ImGui::InputDouble("Planet radius (km)", &pendingPlanetRadius_, 0.0, 0.0, "%.6g");
-                ImGui::SliderInt("Point Count (N)", &pendingPointCount_,
-                                 static_cast<int>(GridOptions::minimumPointCount),
-                                 static_cast<int>(GridOptions::maximumPointCount),
-                                 "%d", ImGuiSliderFlags_AlwaysClamp);
-                ImGui::SliderInt("Relaxation Passes (Lloyd)", &pendingRelaxationIterations_,
-                                 0, 20);
-                ImGui::TextWrapped(
-                    "Relaxation evens out Poisson-distributed sites towards more regular Voronoi cells.");
-                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 480.0F);
-                ImGui::TextWrapped(
-                    "Changing point count or relaxation passes regenerates the grid while "
-                    "preserving existing terrain layers and selection. Changing radius alone "
-                    "leaves the grid intact.");
-                ImGui::PopTextWrapPos();
-                ImGui::EndTabItem();
+    planetDialog_.Render(grid, renderer, undoStack_, colorMapDirectory_,
+        [this, &grid, &renderer](const PlanetApplyRequest& request) {
+            options_ = request.options;
+            const bool samplingChanged =
+                request.options.pointCount != grid.GetSnapshot()->GetOptions().pointCount ||
+                request.options.relaxationIterations != grid.GetSnapshot()->GetOptions().relaxationIterations;
+            if (!colorMapDirectory_.empty()) {
+                renderer.SetDensityColorMap(GetColorMap(request.densityColorMap));
             }
-            if (ImGui::BeginTabItem("Metadata")) {
-                ImGui::InputTextMultiline("Description", &pendingMetadata_.description, ImVec2(380, 150));
-                ImGui::InputText("Author", &pendingMetadata_.author);
-                std::string date = grid.GetMetadata().savedAt.empty() ?
-                    "Not yet saved" : grid.GetMetadata().savedAt;
-                ImGui::InputText("Date (UTC)", &date, ImGuiInputTextFlags_ReadOnly);
-                ImGui::EndTabItem();
+            if (samplingChanged) {
+                StartGridGeneration(grid, renderer, GridTransfer::PreserveLayers);
+            } else {
+                grid.SetPlanetRadius(request.options.planetRadius);
+                previousOptions_ = options_;
             }
-            ImGui::EndTabBar();
-        }
-        const bool pointCountChanged =
-            static_cast<std::size_t>(pendingPointCount_) != grid.GetSnapshot()->GetOptions().pointCount;
-        const bool relaxationChanged = static_cast<std::uint32_t>(pendingRelaxationIterations_) !=
-            grid.GetSnapshot()->GetOptions().relaxationIterations;
-        const bool samplingChanged = pointCountChanged || relaxationChanged;
-        warnBeforeClearingHistory(samplingChanged, undoStack_);
-        if (!planetError_.empty()) {
-            ImGui::TextWrapped("%s", planetError_.c_str());
-        }
-        if (ImGui::Button("Apply")) {
-            try {
-                if (!std::isfinite(pendingPlanetRadius_) || pendingPlanetRadius_ <= 0.0) {
-                    throw std::invalid_argument("Planet radius must be finite and positive.");
-                }
-                if (pointCountChanged &&
-                    (pendingPointCount_ < static_cast<int>(GridOptions::minimumPointCount) ||
-                     pendingPointCount_ > static_cast<int>(GridOptions::maximumPointCount))) {
-                    throw std::invalid_argument("Point count must be between 100,000 and 10,000,000.");
-                }
-                options_ = grid.GetSnapshot()->GetOptions();
-                options_.planetRadius = pendingPlanetRadius_;
-                options_.pointCount = static_cast<std::size_t>(pendingPointCount_);
-                options_.relaxationIterations =
-                    static_cast<std::uint32_t>(pendingRelaxationIterations_);
-                if (samplingChanged) {
-                    StartGridGeneration(grid, renderer, GridTransfer::PreserveLayers);
-                } else {
-                    grid.SetPlanetRadius(pendingPlanetRadius_);
-                    previousOptions_ = options_;
-                }
-                grid.GetMetadata().description = pendingMetadata_.description;
-                grid.GetMetadata().author = pendingMetadata_.author;
-                ImGui::CloseCurrentPopup();
-            } catch (const std::exception& error) {
-                planetError_ = error.what();
-            }
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
+            return true;
+        });
 
     if (projectDialogOpen_) {
         ImGui::OpenPopup("Project File");
@@ -3515,7 +3449,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 ImGui::EndMenu();
             }
             if (ImGui::MenuItem("Planet...")) {
-                planetOpen_ = true;
+                planetDialog_.Open(grid);
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Open Raster...", "Ctrl+Shift+O", false, grid.HasActiveLayer())) {

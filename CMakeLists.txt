@@ -140,7 +140,7 @@ find_package(OpenGL REQUIRED)
 find_package(Threads REQUIRED)
 find_package(TIFF REQUIRED)
 
-add_library(oswald_model STATIC src/Layer.cpp src/ColorMap.cpp src/SphericalGrid.cpp src/ProjectFile.cpp src/ElevationRaster.cpp src/BrushTool.cpp src/StampProjection.cpp src/StampRaster.cpp
+add_library(oswald_model STATIC src/Layer.cpp src/ColorMap.cpp src/SphericalGrid.cpp src/DensityMap.cpp src/ProjectFile.cpp src/ElevationRaster.cpp src/BrushTool.cpp src/StampProjection.cpp src/StampRaster.cpp
     src/SelectionTool.cpp src/EditBuffer.cpp src/Filter.cpp src/Noise.cpp)
 target_include_directories(oswald_model PUBLIC include)
 target_include_directories(oswald_model PRIVATE "${stb_SOURCE_DIR}")
@@ -187,7 +187,7 @@ foreach(colormap IN LISTS OSWALD_COLORMAP_FILES)
                    COPYONLY)
 endforeach()
 
-add_executable(oswald_gis src/main.cpp src/UIManager.cpp src/RasterFileBrowser.cpp
+add_executable(oswald_gis src/main.cpp src/UIManager.cpp src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp
     src/MemoryStatusBar.cpp)
 target_compile_definitions(oswald_gis PRIVATE
     GLFW_INCLUDE_NONE
@@ -236,7 +236,7 @@ if(BUILD_TESTING)
     endif()
 
     add_executable(cursor_latency_profile tests/CursorLatencyProfile.cpp src/UIManager.cpp
-        src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
+        src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
     target_link_libraries(cursor_latency_profile PRIVATE
         oswald_view oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
     target_compile_definitions(cursor_latency_profile PRIVATE
@@ -371,8 +371,8 @@ if(BUILD_TESTING)
     target_include_directories(undo_stack_tests PRIVATE include)
     add_test(NAME undo_stack COMMAND undo_stack_tests)
 
-    add_executable(ui_manager_tests tests/UIManagerTests.cpp src/UIManager.cpp src/RasterFileBrowser.cpp
-        src/MemoryStatusBar.cpp)
+    add_executable(ui_manager_tests tests/UIManagerTests.cpp src/UIManager.cpp src/ViewportControls.cpp
+        src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
     target_include_directories(ui_manager_tests PRIVATE src)
     target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
     target_compile_definitions(ui_manager_tests PRIVATE
@@ -401,4 +401,11 @@ if(BUILD_TESTING)
     add_test(NAME color_map COMMAND globe_renderer_tests)
     add_test(NAME globe_renderer COMMAND globe_renderer_tests --gpu)
     set_tests_properties(globe_renderer PROPERTIES LABELS gpu TIMEOUT 60)
+
+    add_executable(glacial_link_probe tests/GlacialLinkProbe.cpp)
+    target_link_libraries(glacial_link_probe PRIVATE glfw glad_gl_core_45 OpenGL::GL)
+    target_compile_definitions(glacial_link_probe PRIVATE GLFW_INCLUDE_NONE
+        OSWALD_GLACIAL_SHADER="${CMAKE_CURRENT_SOURCE_DIR}/shaders/compute/glacial.comp")
+    add_test(NAME glacial_link_probe COMMAND glacial_link_probe)
+    set_tests_properties(glacial_link_probe PROPERTIES LABELS gpu TIMEOUT 45)
 endif()

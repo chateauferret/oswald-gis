@@ -58,6 +58,18 @@ The software stack integrates industry-standard libraries managed directly via C
 
 Development is configured around VS Code using the `CMake Tools` extension for one-click compilation, target selection, and debugging (`gdb`/`lldb`). GitHub Copilot assists with C++ and GLSL development.
 
+### 2.3 Safe Source-Edit and Refactoring Principles
+
+1. Make isolated edits: declarations, implementation, call sites, UI integration, and tests should be separate stages.
+2. Use exact contextual patches rather than whole-file rewrites or repeated broad replacements.
+3. Prefer dedicated source/header units for cohesive helpers instead of growing large classes further.
+4. Before editing, record `git status`, line counts, and the intended diff scope.
+5. After each edit, run `git diff --stat`, `git diff --check`, and inspect the changed file's diff.
+6. Restore broad or unintended tracked diffs immediately with `git checkout -- <files>` rather than repairing deleted sections.
+7. Build after every independent stage and stop after payload, timeout, or context failures until source state is audited.
+8. Prefer a standalone helper module for a small extraction when it avoids large-file UI/header edits.
+9. Refactors preserve behavior unless the roadmap requests behavior changes; builds and tests are required evidence.
+
 ---
 
 ## 3. Model-View-Controller (MVC) Application Architecture

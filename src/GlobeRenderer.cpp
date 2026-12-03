@@ -146,9 +146,11 @@ GlobeRenderer::Resources::~Resources() {
         glDeleteProgram(compositeProgram);
     }
     glDeleteBuffers(1, &selectionBuffer);
+    glDeleteBuffers(1, &densityBuffer);
     glDeleteBuffers(1, &indexBuffer);
     glDeleteTextures(1, &colorTexture);
     glDeleteTextures(1, &selectionColorTexture);
+    glDeleteTextures(1, &densityColorTexture);
     if (globeProgram != 0) glDeleteProgram(globeProgram);
     if (mapProgram != 0) glDeleteProgram(mapProgram);
 }
@@ -174,9 +176,11 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
             uniform(program, "uHighlightedGraticuleColor"),
             uniform(program, "uSelectionActive"),
             uniform(program, "uGraticuleEnabled"),
-            uniform(program, "uEquirectangular")};
+            uniform(program, "uEquirectangular"),
+            uniform(program, "uDensityEnabled")};
         glProgramUniform1i(program, uniform(program, "uColorLut"), 1);
         glProgramUniform1i(program, uniform(program, "uSelectionColorLut"), 2);
+        glProgramUniform1i(program, uniform(program, "uDensityColorLut"), 3);
         return locations;
     };
     globeUniforms_ = initUniforms(resources_.globeProgram);
@@ -193,6 +197,8 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
     glCreateBuffers(1, &resources_.indexBuffer);
     glCreateTextures(GL_TEXTURE_1D, 1, &resources_.colorTexture);
     glCreateTextures(GL_TEXTURE_1D, 1, &resources_.selectionColorTexture);
+    glCreateBuffers(1, &resources_.densityBuffer);
+    glCreateTextures(GL_TEXTURE_1D, 1, &resources_.densityColorTexture);
     glEnableVertexArrayAttrib(resources_.vao, 0);
     glVertexArrayAttribFormat(resources_.vao, 0, 3, GL_FLOAT, GL_FALSE,
                              0);
@@ -204,9 +210,13 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
     glEnableVertexArrayAttrib(resources_.vao, 2);
     glVertexArrayAttribFormat(resources_.vao, 2, 1, GL_FLOAT, GL_FALSE, 0);
     glVertexArrayAttribBinding(resources_.vao, 2, 2);
+    glEnableVertexArrayAttrib(resources_.vao, 3);
+    glVertexArrayAttribFormat(resources_.vao, 3, 1, GL_FLOAT, GL_FALSE, 0);
+    glVertexArrayAttribBinding(resources_.vao, 3, 3);
     glVertexArrayVertexBuffer(resources_.vao, 0, resources_.positionBuffer, 0, sizeof(glm::vec3));
     glVertexArrayVertexBuffer(resources_.vao, 1, resources_.elevationBuffer, 0, sizeof(float));
     glVertexArrayVertexBuffer(resources_.vao, 2, resources_.selectionBuffer, 0, sizeof(float));
+    glVertexArrayVertexBuffer(resources_.vao, 3, resources_.densityBuffer, 0, sizeof(float));
     glVertexArrayElementBuffer(resources_.vao, resources_.indexBuffer);
 
     resources_.wireProgram = linkProgram(shaderDirectory / "wire.vert", shaderDirectory / "wire.frag",
@@ -233,6 +243,10 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
 
 void GlobeRenderer::UploadGrid(const SphericalGridSnapshot& snapshot) {
     UploadMesh(snapshot.GetVertices(), snapshot.GetTriangleIndices(), snapshot.HasSelection());
+    const auto density = snapshot.GetDensityValues();
+    glNamedBufferData(resources_.densityBuffer,
+                      bufferSize(std::span<const float>(density)), density.data(), GL_DYNAMIC_DRAW);
+    checkGl("Uploading grid density values");
 }
 
 std::uint64_t GlobeRenderer::GetTerrainBufferBytes() const {
@@ -493,6 +507,11 @@ void GlobeRenderer::SetSelectionColorMap(const ColorMap& map) {
     hasSelectionColorMap_ = true;
 }
 
+void GlobeRenderer::SetDensityColorMap(const ColorMap& map) {
+    UploadColorMap(map, resources_.densityColorTexture);
+    hasDensityColorMap_ = true;
+}
+
 void GlobeRenderer::SetLayerStack(std::vector<GlobeRenderLayer> layers) {
     for (const auto& layer : layers) {
         if (layer.layer == nullptr ||
@@ -584,6 +603,10 @@ void GlobeRenderer::SetGraticuleEnabled(bool enabled) {
     graticuleEnabled_ = enabled;
 }
 
+void GlobeRenderer::SetDensityEnabled(bool enabled) {
+    densityEnabled_ = enabled;
+}
+
 void GlobeRenderer::UploadColorMap(const ColorMap& map, GLuint texture) {
     const auto stops = map.GetStops();
     if (stops.size() < 2) {
@@ -669,6 +692,13 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
                         glm::value_ptr(highlightedGraticuleColor_));
     glProgramUniform1i(program, locations.graticuleEnabled, graticuleEnabled_ ? 1 : 0);
     glProgramUniform1i(program, locations.equirectangular, equirectangular_ ? 1 : 0);
+    glProgramUniform1i(program, locations.densityEnabled, densityEnabled_ ? 1 : 0);
+    if (densityEnabled_) {
+        if (!hasDensityColorMap_) {
+            throw std::logic_error("Upload a density colour map before drawing the density overlay.");
+        }
+        glBindTextureUnit(3, resources_.densityColorTexture);
+    }
     glBindVertexArray(resources_.vao);
     bool renderedLayer = false;
     if (layerStackEnabled_) {

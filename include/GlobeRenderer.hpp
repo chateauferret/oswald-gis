@@ -48,6 +48,8 @@ public:
     void UpdateSelection(std::span<const GridVertex> vertices, bool active);
     void SetColorMap(const ColorMap& map);
     void SetSelectionColorMap(const ColorMap& map);
+    void SetDensityColorMap(const ColorMap& map);
+    void SetDensityEnabled(bool enabled);
     void SetLayerStack(std::vector<GlobeRenderLayer> layers);
     void ClearLayerStack();
     void SetLayerVisible(bool visible) { layerVisible_ = visible; }
@@ -72,11 +74,13 @@ private:
         GLuint positionBuffer = 0;
         GLuint elevationBuffer = 0;
         GLuint compositeElevationBuffer = 0;
+        GLuint densityBuffer = 0;
         GLuint compositeProgram = 0;
         GLuint selectionBuffer = 0;
         GLuint indexBuffer = 0;
         GLuint colorTexture = 0;
         GLuint selectionColorTexture = 0;
+        GLuint densityColorTexture = 0;
         std::unordered_map<const ElevationLayer*, GLuint> layerElevationBuffers;
         std::unordered_map<const ColorMap*, GLuint> layerColorTextures;
         std::unordered_map<const ColorMap*, GLuint> layerSelectionColorTextures;
@@ -97,6 +101,7 @@ private:
         GLint selectionActive;
         GLint graticuleEnabled;
         GLint equirectangular;
+        GLint densityEnabled;
     };
     GlobeUniforms globeUniforms_{};
     GlobeUniforms mapUniforms_{};
@@ -114,6 +119,8 @@ private:
     bool selectionActive_ = false;
     bool wireframeEnabled_ = false;
     bool graticuleEnabled_ = true;
+    bool densityEnabled_ = false;
+    bool hasDensityColorMap_ = false;
     bool equirectangular_ = false;
     glm::vec3 graticuleColor_{0.75F};
     glm::vec3 highlightedGraticuleColor_{1.0F};

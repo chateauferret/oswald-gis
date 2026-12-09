@@ -50,6 +50,7 @@ The software stack integrates industry-standard libraries managed directly via C
 | **Spherical Triangulation** | Qhull `8.0.2` | Reentrant 3D convex hull, yielding spherical Delaunay triangles for the half-edge graph. |
 | **Raster Decoding** | `stb_image` | Single-header decoding of common equirectangular image formats. |
 | **TIFF / GeoTIFF I/O** | System libtiff | Numeric and RGB TIFF import/export, GeoTIFF tags, and precision-preserving elevation samples. |
+| **16-bit PNG export** | System libpng | Grayscale layer exports with a 16-bit alpha channel. |
 | **Noise** | FastNoise2 `1.1.1` | Native Simplex, Value, White, fBm, and ridged generators; pinned FastSIMD dependency and strict floating point. |
 | **Scripting** | exprtk `0.0.3` | Header-only expression parser/evaluator for user scripts that generate brush values. |
 | **Brush script files** | toml++ `3.4.0` | Header-only TOML parser for saved brush scripts. |
@@ -111,7 +112,7 @@ The software is structured strictly around a Model-View-Controller design patter
 ### 3.1 Component Responsibilities
 
 * **Model (`SphericalGrid`)**: Owns the CPU-side vertex buffers, topological edge connectivities, its data-layer collection, and the `nanoflann` 3D k-d tree index. `Layer` defines shared metadata, `RasterLayer` stores raster values, and each `ElevationLayer` has independent values synchronized with immutable mesh snapshots when active. Elevation- and selection-only snapshots share the geometry's immutable spatial index; it is rebuilt only when mesh geometry changes. The per-vertex selection channel remains separate from the layer collection. The model exposes cancellable grid generation, immutable snapshots, and spatial point sampling.
-* **View (`GlobeRenderer`)**: Manages GPU-side OpenGL resources (Vertex Array Objects, Vertex Buffer Objects, Element Buffer Objects). Each layer has a persistent elevation buffer, and brush previews update changed vertex ranges in the active layer. A compute shader combines visible elevations bottom-to-top before a single globe draw, using the topmost visible layer's selected/unselected colour maps. Overlay replaces the accumulated value; Add, Subtract (lower minus upper), Multiply, Minimum, and Maximum operate on elevations, not RGB colours. Each operation clamps to the supported elevation range [-32767, 32767]; the bottommost visible layer seeds the result regardless of its blend mode. Composition is cached until values, order, visibility, or blend modes change. Selection, graticules, and rim shading are applied once, after composition.
+* **View (`GlobeRenderer`)**: Manages GPU-side OpenGL resources (Vertex Array Objects, Vertex Buffer Objects, Element Buffer Objects). Each layer has a persistent elevation buffer, and brush previews update changed vertex ranges in the active layer. A compute shader combines visible elevations bottom-to-top before drawing, using the topmost contributing layer's selected/unselected colour maps. Replace, Add, Subtract (lower minus upper), Multiply, Minimum, and Maximum operate on elevations, not RGB colours; Custom currently uses Replace. Each operation clamps to [-32767, 32767], then its result is blended with the lower elevation by opacity. The bottommost contributing layer uses Replace against zero. Composition is cached until values, order, visibility, blend mode, or opacity changes. Selection, graticules, and rim shading are applied once, after composition.
 * **Controller (`CameraController` & `UIManager`)**: Processes window input events. It translates 2D mouse drags into 3D camera rotations, handles double-click raycasts for globe re-centering, and renders Dear ImGui interface overlays.
 * **Scripting (`ScriptEngine`)**: Wraps exprtk so scripts can combine maths, control flow, string-valued choices, and noise to generate values. The engine owns one symbol table shared by all scripts it compiles. It stores numeric and string variables at stable addresses, binds caller-owned numeric variables, constants, and C++ functions (fixed arity 0–4 or variadic), and compiles source into a `CompiledScript`. Compiled scripts keep the engine state alive and can be evaluated repeatedly. Built-in `simplex`, `valuenoise`, `fbm`, `billow`, `valuefbm`, and `ridged` functions use the shared FastNoise2-backed `Noise` wrappers; `spectral` uses the cached FFT-filtered field. These functions use an engine-level uint64 seed, set from C++ because a double cannot represent every seed.
   * Compile failures raise `ScriptError` with 1-based line and column diagnostics. Unknown symbols, file/console I/O, and `return` statements are rejected. Strings and comparisons such as `mode == 'one'` are supported.
@@ -170,6 +171,20 @@ The single hover readout reports the cumulative elevation through the active lay
 including visible layers below it and any in-progress brush preview, but excluding
 layers above it. Painting and filters still edit the active layer's raw values;
 composition does not modify the stored layer data.
+
+In the Layers panel, the active layer has a white card border rather than an
+asterisk in its name. Double-clicking a name opens an inline editor; the layer
+properties dialog also permits renaming. Both displays stay synchronized,
+including the properties draft, and valid edits commit on focus loss. Empty and
+duplicate names are rejected and reported. Each card and its Properties dialog
+provide opacity, the primary (selected-region) colour map, and the blend mode.
+The primary map is also used when there is no selection; the other map applies
+to unselected points when a selection exists. Opacity interpolates between the
+lower composite and the clamped blend result. Where no lower data exists the
+lower elevation is zero; 0% opacity contributes no data or colour map. Hover and
+composite exports follow the same elevation calculation; layer export remains
+raw and ignores opacity. Custom currently renders as Replace; its enabled `...`
+button is reserved for future configuration.
 
 ---
 
@@ -573,6 +588,9 @@ when starting the drag to copy instead. A move blends the source toward zero
 using its selection weights; a copy leaves the source intact. Simple drags
 commit on release, retain the edit buffer for repeated `Edit -> Paste`, and
 restore the previous brush. Escape cancels without changing terrain or selection.
+Right-clicking a selected point in the viewport opens a context menu at the
+pointer with the Edit menu's actions and Transform submenu, excluding Undo and
+Redo. Clicks outside the selection or over UI controls do not open it.
 
 `Edit -> Transform` is available with an active layer and selection. Its checked
 `Move`, `Rotate`, and `Scale` modes are mutually exclusive. In these modes the
@@ -583,6 +601,13 @@ or up; scale changes exponentially by the combined right/up displacement and is
 bounded to 0.01–100 times the captured size. Left/down movement reverses these
 changes. Rotation and scaling use the captured selection's weighted centre.
 No Shift/Alt drag or wheel modifiers are needed.
+
+`Flip longitudes` and `Flip latitudes` reflect the captured terrain and its
+feathered mask across the selection's weighted centre, along the local east-west
+and north-south axes respectively. Choosing a flip starts an advanced preview if
+necessary; choosing it again reverses it. Flips can be combined with each other
+and with move, rotation, and scale. The reflection is applied in the captured
+azimuthal-equidistant plane before rotation and scaling.
 
 Double-click the globe to commit the advanced preview at its current position.
 The transformed feathering replaces the original selection, even for a copy.
@@ -693,7 +718,7 @@ mask as stamping, rendered as a textured spherical mesh. For preview only,
 images larger than 512 pixels are downsampled; the application samples the
 original image. Invalid files, missing alpha, mismatched masks and invalid
 settings are reported in the tool panel.
-Straight-alpha stamp TIFFs must currently be stripped 8-bit RGB or grayscale;
+Straight-alpha stamp TIFFs must be stripped 8-bit RGB/grayscale or 16-bit grayscale;
 unsupported layouts report an error rather than discarding transparent colour.
 
 ---
@@ -907,6 +932,9 @@ TIFF image I/O additionally requires a system libtiff development package
 Homebrew). CMake discovers it with `find_package(TIFF REQUIRED)` and links
 `TIFF::TIFF`; a nonstandard installation can be selected with CMake's
 `TIFF_INCLUDE_DIR` and `TIFF_LIBRARY` cache variables.
+16-bit PNG export also requires libpng (`libpng-dev` on Debian/Ubuntu,
+`libpng-devel` on Fedora, or `libpng` via Homebrew), discovered with
+`find_package(PNG REQUIRED)`.
 
 `oswald_view` builds the renderer; the OpenGL-independent colour-map loader and
 stop interpolator live in `oswald_model` for use by both rendering and RGB export.
@@ -1043,7 +1071,9 @@ RGBA decoder (unsigned integer imagery, including grayscale and RGB, converted
 to 8-bit channels before Rec. 709 luminance); other formats use stb_image.
 Single-band, stripped, black-is-zero Int16 and Float32 TIFFs are instead read
 as direct elevations, retaining precision through resampling and grid sampling.
-Samples must be finite and in [-32767, 32767]; there is no NoData masking.
+Valid samples must be finite and in [-32767, 32767]. Numeric TIFFs may use a
+GDAL_NODATA tag, and image alpha zero is treated as no data. Nonzero alpha is
+treated as valid; interpolated values exclude no-data samples.
 TIFF orientation tags are honoured for unrotated images; rotated orientations,
 unsupported numeric layouts, corrupt images, and TIFFs exceeding
 32768 pixels per side or 128 Mi pixels are rejected explicitly.
@@ -1091,30 +1121,57 @@ Up/Refresh, folder double-clicks, and typed or selected filenames. Enter submits
 the filename; Cancel/Escape closes the dialog. File and validation errors remain
 visible without closing the dialog.
 
-Project format version 2 uses the following ordered layout. Version 1 projects
-remain readable and default to an Earth radius of 6371 km. All integers and
+Project format version 4 uses the following ordered layout. Versions 1 and 2
+remain readable with every layer value marked valid; version 1 defaults to an
+Earth radius of 6371 km. Version 3 stores a per-layer validity mask. Versions
+1–3 load with 100% layer opacity.
+All integers and
 IEEE-754 floats are little-endian; strings are a uint32 byte count followed by
 text bytes (no terminator). String fields are limited to 1 MiB and cannot contain
 null characters. Booleans are uint32 values 0 or 1.
 
 | Section | Contents |
 | --- | --- |
-| Header | Eight bytes `OSWALD\r\n`, uint32 version (2). |
+| Header | Eight bytes `OSWALD\r\n`, uint32 version (4). |
 | Metadata | Description, author, last-saved date strings. |
 | Grid options | uint32 requested point count, float64 Poisson variability, uint32 seed, uint32 relaxation iterations, float64 planet radius in km (omitted in version 1). |
 | Mesh header | uint32 actual vertex count, uint32 triangle-index count, selection-active boolean. |
 | Vertices | Per vertex: float32 x/y/z, raw snapshot elevation, selection weight; uint32 refinement-created flag. |
 | Faces | uint32 vertex indices, three per triangle, preserving exact order. |
 | Layer header | uint32 layer count, uint32 active-layer index (`0xffffffff` for none). |
-| Layers | In top-to-bottom order: uint32 layer type and data type; name, description, unselected colour-map name, selected colour-map name strings; uint32 blend mode; visibility boolean; uint32 value count followed by float32 raw values. |
+| Layers | In top-to-bottom order: uint32 layer type and data type; name, description, primary colour-map name, unselected-region colour-map name strings; uint32 blend mode; float32 opacity; visibility boolean; uint32 value count followed by float32 raw values and one validity byte (0 or 1) per value. |
 
-Both versions accept only Raster (type 0) / Float32 (data type 0) elevation layers.
-Blend mode identifiers are Overlay=0, Add=1, Subtract=2, Multiply=3, Minimum=4,
-Maximum=5. Each layer has exactly one value per vertex. Limits are 1,000,000
+All versions accept only Raster (type 0) / Float32 (data type 0) elevation layers.
+Blend mode identifiers are Replace (formerly Overlay)=0, Add=1, Subtract=2,
+Multiply=3, Minimum=4, Maximum=5, Custom=6. Each layer has exactly one value per vertex. Limits are 1,000,000
 vertices and 1,024 layers. Generation options retain their existing limits.
 Loading validates sizes against remaining file bytes before allocation, unit
 positions, finite/range-checked attributes, layer names and enum identifiers,
 active-layer consistency, closed mesh topology, and absence of trailing data.
+Layer compositing skips invalid points, and a point with no visible data is
+reported as no data. The globe uses the colour and selection maps of the
+topmost contributing layer at each vertex, interpolating colours across
+coverage boundaries. Raster exports use alpha for PNG, BMP, TGA and colour or
+8-bit TIFF, and the GDAL_NODATA value -32768 for numeric TIFF. Validity is
+resampled from valid contributing samples during planet regeneration. The initial
+layer contains valid zero elevations; subsequently added layers start entirely
+without data. Painting, scripted selection fills, raster stamps, the Fill and
+nonzero Absolute Magnitude Noise filters, and clipboard paste create data at
+affected points, including zero-valued writes. A missing destination has a zero
+baseline for weighted and arithmetic edits; paste instead uses the pasted value.
+Validity changes and elevations are restored together by undo and redo. Brush
+previews display their prospective validity without changing the saved layer.
+Gaussian sampling excludes no-data neighbours and skips missing destinations
+without any contributing sample.
+Neighbourhood terrain filters exclude no-data vertices and edges (no flow or
+material crosses a no-data boundary); disconnected
+valid regions get independent drainage sinks. Partially valid layers use the
+CPU filter implementation even when GPU computation is selected; fill basins
+and incise flow also run on the CPU for fully valid layers. Adaptive mesh
+decisions ignore missing elevations, transfer each layer from valid samples,
+and restore values and validity together on undo and redo. Retained mesh sites
+keep their exact values and masks; new sites are valid if at least one
+positive-weight contributor is valid, and use the normalized valid values.
 It reconstructs half-edges and the spatial index from saved geometry rather than
 regenerating points, preserving adaptive refinements. Colour-map assets are
 referenced by name, not embedded; the UI validates their availability before
@@ -1178,6 +1235,19 @@ colourmap is used throughout. Selection, elevations, and layer metadata are
 never changed by export. Map images omit globe lighting, graticules, and UI
 overlays so they can be used as artwork or GIS raster layers.
 Both export submenu actions are disabled without an active layer.
+
+`Layer -> Export layer...` and the layer's right-click menu export just that
+layer's raw elevations, ignoring other layers and blend mode. Right-click anywhere
+in a layer's panel, including its title, visibility control or properties, to
+open its menu. Right-clicking an inactive layer selects it for export. The dialog
+offers the layer's colourmap or 8-bit/16-bit grayscale, and the same resolution,
+overwrite and TIFF georeferencing options. PNG and TIFF support both grayscale
+depths; BMP and TGA support 8-bit only. Every exported image has an alpha channel storing
+the nearest site's validity, including when all sites are valid. Selection
+highlighting is not applied. Grayscale maps [-32767, 32767] to [0, 255] or
+[0, 65535], giving approximately one elevation unit per 16-bit gray level.
+Grayscale and alpha samples are both 16-bit in 16-bit exports. Numeric TIFF is not offered because layer export
+requires an alpha channel.
 
 The CPU `project_file` test covers exact multi-layer/adaptive-mesh round trips,
 metadata and dates, inactive projects, old-reader lifetime, failed-write safety,

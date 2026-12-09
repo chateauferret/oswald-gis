@@ -11,9 +11,11 @@
 
 EditBuffer::EditBuffer() : adaptor_{indexPoints_} {}
 
-void EditBuffer::Capture(const SphericalGridSnapshot& grid, std::span<const float> values) {
+void EditBuffer::Capture(const SphericalGridSnapshot& grid, std::span<const float> values,
+                         std::span<const std::uint8_t> validity) {
     const auto& vertices = grid.GetVertices();
-    if (!grid.HasSelection() || values.size() != vertices.size()) {
+    if (!grid.HasSelection() || values.size() != vertices.size() ||
+        (!validity.empty() && validity.size() != values.size())) {
         throw std::invalid_argument("Clipboard capture requires a matching active selection.");
     }
 
@@ -53,11 +55,12 @@ void EditBuffer::Capture(const SphericalGridSnapshot& grid, std::span<const floa
         }
         points.emplace_back(static_cast<float>(position->x),
                             static_cast<float>(position->y), 0.0F);
-        weightedValues.push_back(static_cast<float>(values[i] * weight));
-        weights.push_back(static_cast<float>(weight));
+        const double validWeight = validity.empty() || validity[i] ? weight : 0.0;
+        weightedValues.push_back(static_cast<float>(values[i] * validWeight));
+        weights.push_back(static_cast<float>(validWeight));
         minimum = glm::min(minimum, *position);
         maximum = glm::max(maximum, *position);
-        hasSelectedPoint = true;
+        hasSelectedPoint = hasSelectedPoint || validWeight > 0.0;
     }
     if (!hasSelectedPoint || points.empty()) {
         throw std::invalid_argument("Clipboard capture has no projectable selected vertices.");

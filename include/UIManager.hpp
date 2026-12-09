@@ -24,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -71,6 +72,8 @@ private:
         std::vector<float> original;
         std::vector<float> working;
         std::vector<float> scratch;
+        std::vector<std::uint8_t> originalValidity;
+        std::vector<std::uint8_t> workingValidity;
     };
 
     enum class SelectionMode { None, Radius, Polygon };
@@ -95,7 +98,8 @@ private:
     using GridFuture = std::future<GeneratedGrid>;
 
     void StartGridGeneration(SphericalGrid& grid, GlobeRenderer& renderer, GridTransfer transfer);
-    void StartGridOptimisation(std::shared_ptr<const SphericalGridSnapshot> snapshot, float spacingRatio);
+    void StartGridOptimisation(std::shared_ptr<const SphericalGridSnapshot> snapshot,
+                               float spacingRatio, std::vector<std::uint8_t> validity);
     void PollGridGeneration(SphericalGrid& grid, GlobeRenderer& renderer);
     void InstallGeneratedGrid(SphericalGrid& grid, GlobeRenderer& renderer,
                               GeneratedGrid generated);
@@ -108,6 +112,8 @@ private:
                            const glm::mat4& modelMatrix, float zoom);
     void ProcessPasteInput(SphericalGrid& grid, GlobeRenderer& renderer,
                            const glm::mat4& modelMatrix, float zoom);
+    void RenderEditActions(SphericalGrid& grid, GlobeRenderer& renderer, bool projectBusy);
+    void BeginSelectionTransform(SphericalGrid& grid, bool copy);
     bool BeginSelectionDrag(SphericalGrid& grid, const glm::mat4& modelMatrix, float zoom);
     void SetTransformCursor() const;
     void LoadStampImage(bool mask, const std::filesystem::path& path);
@@ -138,6 +144,10 @@ private:
     void RenderOptimiseGridDialog(SphericalGrid& grid, GlobeRenderer& renderer);
     void ApplyTerrainFilter(const Filter& filter, SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderLayerPanel(SphericalGrid& grid, GlobeRenderer& renderer);
+    void RenderLayerDisplayControls(ElevationLayer& layer, SphericalGrid& grid,
+                                    GlobeRenderer& renderer, float width);
+    void OpenLayerProperties(ElevationLayer& layer);
+    void RenameLayer(SphericalGrid& grid, ElevationLayer& layer, const std::string& name);
     void ApplyActiveLayerColorMaps(SphericalGrid& grid, GlobeRenderer& renderer);
     const ColorMap& GetColorMap(const std::string& name);
     void ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
@@ -146,7 +156,7 @@ private:
                                const glm::mat4& modelMatrix, float zoom);
     void SetSelectionMode(SelectionMode mode);
     void FinishPolygonSelection(SphericalGrid& grid, GlobeRenderer& renderer);
-    enum class ProjectAction { Open, Save, Export, ExportImage, ImportScript, ExportScript };
+    enum class ProjectAction { Open, Save, Export, ExportImage, ExportLayer, ImportScript, ExportScript };
     void BeginProjectDialog(ProjectAction action);
     void RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& renderer);
     void PerformProjectAction(SphericalGrid& grid, GlobeRenderer& renderer,
@@ -165,6 +175,8 @@ private:
     int exportFormat_ = 0;
     int exportTiffSampleType_ = 2;
     bool exportSelectionHighlight_ = false;
+    bool exportLayerColor_ = false;
+    int exportLayerBitDepth_ = 0;
     int exportWidth_ = 2048;
     std::filesystem::path overwritePath_;
 
@@ -173,6 +185,7 @@ private:
     GridFuture gridFuture_;
     std::unique_ptr<GridGenerationControl> gridControl_;
     bool gridProgressOpen_ = false;
+    bool gridReloadRaster_ = false;
     // Set while gridFuture_ is an optimisation of this snapshot rather than a generated grid.
     std::shared_ptr<const SphericalGridSnapshot> optimiseBefore_;
     bool gridCancelRequested_ = false;
@@ -271,6 +284,9 @@ private:
     bool pasteBufferReplaced_ = false;
     TransformMode transformMode_ = TransformMode::None;
     bool pasteAdvanced_ = false;
+    bool pasteFlipTouched_ = false;
+    bool pasteFlipLongitude_ = false;
+    bool pasteFlipLatitude_ = false;
     double pasteScale_ = 1.0;
     double pasteRotation_ = 0.0;
     glm::dvec3 pasteCentre_{0.0, -1.0, 0.0};
@@ -314,8 +330,16 @@ private:
     std::string newLayerColorMap_ = "default.map";
     std::string newLayerSelectionColorMap_ = "grayscale.map";
     std::string pendingLayerDeletion_;
+    std::vector<std::string> pendingLayerDeletions_;
+    std::unordered_set<std::string> selectedLayerNames_;
+    std::optional<std::string> layerSelectionAnchor_;
     ElevationLayer* nameEditLayer_ = nullptr;
-    std::array<char, 128> layerNameBuffer_{};
+    std::string layerNameBuffer_;
+    bool focusLayerName_ = false;
+    bool layerPropertiesOpen_ = false;
+    std::shared_ptr<const LayerIdentity> propertiesLayerIdentity_;
+    std::string propertiesLayerNameBuffer_;
+    bool propertiesNameEditing_ = false;
     std::string layerError_;
     bool optimiseGridOpen_ = false;
     float pendingOptimiseRatio_ = 4.0F;

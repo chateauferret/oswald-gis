@@ -12,6 +12,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -23,6 +24,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 class UIManagerTestAccess {
 public:
@@ -35,6 +37,9 @@ public:
     static double transformScale(const UIManager& ui) { return ui.pasteScale_; }
     static double transformRotation(const UIManager& ui) { return ui.pasteRotation_; }
     static glm::dvec3 transformCentre(const UIManager& ui) { return ui.pasteCentre_; }
+    static bool flipLongitude(const UIManager& ui) { return ui.pasteFlipLongitude_; }
+    static bool flipLatitude(const UIManager& ui) { return ui.pasteFlipLatitude_; }
+    static GLuint editBufferTexture(const UIManager& ui) { return ui.editBufferTexture_; }
     static bool brushActive(const UIManager& ui) { return ui.brushTools_.IsActive(); }
     static ScriptedBrushTool& scriptedBrush(UIManager& ui) {
         return dynamic_cast<ScriptedBrushTool&>(ui.brushTools_.GetSelectedTool());
@@ -47,6 +52,44 @@ public:
     }
     static void renderSelection(UIManager& ui) { ui.RenderSelectionPanel(); }
     static void renderStamp(UIManager& ui, const SphericalGrid& grid) { ui.RenderStampPanel(grid); }
+    static void renderEditActions(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        ui.RenderEditActions(grid, renderer, false);
+    }
+    static void fillSelection(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        ui.FillSelection(grid, renderer);
+    }
+    static void applyFilter(UIManager& ui, const Filter& filter, SphericalGrid& grid,
+                            GlobeRenderer& renderer) {
+        ui.ApplyTerrainFilter(filter, grid, renderer);
+    }
+    static void syncLayers(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        ui.SyncLayerStack(grid, renderer);
+    }
+    static void renderLayers(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        ui.RenderLayerPanel(grid, renderer);
+    }
+    static void openLayerProperties(UIManager& ui, ElevationLayer& layer) {
+        ui.OpenLayerProperties(layer);
+    }
+    static const std::string& layerError(const UIManager& ui) { return ui.layerError_; }
+    static bool layerSelected(const UIManager& ui, const std::string& name) {
+        return ui.selectedLayerNames_.count(name) != 0;
+    }
+    static const std::string& propertiesName(const UIManager& ui) {
+        return ui.propertiesLayerNameBuffer_;
+    }
+    static const auto& layerAnchor(const UIManager& ui) { return ui.layerSelectionAnchor_; }
+    static void processBrush(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        ui.ProcessBrushInput(grid, renderer, glm::mat4(1.0F), 1.0F);
+    }
+    static void setStamp(UIManager& ui, StampRaster image) {
+        ui.stampImage_ = std::move(image);
+        ui.stampActive_ = true;
+    }
+    static void processStamp(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        ui.ProcessStampInput(grid, renderer, glm::mat4(1.0F), 1.0F);
+    }
+    static UndoStack& history(UIManager& ui) { return ui.undoStack_; }
 };
 
 namespace {
@@ -263,8 +306,355 @@ void testMemoryStatusBarWithDriver() {
           "Grid replacement must refresh the bar even if history was already empty.");
 }
 
+void testLayerCardBorders() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    SphericalGrid grid({1000, 0.0, 42});
+    renderer.UploadGrid(*grid.GetSnapshot());
+    grid.AddElevationLayer("Top", "default.map", "grayscale.map");
+    UIManager ui(grid.GetSnapshot()->GetOptions(),
+                 std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+    const ImGuiSession imgui;
+    ImGui::GetStyle().Colors[ImGuiCol_TextDisabled] = ImVec4(0.82F, 0.63F, 0.24F, 1.0F);
+    ImGui::GetStyle().Colors[ImGuiCol_Text] = ImVec4(0.70F, 0.87F, 0.91F, 1.0F);
+    const auto borderColor = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    const auto activeColor = ImGui::GetColorU32(ImVec4(1, 1, 1, 1));
+    float width = 500.0F;
+    const auto frame = [&] {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowSize(ImVec2(width, 420.0F), ImGuiCond_Always);
+        UIManagerTestAccess::renderLayers(ui, grid, renderer);
+        ImGui::Render();
+    };
+
+    for (const float panelWidth : {500.0F, 300.0F}) {
+        width = panelWidth;
+        ImGui::GetIO().AddMousePosEvent(-1.0F, -1.0F);
+        frame();
+        frame();
+        auto* panel = ImGui::FindWindowByName("Layers");
+        check(panel && panel->Active, "Layer panel is not visible.");
+        float left = std::numeric_limits<float>::max();
+        float right = std::numeric_limits<float>::lowest();
+        std::vector<float> ys;
+        for (const auto& vertex : panel->DrawList->VtxBuffer) {
+            if (vertex.col == borderColor || vertex.col == activeColor) {
+                left = std::min(left, vertex.pos.x);
+                right = std::max(right, vertex.pos.x);
+                ys.push_back(vertex.pos.y);
+            }
+        }
+        check(right - left > panelWidth - 40.0F,
+              "Layer borders do not span the available panel width.");
+        std::sort(ys.begin(), ys.end());
+        std::vector<std::pair<float, float>> edges;
+        for (float y : ys) {
+            if (edges.empty() || y - edges.back().second > ImGui::GetFontSize() * 2.0F) {
+                edges.emplace_back(y, y);
+            } else {
+                edges.back().second = y;
+            }
+        }
+        check(edges.size() == 3 && edges[0].second < edges[1].first &&
+                  edges[1].first < edges[1].second && edges[1].second < edges[2].first,
+              "Layer cards do not have separate enclosing borders.");
+
+        const auto titleId = ImHashStr("##layer", 0, panel->GetID(0));
+        bool foundTitle = false;
+        for (float y = edges[0].second + 2.0F; y < edges[1].first; y += 2.0F) {
+            ImGui::GetIO().AddMousePosEvent(right - 10.0F, y);
+            frame();
+            if (ImGui::GetCurrentContext()->HoveredId == titleId) {
+                foundTitle = true;
+                break;
+            }
+        }
+        check(foundTitle, "Layer title does not extend inside the card's right border.");
+        const auto hasBorder = [&](ImU32 color, float top, float bottom) {
+            return std::ranges::any_of(panel->DrawList->VtxBuffer,
+                [&](const ImDrawVert& vertex) {
+                    return vertex.col == color && vertex.pos.x < left + 6.0F &&
+                           vertex.pos.y > top && vertex.pos.y < bottom;
+                });
+        };
+        check(hasBorder(activeColor, edges[0].first - 2.0F, edges[1].first) &&
+                  hasBorder(borderColor, edges[1].second, edges[2].second + 2.0F) &&
+                  !hasBorder(activeColor, edges[1].second, edges[2].second + 2.0F),
+              "Only the active layer must have a white border.");
+        grid.SetActiveLayer("Elevation");
+        frame();
+        check(hasBorder(borderColor, edges[0].first - 2.0F, edges[1].first) &&
+                  hasBorder(activeColor, edges[1].second, edges[2].second + 2.0F),
+              "White border did not follow the active layer.");
+        grid.DeactivateActiveLayer();
+        frame();
+        check(hasBorder(borderColor, edges[0].first - 2.0F, edges[1].first) &&
+                  hasBorder(borderColor, edges[1].second, edges[2].second + 2.0F) &&
+                  !hasBorder(activeColor, edges[0].first - 2.0F, edges[2].second + 2.0F),
+              "A layer retained the active border when no layer was active.");
+        grid.SetActiveLayer("Top");
+        frame();
+
+        ImGui::GetIO().AddMousePosEvent(right - 3.0F, edges[1].first - 3.0F);
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+        frame();
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+        frame();
+        const auto& popups = ImGui::GetCurrentContext()->OpenPopupStack;
+        check(!popups.empty() && popups.back().PopupId == panel->GetID("Layer Operations"),
+              "Right-clicking within the layer border did not open its context menu.");
+        ImGui::ClosePopupsOverWindow(nullptr, false);
+        frame();
+    }
+}
+
+void testLayerNames() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    SphericalGrid grid({1000, 0.0, 42});
+    renderer.UploadGrid(*grid.GetSnapshot());
+    auto& top = grid.AddElevationLayer("Top", "default.map", "grayscale.map");
+    UIManager ui(grid.GetSnapshot()->GetOptions(),
+                 std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+    const ImGuiSession imgui;
+    auto& io = ImGui::GetIO();
+    std::string logged;
+    bool capture = false;
+    io.ClipboardUserData = &logged;
+    io.SetClipboardTextFn = [](void* data, const char* text) {
+        *static_cast<std::string*>(data) = text;
+    };
+    const auto frame = [&] {
+        ImGui::NewFrame();
+        if (capture) ImGui::LogToClipboard();
+        ImGui::SetNextWindowSize(ImVec2(500.0F, 420.0F), ImGuiCond_Always);
+        UIManagerTestAccess::renderLayers(ui, grid, renderer);
+        ImGui::Render();
+    };
+    const auto key = [&](ImGuiKey code) {
+        io.AddKeyEvent(code, true);
+        frame();
+        io.AddKeyEvent(code, false);
+        frame();
+    };
+    const auto locate = [&](ImGuiWindow* panel, ImGuiID id) {
+        for (float y = panel->InnerRect.Min.y + 3; y < panel->InnerRect.Max.y; y += 4) {
+            for (float x = panel->InnerRect.Min.x + 4; x < panel->InnerRect.Max.x; x += 6) {
+                io.AddMousePosEvent(x, y);
+                frame();
+                if (ImGui::GetCurrentContext()->HoveredId == id) {
+                    return ImVec2(x, y);
+                }
+            }
+        }
+        throw std::runtime_error("Layer name test could not locate a control.");
+    };
+    const auto click = [&](ImVec2 point) {
+        io.AddMousePosEvent(point.x, point.y);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+    };
+    const auto replaceText = [&](const char* text) {
+        io.AddKeyEvent(ImGuiMod_Ctrl, true);
+        key(ImGuiKey_A);
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        io.AddInputCharactersUTF8(text);
+        frame();
+    };
+    frame();
+    frame();
+    auto* panel = ImGui::FindWindowByName("Layers");
+    check(panel && panel->Active, "Layer panel is not visible.");
+    auto point = locate(panel, ImHashStr("##layer", 0, panel->GetID(0)));
+    click(point);
+    click(point);
+    frame();
+    check(ImGui::GetCurrentContext()->ActiveId ==
+              ImHashStr("##LayerName", 0, panel->GetID(0)),
+          "Double-click did not focus the inline name editor.");
+    replaceText("Terrain");
+    check(top.GetName() == "Top", "Inline rename committed before focus was lost.");
+    key(ImGuiKey_Enter);
+    check(top.GetName() == "Terrain" && UIManagerTestAccess::layerSelected(ui, "Terrain") &&
+              UIManagerTestAccess::layerAnchor(ui) == "Terrain",
+          "Inline rename did not update the layer and selection references.");
+
+    UIManagerTestAccess::openLayerProperties(ui, top);
+    frame();
+    frame();
+    auto* properties = ImGui::FindWindowByName("Layer Properties");
+    check(properties && properties->Active, "Layer properties did not open.");
+    check(UIManagerTestAccess::propertiesName(ui) == "Terrain",
+          "Properties did not display the name committed inline.");
+    point = locate(properties, properties->GetID("Layer Name"));
+    point.x += 20.0F;
+    point.y += 5.0F;
+    click(point);
+    replaceText("Mountains");
+    check(top.GetName() == "Terrain", "Properties rename committed before focus was lost.");
+    frame();
+    capture = true;
+    frame();
+    capture = false;
+    check(logged.find("Mountains") != std::string::npos &&
+              logged.find("Terrain") == std::string::npos,
+          "Layer list did not show the name being edited in properties.");
+    key(ImGuiKey_Enter);
+    check(top.GetName() == "Mountains" &&
+              UIManagerTestAccess::layerSelected(ui, "Mountains") &&
+              UIManagerTestAccess::layerAnchor(ui) == "Mountains",
+          "Properties rename did not update the layer and selection references.");
+    click(point);
+    replaceText("Elevation");
+    key(ImGuiKey_Enter);
+    check(top.GetName() == "Mountains" && !UIManagerTestAccess::layerError(ui).empty(),
+          "Duplicate name was not rejected and reported.");
+    frame();
+    check(UIManagerTestAccess::propertiesName(ui) == "Mountains",
+          "Rejected name was not restored in properties.");
+    point = locate(properties, properties->GetID("Close"));
+    click(point);
+    check(ImGui::GetCurrentContext()->OpenPopupStack.empty(),
+          "Layer properties did not close.");
+    frame();
+    point = locate(panel, ImHashStr("##layer", 0, panel->GetID(0)));
+    click(point);
+    click(point);
+    frame();
+    check(ImGui::GetCurrentContext()->ActiveId ==
+              ImHashStr("##LayerName", 0, panel->GetID(0)),
+          "Renamed layer could not be edited inline.");
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    key(ImGuiKey_A);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    io.AddInputCharactersUTF8("Summit");
+    frame();
+    click(ImVec2(panel->Pos.x + 10.0F, panel->Pos.y + 10.0F));
+    check(top.GetName() == "Summit", "Inline name did not commit on focus loss.");
+    UIManagerTestAccess::openLayerProperties(ui, top);
+    frame();
+    frame();
+    check(ImGui::FindWindowByName("Layer Properties")->Active,
+          "Properties could not reopen after an inline rename.");
+    check(UIManagerTestAccess::propertiesName(ui) == "Summit",
+          "Properties name did not reflect the latest inline rename.");
+    const std::string longName = std::string(150, 'a') + "##tail";
+    grid.RenameLayer("Summit", longName);
+    frame();
+    check(UIManagerTestAccess::propertiesName(ui) == longName,
+          "Properties truncated or retained a stale layer name.");
+    capture = true;
+    frame();
+    capture = false;
+    check(logged.find(longName) != std::string::npos,
+          "Layer list did not display the full layer name including ##.");
+}
+
+void testLayerDisplayControls() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    SphericalGrid grid({1000, 0.0, 42});
+    renderer.UploadGrid(*grid.GetSnapshot());
+    auto& layer = grid.GetElevationLayer();
+    UIManager ui(grid.GetSnapshot()->GetOptions(),
+                 std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+    const ImGuiSession imgui;
+    auto& io = ImGui::GetIO();
+    const auto frame = [&] {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowSize(ImVec2(500.0F, 680.0F), ImGuiCond_Always);
+        UIManagerTestAccess::renderLayers(ui, grid, renderer);
+        ImGui::Render();
+    };
+    const auto locate = [&](ImGuiWindow* panel, ImGuiID id) {
+        for (float y = panel->InnerRect.Min.y + 3; y < panel->InnerRect.Max.y; y += 4) {
+            for (float x = panel->InnerRect.Min.x + 4; x < panel->InnerRect.Max.x; x += 8) {
+                io.AddMousePosEvent(x, y);
+                frame();
+                if (ImGui::GetCurrentContext()->HoveredId == id) return ImVec2(x, y + 3.0F);
+            }
+        }
+        throw std::runtime_error("Layer display control was not interactive.");
+    };
+    const auto click = [&](ImVec2 point) {
+        io.AddMousePosEvent(point.x, point.y);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+    };
+    const auto choose = [&](ImGuiWindow* panel, ImGuiID comboId, const char* option) {
+        click(locate(panel, comboId));
+        auto* popup = ImGui::FindWindowByName("##Combo_00");
+        check(popup && popup->Active, "Layer control combo did not open.");
+        click(locate(popup, popup->GetID(option)));
+    };
+    frame();
+    frame();
+    auto* panel = ImGui::FindWindowByName("Layers");
+    check(panel && panel->Active, "Layer panel is not visible.");
+    const auto item = [&](const char* label) { return ImHashStr(label, 0, panel->GetID(0)); };
+
+    auto slider = locate(panel, item("##Opacity"));
+    slider.x += 120.0F;
+    click(slider);
+    check(layer.GetOpacity() > 0.1F && layer.GetOpacity() < 0.9F,
+          "List opacity slider did not change layer opacity.");
+    const float listOpacity = layer.GetOpacity();
+    choose(panel, item("##SelectedColourMap"), "density.map");
+    check(layer.GetColorMap() == "density.map" && layer.GetSelectionColorMap() == "grayscale.map",
+          "List colour map did not change the selected-region map.");
+    choose(panel, item("##BlendMode"), "Custom");
+    check(layer.GetBlendMode() == LayerBlendMode::Custom,
+          "List blend control did not select Custom.");
+    const auto customButton = locate(panel, item("..."));
+    click(customButton);
+    check(ImGui::GetCurrentContext()->OpenPopupStack.empty(),
+          "Custom blend button unexpectedly opened a dialog.");
+    choose(panel, item("##BlendMode"), "Replace");
+    io.AddMousePosEvent(customButton.x, customButton.y);
+    frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    frame();
+    check(ImGui::GetCurrentContext()->ActiveId != item("..."),
+          "Custom blend button was enabled for a non-Custom blend.");
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    frame();
+    choose(panel, item("##BlendMode"), "Custom");
+
+    UIManagerTestAccess::openLayerProperties(ui, layer);
+    frame();
+    frame();
+    auto* properties = ImGui::FindWindowByName("Layer Properties");
+    check(properties && properties->Active && layer.GetOpacity() == listOpacity,
+          "Properties did not open with the list's opacity.");
+    choose(properties, properties->GetID("##BlendMode"), "Minimum");
+    check(layer.GetBlendMode() == LayerBlendMode::Minimum,
+          "Properties blend control did not update the layer.");
+    slider = locate(properties, properties->GetID("##Opacity"));
+    slider.x += 150.0F;
+    click(slider);
+    check(layer.GetOpacity() != listOpacity, "Properties opacity slider did not update the layer.");
+    choose(properties, properties->GetID("##SelectedColourMap"), "default.map");
+    check(layer.GetColorMap() == "default.map",
+          "Properties colour map did not update the layer.");
+    click(locate(properties, properties->GetID("Close")));
+    frame();
+    choose(panel, item("##BlendMode"), "Maximum");
+    check(layer.GetBlendMode() == LayerBlendMode::Maximum,
+          "List blend control did not reflect the properties change.");
+}
+
 void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly = false,
-                bool editBufferDragOnly = false, bool affineOnly = false) {
+                bool editBufferDragOnly = false, bool affineOnly = false,
+                bool layerExportOnly = false) {
     const GlfwSession glfw;
     const auto window = createTestWindow();
     GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
@@ -424,7 +814,8 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     auto selectMenuItem = [&](int menu, int row, const char* label) {
         auto* bar = ImGui::FindWindowByName("##MainMenuBar");
         check(bar != nullptr && bar->Active, "Main menu bar was not rendered.");
-        constexpr std::array names{"File", "Edit", "Select", "Brushes", "Filter", "Mesh"};
+        constexpr std::array names{"File", "Edit", "Select", "Brushes", "Filter", "Mesh",
+                                   "View", "Layer"};
         float x = bar->DC.CursorStartPos.x + ImGui::GetStyle().ItemSpacing.x * 0.5F;
         for (int i = 0; i < menu; ++i) {
             x += ImGui::CalcTextSize(names[i]).x + ImGui::GetStyle().ItemSpacing.x * 2.0F;
@@ -554,6 +945,162 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         return std::ranges::any_of(dialog->DrawList->VtxBuffer,
             [&](const ImDrawVert& vertex) { return vertex.col == warningColor; });
     };
+    if (layerExportOnly) {
+        const auto count = grid.GetSnapshot()->GetVertices().size();
+        grid.SetElevations(std::vector<float>(count, -20000.0F));
+        auto& top = grid.AddElevationLayer("Top", "default.map", "grayscale.map");
+        grid.SetElevations(std::vector<float>(count, 20000.0F));
+        top.SetBlendMode(LayerBlendMode::Add);
+        top.SetValidity(std::vector<std::uint8_t>(count, 1));
+        frame();
+        auto* layers = ImGui::FindWindowByName("Layers");
+        check(layers && layers->Active, "Layer panel is not visible.");
+        for (const auto& [index, item] : std::array{
+                 std::pair{0, "##layer"}, std::pair{0, "##visible"},
+                 std::pair{0, "##Opacity"}, std::pair{0, "##SelectedColourMap"},
+                 std::pair{0, "##BlendMode"},
+                 std::pair{1, "##visible"}, std::pair{1, "##layer"}}) {
+            const auto itemId = ImHashStr(item, 0, layers->GetID(index));
+            bool foundItem = false;
+            for (float scroll = 0.0F; !foundItem; scroll += layers->InnerRect.GetHeight() * 0.5F) {
+                ImGui::SetScrollY(layers, std::min(scroll, layers->ScrollMax.y));
+                frame();
+                for (float y = layers->InnerRect.Min.y + 2;
+                     y < layers->InnerRect.Max.y && !foundItem; y += 3) {
+                    for (float x = layers->InnerRect.Min.x + 2;
+                         x < layers->InnerRect.Max.x; x += 8) {
+                        ImGui::GetIO().AddMousePosEvent(x, y);
+                        frame();
+                        if (ImGui::GetCurrentContext()->HoveredId == itemId) {
+                            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+                            frame();
+                            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+                            frame();
+                            foundItem = true;
+                            break;
+                        }
+                    }
+                }
+                if (scroll >= layers->ScrollMax.y) break;
+            }
+            if (!foundItem) {
+                throw std::runtime_error(std::string("Could not right-click layer control: ") + item);
+            }
+            const auto& popups = ImGui::GetCurrentContext()->OpenPopupStack;
+            check(!popups.empty() && popups.back().Window &&
+                      popups.back().PopupId == layers->GetID("Layer Operations"),
+                  "Right-clicking a layer panel control did not open its context menu.");
+            const auto* bar = ImGui::FindWindowByName("##MainMenuBar");
+            check(bar && bar->Active, "Main menu bar was not rendered.");
+            click(bar->Pos.x + bar->Size.x - 5.0F, bar->Pos.y + bar->Size.y * 0.5F);
+            check(!dialogOpen(), "Layer context menu did not close on an outside click.");
+        }
+        ImGui::SetScrollY(layers, 0.0F);
+        frame();
+        selectMenuItem(7, 1, "Export layer...");
+        check(dialogOpen(), "Layer menu did not open the export dialog.");
+        replaceDialogText("Project File", "File name", "top.png");
+        replaceDialogText("Project File", "Width (pixels)", "64");
+        clickDialogItem("Project File", "Export");
+        check(!dialogOpen() && std::filesystem::exists(temporary.path / "top.png"),
+              "Layer menu export did not write the requested image.");
+        const auto topImage = ElevationRaster::Load(temporary.path / "top.png");
+        check(std::abs(topImage.SampleLuminosity(0.5, 0.5) -
+                       (20000.0F + 32767.0F) / 65534.0F) < 1.0F / 255,
+              "Layer menu export included lower-layer values or blending.");
+        frame();
+        auto* panel = ImGui::FindWindowByName("Layers");
+        check(panel && panel->Active, "Layer panel is not visible.");
+        const auto id = ImHashStr("##layer", 0, panel->GetID(1));
+        bool found = false;
+        for (float scroll = 0.0F; !found; scroll += panel->InnerRect.GetHeight() * 0.5F) {
+            ImGui::SetScrollY(panel, std::min(scroll, panel->ScrollMax.y));
+            frame();
+            for (float y = panel->InnerRect.Min.y + 2; y < panel->InnerRect.Max.y && !found; y += 3) {
+                for (float x = panel->InnerRect.Min.x + 2; x < panel->InnerRect.Max.x; x += 8) {
+                    ImGui::GetIO().AddMousePosEvent(x, y);
+                    frame();
+                    if (ImGui::GetCurrentContext()->HoveredId == id) {
+                        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+                        frame();
+                        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+                        frame();
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (scroll >= panel->ScrollMax.y) break;
+        }
+        check(found, "Could not right-click the inactive layer.");
+        auto& popups = ImGui::GetCurrentContext()->OpenPopupStack;
+        check(!popups.empty() && popups.back().Window, "Layer context menu did not open.");
+        auto* popup = popups.back().Window;
+        found = false;
+        for (float y = popup->InnerRect.Min.y + 1; y < popup->InnerRect.Max.y; y += 2) {
+            ImGui::GetIO().AddMousePosEvent(popup->DC.CursorStartPos.x + 20, y);
+            frame();
+            if (ImGui::GetCurrentContext()->HoveredId == popup->GetID("Export layer...")) {
+                click(popup->DC.CursorStartPos.x + 20, y);
+                found = true;
+                break;
+            }
+        }
+        check(found && dialogOpen() && grid.GetActiveLayer().GetName() == "Elevation",
+              "Context export did not select the clicked layer and open its dialog.");
+        replaceDialogText("Project File", "File name", "top.png");
+        clickDialogItem("Project File", "Export");
+        check(ImGui::FindWindowByName("Overwrite File?") &&
+              ImGui::FindWindowByName("Overwrite File?")->Active,
+              "Layer export did not request overwrite confirmation.");
+        clickDialogItem("Overwrite File?", "Replace");
+        const auto bottomImage = ElevationRaster::Load(temporary.path / "top.png");
+        check(!dialogOpen() && std::abs(bottomImage.SampleLuminosity(0.5, 0.5) -
+              (-20000.0F + 32767.0F) / 65534.0F) < 1.0F / 255,
+              "Context export did not write the clicked layer.");
+        selectMenuItem(7, 1, "Export layer...");
+        replaceDialogText("Project File", "File name", "coloured.tif");
+        clickDialogItem("Project File", "Use layer colourmap");
+        clickDialogItem("Project File", "Export");
+        check(!dialogOpen() && std::filesystem::exists(temporary.path / "coloured.tif") &&
+              std::filesystem::exists(temporary.path / "coloured.tfw") &&
+              std::filesystem::exists(temporary.path / "coloured.tif.aux.xml"),
+              "Colour layer TIFF export did not write its image and georeferencing.");
+        const auto color = ColorMap::Load(std::filesystem::path(OSWALD_RESOURCE_DIR) /
+                                          "assets/colormaps/default.map").Sample(-20000.0F);
+        const float expectedLuminance = 0.2126F * color.r + 0.7152F * color.g + 0.0722F * color.b;
+        check(std::abs(ElevationRaster::Load(temporary.path / "coloured.tif")
+                           .SampleLuminosity(0.5, 0.5) - expectedLuminance) < 0.01F,
+              "Colour layer export did not use the layer's colourmap.");
+        selectMenuItem(7, 1, "Export layer...");
+        clickDialogItem("Project File", "Use layer colourmap");
+        clickDialogItem("Project File", "Grayscale depth");
+        frame();
+        ImGuiWindow* depthCombo = nullptr;
+        for (auto* candidate : ImGui::GetCurrentContext()->Windows) {
+            if (candidate->Active && std::string_view(candidate->Name).starts_with("##Combo_")) {
+                depthCombo = candidate;
+                break;
+            }
+        }
+        check(depthCombo != nullptr, "Grayscale depth selector did not open.");
+        click(depthCombo->DC.CursorStartPos.x + 10,
+              depthCombo->DC.CursorStartPos.y + ImGui::GetTextLineHeightWithSpacing() +
+              ImGui::GetTextLineHeight() * 0.5F);
+        replaceDialogText("Project File", "File name", "sixteen.bmp");
+        clickDialogItem("Project File", "Export");
+        check(dialogOpen() && !std::filesystem::exists(temporary.path / "sixteen.bmp"),
+              "16-bit BMP was silently exported in the wrong format.");
+        replaceDialogText("Project File", "File name", "sixteen.png");
+        clickDialogItem("Project File", "Export");
+        check(!dialogOpen() && std::filesystem::exists(temporary.path / "sixteen.png"),
+              "16-bit layer export failed from the UI.");
+        const auto precision = ElevationRaster::Load(temporary.path / "sixteen.png")
+                                   .SampleElevations(*grid.GetSnapshot());
+        check(std::abs(precision[0] + 20000.0F) < 0.51F,
+              "16-bit layer export lost elevation precision.");
+        return;
+    }
     if (affineOnly) {
         CameraController camera;
         ui.SetCameraController(&camera);
@@ -563,6 +1110,13 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         };
         const auto button = [&](bool down) {
             ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, down);
+            frame();
+        };
+        const auto rightClick = [&](float x, float y) {
+            movePointer(x, y);
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+            frame();
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Right, false);
             frame();
         };
         const auto hoverItem = [&](ImGuiWindow* popup, const char* label) {
@@ -613,6 +1167,9 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         check(ImGui::GetCurrentContext()->OpenPopupStack.size() == 1,
               "Transform submenu was enabled without a selection.");
         key(ImGuiKey_Escape);
+        rightClick(640.0F, 400.0F);
+        check(ImGui::GetCurrentContext()->OpenPopupStack.empty(),
+              "Right-click opened a context menu without a selection.");
 
         for (const auto projection : {ViewProjection::Orthographic,
                                       ViewProjection::Equirectangular}) {
@@ -630,10 +1187,10 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
                     elevations[i] = 1000.0F + static_cast<float>(i);
                 }
             }
+            selection[geometry->FindNearest({0.0, -1.0, 0.0})] = 0.5F;
             grid.SetElevations(elevations);
             grid.SetSelectionWeights(selection);
             renderer.UploadGrid(*grid.GetSnapshot());
-            const auto original = grid.GetSnapshot();
             const auto history = ui.GetUndoStack().UndoCount();
             UIManagerTestAccess::setBrushActive(ui, true);
             frame();
@@ -641,6 +1198,106 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
             ImGui::SetWindowPos(panel, ImVec2(900.0F, 40.0F), ImGuiCond_Always);
             frame();
 
+            rightClick(980.0F, 400.0F);
+            check(ImGui::GetCurrentContext()->OpenPopupStack.empty(),
+                  "Right-click outside the selected region opened a context menu.");
+            rightClick(-10.0F, -10.0F);
+            check(ImGui::GetCurrentContext()->OpenPopupStack.empty(),
+                  "Right-click outside the viewport opened a context menu.");
+            rightClick(30.0F, 35.0F);
+            check(ImGui::GetCurrentContext()->OpenPopupStack.empty(),
+                  "Right-click over a widget opened a selection context menu.");
+
+            const auto contextMenu = [&] {
+                rightClick(640.0F, 400.0F);
+                auto& popups = ImGui::GetCurrentContext()->OpenPopupStack;
+                check(popups.size() == 1 && popups.back().Window,
+                      "Right-click on the selection did not open the context menu.");
+                auto* popup = popups.back().Window;
+                check(std::abs(popup->Pos.x - 640.0F) < 3.0F &&
+                      std::abs(popup->Pos.y - 400.0F) < 3.0F,
+                      "Selection context menu did not open at the click position.");
+                return popup;
+            };
+            const auto selectContextItem = [&](const char* label) {
+                hoverItem(contextMenu(), label);
+                button(true);
+                button(false);
+                frame();
+            };
+            contextMenu();
+            std::string menuText;
+            auto& io = ImGui::GetIO();
+            io.ClipboardUserData = &menuText;
+            io.SetClipboardTextFn = [](void* data, const char* text) {
+                *static_cast<std::string*>(data) = text;
+            };
+            ImGui::NewFrame();
+            check(ImGui::BeginPopup("Selection Edit Context"),
+                  "Selection context popup was not available for inspection.");
+            ImGui::LogToClipboard();
+            UIManagerTestAccess::renderEditActions(ui, grid, renderer);
+            ImGui::LogFinish();
+            ImGui::EndPopup();
+            ImGui::Render();
+            io.SetClipboardTextFn = nullptr;
+            io.ClipboardUserData = nullptr;
+            for (const auto* item : {"Cut", "Copy", "Clear", "Paste", "Transform"}) {
+                check(menuText.find(item) != std::string::npos,
+                      "Selection context menu omitted an Edit action.");
+            }
+            check(menuText.find("Undo") == std::string::npos &&
+                  menuText.find("Redo") == std::string::npos,
+                  "Selection context menu included Undo or Redo.");
+            frame();
+            key(ImGuiKey_Escape);
+            auto* contents = contextMenu();
+            for (const auto* item : {"Cut", "Copy", "Clear", "Transform"}) {
+                hoverItem(contents, item);
+            }
+            hoverItem(contents, "Copy");
+            button(true);
+            button(false);
+            frame();
+            check(valuesOf() == elevations && weightsOf() == selection &&
+                  ui.GetUndoStack().UndoCount() == history,
+                  "Context-menu Copy changed terrain, selection, or history.");
+            selectContextItem("Paste");
+            check(UIManagerTestAccess::pasteActive(ui),
+                  "Context-menu Paste did not use the copied edit buffer.");
+            key(ImGuiKey_Escape);
+            selectContextItem("Clear");
+            auto cleared = elevations;
+            for (std::size_t i = 0; i < count; ++i) cleared[i] *= 1.0F - selection[i];
+            check(valuesOf() == cleared && weightsOf() == selection &&
+                  ui.GetUndoStack().UndoCount() == history + 1,
+                  "Context-menu Clear did not apply feathering as one undoable action.");
+            shortcut(ImGuiKey_Z);
+            check(valuesOf() == elevations && weightsOf() == selection,
+                  "Undo did not restore the context-menu Clear.");
+            selectContextItem("Cut");
+            check(valuesOf() == cleared && weightsOf() == selection &&
+                  ui.GetUndoStack().UndoCount() == history + 1,
+                  "Context-menu Cut did not apply feathering as one undoable action.");
+            shortcut(ImGuiKey_Z);
+            check(valuesOf() == elevations && weightsOf() == selection,
+                  "Undo did not restore the context-menu Cut.");
+            auto* context = contextMenu();
+            hoverItem(context, "Transform");
+            for (int i = 0; i < 20; ++i) frame();
+            auto& contextPopups = ImGui::GetCurrentContext()->OpenPopupStack;
+            check(contextPopups.size() == 2, "Context-menu Transform submenu did not open.");
+            for (const auto* item : {"Move", "Rotate", "Scale", "Flip longitudes"}) {
+                hoverItem(contextPopups.back().Window, item);
+            }
+            hoverItem(contextPopups.back().Window, "Flip latitudes");
+            button(true);
+            button(false);
+            check(UIManagerTestAccess::pasteActive(ui) && UIManagerTestAccess::flipLatitude(ui),
+                  "Context-menu Transform did not start the requested flip.");
+            key(ImGuiKey_Escape);
+
+            const auto original = grid.GetSnapshot();
             chooseTransform("Move", 1);
             movePointer(640, 400);
             check(ImGui::GetMouseCursor() == ImGuiMouseCursor_ResizeAll,
@@ -695,10 +1352,12 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
             movePointer(740, 380);
             button(false);
             const auto scale = UIManagerTestAccess::transformScale(ui);
+            chooseTransform("Flip longitudes", 3);
             chooseTransform("Move", 1);
             check(UIManagerTestAccess::transformRotation(ui) == rotation &&
-                  UIManagerTestAccess::transformScale(ui) == scale,
-                  "Changing transform mode discarded accumulated rotation or scale.");
+                  UIManagerTestAccess::transformScale(ui) == scale &&
+                  UIManagerTestAccess::flipLongitude(ui),
+                  "Changing transform mode discarded accumulated rotation, scale, or flip.");
 
             EditBuffer buffer;
             buffer.Capture(*original, elevations);
@@ -710,7 +1369,8 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
             for (std::size_t i = 0; i < count; ++i) {
                 if (!copy) expected[i] *= 1.0F - selection[i];
                 const auto point = transform.Project(glm::dvec3(original->GetVertices()[i].position));
-                const auto sample = point ? buffer.GetSample(*point / scale) : std::nullopt;
+                const auto sample = point ? buffer.GetSample(
+                    glm::dvec2(-point->x, point->y) / scale) : std::nullopt;
                 if (!sample || sample->weight <= 0.0F) continue;
                 expectedSelection[i] = sample->weight;
                 feathered |= sample->weight > 0.0F && sample->weight < 1.0F;
@@ -766,6 +1426,109 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
             check(!UIManagerTestAccess::pasteActive(ui) && valuesOf() == elevations &&
                   weightsOf() == selection && ui.GetUndoStack().UndoCount() == history,
                   "Escape changed terrain, selection, or undo history during an advanced transform.");
+
+            for (const int axes : {1, 2, 3}) {
+                const auto initialHistory = ui.GetUndoStack().UndoCount();
+                if (axes & 1) chooseTransform("Flip longitudes", 1);
+                if (axes & 2) chooseTransform("Flip latitudes", 1);
+                check(UIManagerTestAccess::pasteActive(ui) &&
+                      UIManagerTestAccess::flipLongitude(ui) == bool(axes & 1) &&
+                      UIManagerTestAccess::flipLatitude(ui) == bool(axes & 2) &&
+                      grid.GetSnapshot()->GetVertices().size() == count &&
+                      valuesOf() == elevations && weightsOf() == selection &&
+                      ui.GetUndoStack().UndoCount() == initialHistory,
+                      "Flip did not start an uncommitted transform preview.");
+
+                const auto* draw = ImGui::GetBackgroundDrawList();
+                double leftX = 0.0, rightX = 0.0, topY = 0.0, bottomY = 0.0;
+                int leftCount = 0, rightCount = 0, topCount = 0, bottomCount = 0;
+                const auto texture = reinterpret_cast<ImTextureID>(
+                    static_cast<std::uintptr_t>(UIManagerTestAccess::editBufferTexture(ui)));
+                for (const auto& command : draw->CmdBuffer) {
+                    if (command.GetTexID() != texture) continue;
+                    for (unsigned int j = 0; j < command.ElemCount; ++j) {
+                        const auto& vertex = draw->VtxBuffer[
+                            command.VtxOffset + draw->IdxBuffer[command.IdxOffset + j]];
+                        if (vertex.uv.x == 0.0F) { leftX += vertex.pos.x; ++leftCount; }
+                        if (vertex.uv.x == 1.0F) { rightX += vertex.pos.x; ++rightCount; }
+                        if (vertex.uv.y == 0.0F) { topY += vertex.pos.y; ++topCount; }
+                        if (vertex.uv.y == 1.0F) { bottomY += vertex.pos.y; ++bottomCount; }
+                    }
+                }
+                check(leftCount && rightCount && topCount && bottomCount,
+                      "Flip preview did not draw the full selection texture.");
+                check(((leftX / leftCount > rightX / rightCount) == bool(axes & 1)) &&
+                      ((topY / topCount > bottomY / bottomCount) == bool(axes & 2)),
+                      "Flip preview texture did not reflect along the requested axes.");
+
+                EditBuffer flippedBuffer;
+                flippedBuffer.Capture(*grid.GetSnapshot(), elevations);
+                StampProjectionTransform flippedTransform(StampProjection::AzimuthalEquidistant,
+                    flippedBuffer.GetCentre(), original->GetOptions().planetRadius, 0.0);
+                auto flippedValues = elevations;
+                std::vector<float> flippedSelection(count, 0.0F);
+                for (std::size_t i = 0; i < count; ++i) {
+                    flippedValues[i] *= 1.0F - selection[i];
+                    auto point = flippedTransform.Project(
+                        glm::dvec3(original->GetVertices()[i].position));
+                    if (!point) continue;
+                    if (axes & 1) point->x = -point->x;
+                    if (axes & 2) point->y = -point->y;
+                    const auto sample = flippedBuffer.GetSample(*point);
+                    if (!sample || sample->weight <= 0.0F) continue;
+                    flippedSelection[i] = sample->weight;
+                    flippedValues[i] += sample->weight *
+                        (sample->weightedValue / sample->weight - flippedValues[i]);
+                }
+                check(flippedSelection != selection,
+                      "Flip test fixture did not produce a different selection.");
+                movePointer(640, 400);
+                for (int i = 0; i < 30; ++i) frame();
+                button(true);
+                button(false);
+                button(true);
+                button(false);
+                check(!UIManagerTestAccess::pasteActive(ui) &&
+                      ui.GetUndoStack().UndoCount() == initialHistory + 1,
+                      "Double-click did not commit the flip as one action.");
+                const auto actualValues = valuesOf();
+                const auto actualSelection = weightsOf();
+                for (std::size_t i = 0; i < count; ++i) {
+                    check(std::abs(actualValues[i] - flippedValues[i]) < 0.001F &&
+                          std::abs(actualSelection[i] - flippedSelection[i]) < 1e-5F,
+                          "Flip did not reflect terrain and feathered selection around the centre.");
+                }
+                shortcut(ImGuiKey_Z);
+                check(valuesOf() == elevations && weightsOf() == selection,
+                      "Undo did not restore the terrain and selection before the flip.");
+                shortcut(ImGuiKey_Y);
+                check(valuesOf() == actualValues && weightsOf() == actualSelection,
+                      "Redo did not restore the flipped terrain and selection.");
+                shortcut(ImGuiKey_Z);
+            }
+            chooseTransform("Flip latitudes", 1);
+            chooseTransform("Flip latitudes", 1);
+            check(!UIManagerTestAccess::flipLatitude(ui),
+                  "Repeating a flip did not reverse it.");
+            movePointer(640, 400);
+            for (int i = 0; i < 30; ++i) frame();
+            button(true);
+            button(false);
+            button(true);
+            button(false);
+            check(!UIManagerTestAccess::pasteActive(ui) && valuesOf() == elevations &&
+                  weightsOf() == selection && ui.GetUndoStack().UndoCount() == history,
+                  "Committing reversed flips changed terrain, selection, or history.");
+
+            chooseTransform("Rotate", 2);
+            chooseTransform("Flip latitudes", 2);
+            check(UIManagerTestAccess::pasteActive(ui) &&
+                  UIManagerTestAccess::flipLatitude(ui),
+                  "Flip did not start a preview in the already selected transform mode.");
+            key(ImGuiKey_Escape);
+            check(!UIManagerTestAccess::pasteActive(ui) && valuesOf() == elevations &&
+                  weightsOf() == selection,
+                  "Escape did not discard a flip preview.");
         }
         return;
     }
@@ -2226,12 +2989,18 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
 
     std::vector<float> glacialTerrain(grid.GetSnapshot()->GetVertices().size(), 2600.0F);
     glacialTerrain[0] = -1.0F;
+    std::vector<std::uint8_t> glacialMask(glacialTerrain.size(), 1);
+    for (std::size_t i = 3; i < glacialMask.size(); i += 5) {
+        glacialMask[i] = 0;
+        glacialTerrain[i] = -30000.0F;
+    }
     grid.SetSelectionWeights(std::vector<float>(glacialTerrain.size(), 1.0F), false);
     grid.SetElevations(glacialTerrain);
+    grid.GetElevationLayer().SetValidity(glacialMask);
     renderer.UploadGrid(*grid.GetSnapshot());
     GlacialErosionFilter glacialFilter;
     const auto glacialBefore = grid.GetSnapshot();
-    const auto glacialExpected = glacialFilter.Apply(*glacialBefore, glacialTerrain);
+    const auto glacialExpected = glacialFilter.Apply(*glacialBefore, glacialTerrain, glacialMask);
     check(glacialExpected != glacialTerrain,
           "Glacial preview fixture did not produce an erosion result.");
     const auto glacialHistoryBefore = ui.GetUndoStack().Size();
@@ -2294,29 +3063,80 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         check(grid.GetSnapshot()->GetVertices()[i].elevation == glacialExpected[i],
               "Redo did not restore the exact Glacial preview result.");
     }
+    grid.GetElevationLayer().SetValidity(std::vector<std::uint8_t>(glacialMask.size(), 1));
 
         std::vector<float> meshSelection(grid.GetSnapshot()->GetVertices().size(), 1.0F);
         std::vector<float> uniformTerrain(meshSelection.size(), 250.0F);
+        std::vector<std::uint8_t> meshValidity(meshSelection.size(), 1);
+        for (std::size_t i = 0; i < meshValidity.size(); ++i) {
+            if (grid.GetSnapshot()->GetVertices()[i].position.x < 0.0F) {
+                meshValidity[i] = 0;
+                uniformTerrain[i] = -3000.0F;
+            }
+        }
         grid.SetSelectionWeights(meshSelection, true);
         grid.SetElevations(uniformTerrain);
+        grid.GetElevationLayer().SetValidity(meshValidity);
         renderer.UploadGrid(*grid.GetSnapshot());
+        const auto layersBeforeRefinement = grid.GetLayerStates();
+        const auto checkLayerData = [&](const auto& states) {
+            const auto actual = grid.GetLayerStates();
+            check(actual.size() == states.size(), "Adaptive mesh history changed the layer count.");
+            for (std::size_t i = 0; i < actual.size(); ++i) {
+                check(actual[i].name == states[i].name && actual[i].values == states[i].values &&
+                      actual[i].validity == states[i].validity,
+                      "Adaptive mesh history did not restore all layers exactly.");
+            }
+        };
         const auto beforeRefinement = grid.GetSnapshot()->GetVertices().size();
         selectMenuItem(5, 0, "Refine Selection");
         const auto afterRefinement = grid.GetSnapshot()->GetVertices().size();
         check(afterRefinement > beforeRefinement * 2,
             "Mesh menu did not refine the selected region.");
+        const auto refinedValuesSpan = grid.GetElevationLayer().GetValues();
+        const std::vector<float> refinedValues(refinedValuesSpan.begin(), refinedValuesSpan.end());
+        const auto refinedMaskSpan = grid.GetElevationLayer().GetValidity();
+        const std::vector<std::uint8_t> refinedMask(refinedMaskSpan.begin(), refinedMaskSpan.end());
+        const auto layersAfterRefinement = grid.GetLayerStates();
+        check(std::count(refinedMask.begin(), refinedMask.end(), 0) > 0,
+              "Refinement lost no-data coverage.");
+        for (std::size_t i = 0; i < refinedValues.size(); ++i) {
+            if (refinedMask[i]) {
+                check(std::abs(refinedValues[i] - 250.0F) < 0.01F,
+                      "Refinement interpolated a no-data placeholder.");
+            }
+        }
         shortcut(ImGuiKey_Z);
         check(grid.GetSnapshot()->GetVertices().size() == beforeRefinement,
             "Undo did not restore the mesh before refinement.");
+        check(std::equal(meshValidity.begin(), meshValidity.end(),
+                         grid.GetElevationLayer().GetValidity().begin()) &&
+              std::equal(uniformTerrain.begin(), uniformTerrain.end(),
+                         grid.GetElevationLayer().GetValues().begin()),
+              "Undo did not restore pre-refinement layer values and validity.");
+        checkLayerData(layersBeforeRefinement);
         shortcut(ImGuiKey_Y);
             check(grid.GetSnapshot()->GetVertices().size() == afterRefinement,
             "Redo did not restore the refined mesh.");
+        check(std::equal(refinedMask.begin(), refinedMask.end(),
+                         grid.GetElevationLayer().GetValidity().begin()) &&
+              std::equal(refinedValues.begin(), refinedValues.end(),
+                         grid.GetElevationLayer().GetValues().begin()),
+              "Redo did not restore refined layer values and validity.");
+        checkLayerData(layersAfterRefinement);
         selectMenuItem(5, 1, "Coarsen Flat Selection");
                 check(grid.GetSnapshot()->GetVertices().size() == beforeRefinement,
                     "Coarsening after refinement did not restore the prior sampling density.");
         shortcut(ImGuiKey_Z);
             check(grid.GetSnapshot()->GetVertices().size() == afterRefinement,
             "Undo did not restore the mesh before coarsening.");
+        check(std::equal(refinedMask.begin(), refinedMask.end(),
+                         grid.GetElevationLayer().GetValidity().begin()) &&
+              std::equal(refinedValues.begin(), refinedValues.end(),
+                         grid.GetElevationLayer().GetValues().begin()),
+              "Undo did not restore values and validity before coarsening.");
+        checkLayerData(layersAfterRefinement);
+        grid.GetElevationLayer().SetValidity(std::vector<std::uint8_t>(afterRefinement, 1));
 
     const auto selectExport = [&](bool image = false) {
         selectMenuItem(0, 3, "Export");
@@ -2369,6 +3189,8 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     shortcut(ImGuiKey_Y);
     check(grid.GetSnapshot()->GetOptions().planetRadius == 3000.0,
           "Redoing a mesh edit reverted the planet radius.");
+    grid.GetElevationLayer().SetValidity(
+        std::vector<std::uint8_t>(grid.GetSnapshot()->GetVertices().size(), 1));
     selectMenuItem(0, 4, "Planet...");
     planetTab("Metadata");
     replaceDialogText("Planet", "Author", "Cancelled author");
@@ -2830,7 +3652,187 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     for (const auto& vertex : grid.GetSnapshot()->GetVertices()) {
         check(vertex.elevation == 100.0F, "Failed Custom fill changed the layer.");
     }
+    const auto optimisationSource = grid.GetSnapshot();
+    std::vector<float> optimisationValues;
+    std::vector<std::uint8_t> optimisationMask;
+    for (const auto& vertex : optimisationSource->GetVertices()) {
+        const bool valid = vertex.position.x > 0.0F;
+        optimisationMask.push_back(valid ? 1 : 0);
+        optimisationValues.push_back(valid ? 2000.0F + 700.0F * std::sin(12.0F * vertex.position.z)
+                                           : -30000.0F);
+    }
+    grid.SetElevations(optimisationValues);
+    grid.GetElevationLayer().SetValidity(optimisationMask);
+    grid.SetSelectionWeights(std::vector<float>(optimisationValues.size(), 0.0F), false);
+    renderer.UploadGrid(*grid.GetSnapshot());
+    const auto beforeOptimisation = grid.GetLayerStates();
+    const auto historyBeforeOptimisation = ui.GetUndoStack().UndoCount();
+    selectMenuItem(5, 2, "Optimise...");
+    clickDialogItem("Optimise Grid", "Optimise");
+    const auto optimisationDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+    while (ui.GetUndoStack().UndoCount() == historyBeforeOptimisation &&
+           std::chrono::steady_clock::now() < optimisationDeadline) {
+        frame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(ui.GetUndoStack().UndoCount() == historyBeforeOptimisation + 1,
+          "Masked optimisation did not complete as an undoable edit.");
+    const auto afterOptimisation = grid.GetLayerStates();
+    shortcut(ImGuiKey_Z);
+    const auto undoneOptimisation = grid.GetLayerStates();
+    check(undoneOptimisation.size() == beforeOptimisation.size(),
+          "Optimisation undo changed the layer count.");
+    for (std::size_t i = 0; i < undoneOptimisation.size(); ++i) {
+        check(undoneOptimisation[i].values == beforeOptimisation[i].values &&
+              undoneOptimisation[i].validity == beforeOptimisation[i].validity,
+              "Optimisation undo did not restore values and validity.");
+    }
+    shortcut(ImGuiKey_Y);
+    const auto redoneOptimisation = grid.GetLayerStates();
+    check(redoneOptimisation.size() == afterOptimisation.size(),
+          "Optimisation redo changed the layer count.");
+    for (std::size_t i = 0; i < redoneOptimisation.size(); ++i) {
+        check(redoneOptimisation[i].values == afterOptimisation[i].values &&
+              redoneOptimisation[i].validity == afterOptimisation[i].validity,
+              "Optimisation redo did not restore values and validity.");
+    }
+    const auto optimisedCount = grid.GetSnapshot()->GetVertices().size();
+    grid.SetElevations(std::vector<float>(optimisedCount, 100.0F));
+    grid.GetElevationLayer().SetValidity(std::vector<std::uint8_t>(optimisedCount, 1));
     verifyDensityChange();
+}
+
+void testNoDataEditing() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    const ImGuiSession imgui;
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    SphericalGrid grid({1000, 0.0, 42});
+    renderer.UploadGrid(*grid.GetSnapshot());
+    UIManager ui(grid.GetSnapshot()->GetOptions(),
+                 std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+    auto& layer = grid.AddElevationLayer("Empty", "default.map", "grayscale.map");
+    const auto count = layer.GetValueCount();
+    std::vector<float> placeholders(count, 500.0F);
+    placeholders[2] = 0.0F;
+    grid.SetElevations(placeholders);
+    std::vector<float> selection(count, 0.0F);
+    selection[1] = 0.25F;
+    selection[2] = 1.0F;
+    grid.SetSelectionWeights(selection);
+    UIManagerTestAccess::syncLayers(ui, grid, renderer);
+    auto& script = UIManagerTestAccess::scriptedBrush(ui);
+    script.GetSettings().application = BrushApplication::Elevation;
+    script.SetScript("0");
+    UIManagerTestAccess::fillSelection(ui, grid, renderer);
+    check(!layer.HasData(0) && layer.HasData(1) && layer.HasData(2) &&
+          layer.GetValues()[0] == 500.0F && layer.GetValues()[1] == 0.0F &&
+          layer.GetValues()[2] == 0.0F,
+          "Zero selection fill did not create exactly the selected data points.");
+    auto& history = UIManagerTestAccess::history(ui);
+    check(history.Undo() && !layer.HasAnyData() && layer.GetValues()[1] == 500.0F,
+          "Undo did not restore no-data placeholders after selection fill.");
+    check(history.Redo() && layer.HasData(1) && layer.GetValues()[1] == 0.0F,
+          "Redo did not restore zero-valued data.");
+    check(history.Undo(), "Selection fill undo failed.");
+    script.SetScript("sqrt(-1)");
+    const auto beforeFailedFill = history.UndoCount();
+    UIManagerTestAccess::fillSelection(ui, grid, renderer);
+    check(!layer.HasAnyData() && history.UndoCount() == beforeFailedFill &&
+          layer.GetValues()[1] == 500.0F && layer.GetValues()[2] == 0.0F,
+          "A failed brush fill changed data, validity, or history.");
+    script.SetScript("0");
+
+    FillFilter filter;
+    filter.SetSettings({FillOperation::Replace, 100.0F});
+    UIManagerTestAccess::applyFilter(ui, filter, grid, renderer);
+    check(!layer.HasData(0) && layer.HasData(1) && layer.HasData(2) &&
+          layer.GetValues()[1] == 25.0F && layer.GetValues()[2] == 100.0F &&
+          layer.GetValues()[0] == 500.0F,
+          "Fill filter did not write selected no-data points from a zero baseline.");
+    check(history.Undo() && !layer.HasAnyData() && layer.GetValues()[1] == 500.0F,
+          "Undo did not restore the fill filter mask.");
+    check(history.Redo() && layer.HasData(1) && layer.GetValues()[1] == 25.0F,
+          "Redo did not restore the fill filter mask.");
+    check(history.Undo(), "Fill filter undo failed.");
+    AbsoluteMagnitudeNoiseFilter noise;
+    noise.SetAmplitudeFeet(0.0F);
+    const auto historySize = history.UndoCount();
+    UIManagerTestAccess::applyFilter(ui, noise, grid, renderer);
+    check(!layer.HasAnyData() && history.UndoCount() == historySize,
+          "Zero-amplitude noise created data.");
+
+    const auto target = grid.GetSnapshot()->FindNearest({0.0, -1.0, 0.0});
+    std::fill(selection.begin(), selection.end(), 0.0F);
+    selection[target] = 1.0F;
+    grid.SetSelectionWeights(selection);
+    UIManagerTestAccess::brush(ui).radius = 3000.0;
+    UIManagerTestAccess::brush(ui).falloffPercent = 0.0;
+    UIManagerTestAccess::setBrushActive(ui, true);
+    UIManagerTestAccess::syncLayers(ui, grid, renderer);
+    auto& io = ImGui::GetIO();
+    const auto frame = [&] {
+        ImGui::NewFrame();
+        UIManagerTestAccess::processBrush(ui, grid, renderer);
+        ImGui::Render();
+    };
+    io.AddMousePosEvent(io.DisplaySize.x * 0.5F, io.DisplaySize.y * 0.5F);
+    frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    frame();
+    check(!layer.HasAnyData() && layer.GetValues()[target] == 500.0F,
+          "Stroke preview mutated the stored layer.");
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    frame();
+    check(layer.HasData(target) && layer.GetValues()[target] == 0.0F,
+          "A zero-valued brush stroke did not create data.");
+    grid.SetActiveLayer("Elevation");
+    const auto baseBeforeUndo = grid.GetSnapshot()->GetVertices()[target].elevation;
+    check(history.Undo() && !layer.HasData(target) && layer.GetValues()[target] == 500.0F,
+          "Undo did not restore brush validity and placeholder.");
+    check(grid.GetActiveLayer().GetName() == "Elevation" &&
+          grid.GetSnapshot()->GetVertices()[target].elevation == baseBeforeUndo,
+          "Undo changed the newly active layer instead of the edited layer.");
+    check(history.Redo() && layer.HasData(target) && layer.GetValues()[target] == 0.0F,
+          "Redo did not restore brush validity and elevation.");
+    check(history.Undo(), "Brush undo before stamp failed.");
+    grid.SetActiveLayer("Empty");
+    const TemporaryDirectory temporary;
+    UIManagerTestAccess::setBrushActive(ui, false);
+    UIManagerTestAccess::setStamp(ui, StampRaster::Load(
+        temporary.path / "images" / "white raster##1.PPM"));
+    auto& stamp = UIManagerTestAccess::stamp(ui);
+    stamp.kilometresPerPixel = 3000.0;
+    stamp.rangeBetween = 0.0F;
+    stamp.rangeAnd = 0.0F;
+    UIManagerTestAccess::syncLayers(ui, grid, renderer);
+    const auto stampFrame = [&] {
+        ImGui::NewFrame();
+        UIManagerTestAccess::processStamp(ui, grid, renderer);
+        ImGui::Render();
+    };
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    stampFrame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    stampFrame();
+    check(layer.HasData(target) && layer.GetValues()[target] == 0.0F,
+          "A zero-valued stamp did not create data.");
+    check(history.Undo() && !layer.HasData(target) && layer.GetValues()[target] == 500.0F,
+          "Undo did not restore stamp validity and placeholder.");
+    check(history.Redo() && layer.HasData(target) && layer.GetValues()[target] == 0.0F,
+          "Redo did not restore stamp validity and elevation.");
+    grid.RenameLayer("Empty", "Renamed");
+    const auto states = grid.GetLayerStates();
+    grid.MergeDown();
+    grid.RestoreLayerStates(states, "Renamed");
+    renderer.UploadGrid(*grid.GetSnapshot());
+    UIManagerTestAccess::syncLayers(ui, grid, renderer);
+    check(history.Undo() && !grid.GetElevationLayer().HasData(target) &&
+          grid.GetElevationLayer().GetValues()[target] == 500.0F,
+          "Undo did not find the renamed layer after a layer-stack restore.");
+    check(history.Redo() && grid.GetElevationLayer().HasData(target) &&
+          grid.GetElevationLayer().GetValues()[target] == 0.0F,
+          "Redo did not find the renamed layer after a layer-stack restore.");
 }
 
 } // namespace
@@ -2842,17 +3844,36 @@ int main(int argc, char** argv) {
     const bool brushScrollOnly = argc == 2 && std::string_view(argv[1]) == "--brush-scroll";
     const bool editBufferDragOnly = argc == 2 && std::string_view(argv[1]) == "--edit-buffer-drag";
     const bool affineOnly = argc == 2 && std::string_view(argv[1]) == "--affine-transforms";
+    const bool noDataOnly = argc == 2 && std::string_view(argv[1]) == "--no-data-editing";
+    const bool layerExportOnly = argc == 2 && std::string_view(argv[1]) == "--layer-export";
+    const bool layerBordersOnly = argc == 2 && std::string_view(argv[1]) == "--layer-borders";
+    const bool layerNamesOnly = argc == 2 && std::string_view(argv[1]) == "--layer-names";
+    const bool layerControlsOnly = argc == 2 && std::string_view(argv[1]) == "--layer-controls";
     const char* suite = memoryOnly ? "Memory status bar" :
                         densityOnly ? "Planet density" : stampOnly ? "Raster stamp" :
                         brushScrollOnly ? "Brush scroll" :
                         editBufferDragOnly ? "Edit-buffer drag" :
-                        affineOnly ? "Affine transform" : "Raster file dialog";
+                        affineOnly ? "Affine transform" :
+                        noDataOnly ? "No-data editing" :
+                        layerExportOnly ? "Layer export" :
+                        layerBordersOnly ? "Layer borders" :
+                        layerNamesOnly ? "Layer names" :
+                        layerControlsOnly ? "Layer controls" : "Raster file dialog";
     try {
-        if (memoryOnly) {
+        if (layerControlsOnly) {
+            testLayerDisplayControls();
+        } else if (layerNamesOnly) {
+            testLayerNames();
+        } else if (layerBordersOnly) {
+            testLayerCardBorders();
+        } else if (noDataOnly) {
+            testNoDataEditing();
+        } else if (memoryOnly) {
             testMemoryStatusBar();
             testMemoryStatusBarWithDriver();
         } else {
-            testDialog(densityOnly, stampOnly, brushScrollOnly, editBufferDragOnly, affineOnly);
+            testDialog(densityOnly, stampOnly, brushScrollOnly, editBufferDragOnly, affineOnly,
+                       layerExportOnly);
         }
         std::cout << suite << " tests passed.\n";
         return 0;

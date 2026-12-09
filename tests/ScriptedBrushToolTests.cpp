@@ -324,6 +324,11 @@ void testShippedBrushes(bool selected) {
         compare(*blur, nativeBlur, settings);
         set(*blur, "Units", std::string("Miles"));
         compare(*blur, nativeBlur, settings);
+        std::vector<std::uint8_t> validity(grid.GetVertices().size(), 1);
+        for (std::size_t i = 0; i < validity.size(); i += 2) validity[i] = 0;
+        auto maskedSettings = settings;
+        maskedSettings.validity = validity;
+        compare(*blur, nativeBlur, maskedSettings);
 
         auto simplex = load("simplex.toml");
         SimplexNoiseBrushTool nativeSimplex;
@@ -410,6 +415,40 @@ void testSelectionFill() {
           values == before, "Empty active selection was filled.");
 }
 
+void testNoDataSampling() {
+    SphericalGrid model({1000, 0.0, 17});
+    const auto count = model.GetSnapshot()->GetVertices().size();
+    std::vector<float> selection(count, 0.0F);
+    selection[0] = 1.0F;
+    selection[1] = 1.0F;
+    model.SetSelectionWeights(selection);
+    const auto snapshot = model.GetSnapshot();
+    std::vector<float> values(count, 900.0F);
+    std::vector<std::uint8_t> validity(count, 0);
+    BrushSettings settings;
+    settings.coverage = BrushCoverage::Selection;
+    settings.validity = validity;
+    settings.writeNoData = true;
+    ScriptedBrushTool tool;
+    tool.GetSettings().application = BrushApplication::Elevation;
+    tool.SetScript("gaussian(20020, 10000, 0)");
+    check(tool.Apply(*snapshot, {0, 0, 1}, values, settings, 1.0).empty() &&
+          values[0] == 900.0F,
+          "A Gaussian script fabricated data without valid neighbours.");
+    validity[0] = 1;
+    values[0] = 100.0F;
+    const auto changed = tool.Apply(*snapshot, {0, 0, 1}, values, settings, 1.0);
+    check(changed.size() == 1 && changed[0] == 1 && values[1] == 100.0F &&
+          values[2] == 900.0F,
+          "A Gaussian script did not create selected data from valid neighbours.");
+    std::fill(validity.begin(), validity.end(), 0);
+    values.assign(count, 0.0F);
+    tool.SetScript("0");
+    const auto zero = tool.Apply(*snapshot, {0, 0, 1}, values, settings, 1.0);
+    check(zero.size() == 2 && zero[0] == 0 && zero[1] == 1,
+          "A zero-valued scripted write did not report its no-data destinations.");
+}
+
 void testParameters() {
     const auto file = BrushScriptFile::Parse(
         "name='parameters'\nscript=\"mode == 'one' ? amount + count : -amount\"\n"
@@ -489,6 +528,7 @@ int main() {
         testRegistration();
         testParameters();
         testSelectionFill();
+        testNoDataSampling();
         testShippedBrushes(false);
         testShippedBrushes(true);
         std::cout << "Scripted brush tool tests passed.\n";

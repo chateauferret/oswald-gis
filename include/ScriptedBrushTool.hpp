@@ -85,6 +85,7 @@ private:
     struct EvaluationContext {
         const SphericalGridSnapshot* grid = nullptr;
         const std::vector<float>* elevations = nullptr;
+        std::span<const std::uint8_t> validity{};
         std::size_t index = 0;
     };
     static Inputs DefineInputs(ScriptEngine& engine,

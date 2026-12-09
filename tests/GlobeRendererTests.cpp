@@ -406,6 +406,27 @@ void testComputeInfrastructure(const std::filesystem::path& shaderDirectory,
     verifyFilter(glacial, "Glacial fractional exponents");
     glacial.SetSettings(glacialSettings);
     verifyFilter(glacial, "Glacial erosion");
+    FillBasinsFilter basins;
+    InciseFlowFilter incise;
+    for (const Filter* filter : std::array<const Filter*, 2>{&basins, &incise}) {
+        check(compute.ApplyFilter(*filter, terrain, elevations, shaderDirectory) ==
+              filter->Apply(*terrain, elevations),
+              "CPU-only filter failed with GPU computation selected.");
+    }
+    const std::vector<std::uint8_t> mask = [&] {
+        std::vector<std::uint8_t> result(elevations.size(), 1);
+        for (std::size_t i = 0; i < result.size(); i += 4) result[i] = 0;
+        return result;
+    }();
+    for (const Filter* filter : std::array<const Filter*, 8>{
+             &fill, &basins, &incise, &precipiton, &thermal, &grooving, &scour, &glacial}) {
+        check(compute.ApplyFilter(*filter, terrain, elevations, shaderDirectory, mask) ==
+              filter->Apply(*terrain, elevations, mask),
+              "Masked GPU-preference filter did not use mask-aware processing.");
+    }
+    expectFailure([&] {
+        compute.ApplyFilter(fill, terrain, elevations, shaderDirectory, std::span(mask).first(1));
+    });
     AbsoluteMagnitudeNoiseFilter noise;
     noise.SetAmplitudeFeet(500.0F);
     const auto noisyElevations = compute.ApplyFilter(noise, terrain, elevations, shaderDirectory);
@@ -547,6 +568,182 @@ void testComputeInfrastructure(const std::filesystem::path& shaderDirectory,
             }
         }
     }
+    grid.SetElevations(std::vector<float>(snapshot->GetVertices().size(), -25000.0F));
+    auto& exportLayer = grid.AddElevationLayer("Export", "default.map", "grayscale.map");
+    grid.SetElevations(elevations);
+    std::vector<std::uint8_t> layerMask(elevations.size());
+    for (std::size_t i = 0; i < layerMask.size(); ++i)
+        layerMask[i] = snapshot->GetVertices()[i].position.x > 0;
+    exportLayer.SetValidity(layerMask);
+    exportLayer.SetBlendMode(LayerBlendMode::Add);
+    grid.SetSelectionWeights(exportSelection);
+    for (const ColorMap* selectedMap : {static_cast<const ColorMap*>(nullptr), &colorMap}) {
+        const auto cpuPath = temporaryDirectory / "layer-cpu.png";
+        const auto gpuPath = temporaryDirectory / "layer-gpu.png";
+        ElevationRaster::ExportLayer(cpuPath, grid, selectedMap, exportWidth, exportHeight);
+        ElevationRaster::ExportLayer(gpuPath, grid, selectedMap, exportWidth, exportHeight,
+                                     &compute, shaderDirectory);
+        std::ifstream cpu(cpuPath, std::ios::binary);
+        std::ifstream gpu(gpuPath, std::ios::binary);
+        check(cpu && gpu &&
+              std::vector<char>((std::istreambuf_iterator<char>(cpu)), {}) ==
+              std::vector<char>((std::istreambuf_iterator<char>(gpu)), {}),
+              "GPU layer export differed from the CPU values, colours, or mask.");
+    }
+    const auto cpu16Path = temporaryDirectory / "layer-cpu16.png";
+    const auto gpu16Path = temporaryDirectory / "layer-gpu16.png";
+    ElevationRaster::ExportLayer(cpu16Path, grid, nullptr, exportWidth, exportHeight, nullptr, {},
+                                 ElevationRaster::LayerBitDepth::Grayscale16);
+    ElevationRaster::ExportLayer(gpu16Path, grid, nullptr, exportWidth, exportHeight, &compute,
+                                 shaderDirectory, ElevationRaster::LayerBitDepth::Grayscale16);
+    std::ifstream cpu16(cpu16Path, std::ios::binary);
+    std::ifstream gpu16(gpu16Path, std::ios::binary);
+    check(cpu16 && gpu16 &&
+          std::vector<char>((std::istreambuf_iterator<char>(cpu16)), {}) ==
+          std::vector<char>((std::istreambuf_iterator<char>(gpu16)), {}),
+          "GPU 16-bit layer export differs from the CPU export.");
+}
+
+void testMaskedLayerColorMaps(int width, int height, const TemporaryDirectory& temporary,
+                              GlobeRenderer::GlobeShader shader) {
+    const auto red = ColorMap::Load(temporary.write("mask-red.map",
+        "-32767 1.0 0.0 0.0\n32767 1.0 0.0 0.0\n"));
+    const auto green = ColorMap::Load(temporary.write("mask-green.map",
+        "-32767 0.0 1.0 0.0\n32767 0.0 1.0 0.0\n"));
+    const auto blue = ColorMap::Load(temporary.write("mask-blue.map",
+        "-32767 0.0 0.0 1.0\n32767 0.0 0.0 1.0\n"));
+    const auto cyan = ColorMap::Load(temporary.write("mask-cyan.map",
+        "-32767 0.0 1.0 1.0\n32767 0.0 1.0 1.0\n"));
+    const auto magenta = ColorMap::Load(temporary.write("mask-magenta.map",
+        "-32767 1.0 0.0 1.0\n32767 1.0 0.0 1.0\n"));
+    const auto yellow = ColorMap::Load(temporary.write("mask-yellow.map",
+        "-32767 1.0 1.0 0.0\n32767 1.0 1.0 0.0\n"));
+    const auto terrainMap = ColorMap::Load(resources / "assets/colormaps/default.map");
+    const auto grayscaleMap = ColorMap::Load(resources / "assets/colormaps/grayscale.map");
+
+    SphericalGrid grid({1000, 0.0, 42});
+    const auto snapshot = grid.GetSnapshot();
+    const auto count = snapshot->GetVertices().size();
+    ElevationLayer base("Base", "base", "base", std::vector<float>(count, 0.0F));
+    ElevationLayer middle("Middle", "middle", "middle", std::vector<float>(count, 0.0F));
+    ElevationLayer top("Top", "top", "top", std::vector<float>(count, 0.0F));
+    ElevationLayer lowerTerrain("Lower", "default", "default", std::vector<float>(count, 1000.0F));
+    ElevationLayer upperTerrain("Upper", "gray", "gray", std::vector<float>(count, 10000.0F));
+    ElevationLayer blendedTerrain("Reference", "gray", "gray", std::vector<float>(count, 11000.0F));
+    const std::vector<std::uint8_t> full(count, 1);
+    std::vector<std::uint8_t> middleMask(count), topMask(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto x = snapshot->GetVertices()[i].position.x;
+        middleMask[i] = x > -0.35F;
+        topMask[i] = x > 0.35F;
+    }
+
+    GlobeRenderer renderer(resources / "shaders", shader);
+    renderer.UploadGrid(*snapshot);
+    renderer.SetGraticuleEnabled(false);
+    auto vertices = snapshot->GetVertices();
+    const std::array<int, 3> sampleX{width / 2 - 55, width / 2, width / 2 + 55};
+    const int sampleY = height / 2 + 12;
+    const auto near = [](const auto& a, const auto& b) {
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i])) > 2) return false;
+        }
+        return true;
+    };
+    for (const bool equirectangular : {false, true}) {
+        renderer.SetEquirectangular(equirectangular);
+        for (const auto& [active, selection] : std::array{
+                 std::pair{false, 0.0F}, std::pair{true, 0.0F},
+                 std::pair{true, 0.5F}, std::pair{true, 1.0F}}) {
+            for (auto& vertex : vertices) vertex.selectionWeight = selection;
+            renderer.UpdateSelection(vertices, active);
+            middle.SetValidity(full);
+            top.SetValidity(full);
+            std::array<std::array<unsigned char, 3>, 3> reference;
+            const std::array<const ColorMap*, 3> colors{&red, &green, &blue};
+            const std::array<const ColorMap*, 3> selections{&cyan, &magenta, &yellow};
+            for (std::size_t i = 0; i < reference.size(); ++i) {
+                renderer.SetLayerStack({GlobeRenderLayer(base, *colors[i], *selections[i])});
+                clear();
+                renderer.Draw(width, height);
+                reference[i] = pixel(sampleX[i], sampleY);
+            }
+            top.SetValidity(std::vector<std::uint8_t>(count, 0));
+            const std::vector<GlobeRenderLayer> previewStack{
+                GlobeRenderLayer(top, blue, yellow), GlobeRenderLayer(base, red, cyan)};
+            renderer.SetLayerStack(previewStack);
+            renderer.PreviewLayerValidity(top, full);
+            renderer.SetLayerStack(previewStack);
+            clear();
+            renderer.Draw(width, height);
+            check(!top.HasAnyData() && near(pixel(sampleX[2], sampleY), reference[2]),
+                  "Validity preview did not display an empty layer without changing the model.");
+            renderer.ClearLayerValidityPreview();
+            clear();
+            renderer.Draw(width, height);
+            check(near(pixel(sampleX[0], sampleY), reference[0]),
+                  "Clearing validity preview did not reveal the original layer.");
+            middle.SetValidity(middleMask);
+            top.SetValidity(topMask);
+            renderer.SetLayerStack({
+                GlobeRenderLayer(top, blue, yellow),
+                GlobeRenderLayer(middle, green, magenta),
+                GlobeRenderLayer(base, red, cyan)
+            });
+            clear();
+            renderer.Draw(width, height);
+            for (std::size_t i = 0; i < reference.size(); ++i) {
+                check(near(pixel(sampleX[i], sampleY), reference[i]),
+                      "Partial coverage used the wrong layer or selection colour map.");
+            }
+            if (!active) {
+                bool redGreenTransition = false;
+                bool greenBlueTransition = false;
+                for (int x = sampleX.front(); x <= sampleX.back(); ++x) {
+                    const auto color = pixel(x, sampleY);
+                    redGreenTransition |= color[0] > 30 && color[1] > 30 && color[2] < 15;
+                    greenBlueTransition |= color[1] > 30 && color[2] > 30 && color[0] < 15;
+                }
+                check(redGreenTransition && greenBlueTransition,
+                      "Layer colour maps did not interpolate across coverage boundaries.");
+            }
+            middle.SetVisible(false);
+            renderer.SetLayerStack({GlobeRenderLayer(base, red, cyan)});
+            clear();
+            renderer.Draw(width, height);
+            const auto baseCenter = pixel(sampleX[1], sampleY);
+            renderer.SetLayerStack({
+                GlobeRenderLayer(top, blue, yellow),
+                GlobeRenderLayer(middle, green, magenta),
+                GlobeRenderLayer(base, red, cyan)
+            });
+            clear();
+            renderer.Draw(width, height);
+            check(near(pixel(sampleX[1], sampleY), baseCenter),
+                  "Hidden intermediate layer obscured the lower colour map.");
+            middle.SetVisible(true);
+        }
+        renderer.UpdateSelection(vertices, false);
+        renderer.SetLayerStack({GlobeRenderLayer(lowerTerrain, terrainMap, terrainMap)});
+        clear();
+        renderer.Draw(width, height);
+        const auto lowerReference = pixel(sampleX[0], sampleY);
+        renderer.SetLayerStack({GlobeRenderLayer(blendedTerrain, grayscaleMap, grayscaleMap)});
+        clear();
+        renderer.Draw(width, height);
+        const auto upperReference = pixel(sampleX[2], sampleY);
+        upperTerrain.SetBlendMode(LayerBlendMode::Add);
+        upperTerrain.SetValidity(topMask);
+        renderer.SetLayerStack({
+            GlobeRenderLayer(upperTerrain, grayscaleMap, grayscaleMap),
+            GlobeRenderLayer(lowerTerrain, terrainMap, terrainMap)
+        });
+        clear();
+        renderer.Draw(width, height);
+        check(near(pixel(sampleX[0], sampleY), lowerReference) &&
+              near(pixel(sampleX[2], sampleY), upperReference),
+              "Partially masked colour maps changed numerical elevation blending.");
+    }
 }
 
 void testGpu() {
@@ -580,6 +777,8 @@ void testGpu() {
     check(glGetError() == GL_NO_ERROR, "Shader failure leaked OpenGL errors.");
 
     testComputeInfrastructure(resources / "shaders/compute", temporary.path);
+    testMaskedLayerColorMaps(width, height, temporary, GlobeRenderer::GlobeShader::Optimized);
+    testMaskedLayerColorMaps(width, height, temporary, GlobeRenderer::GlobeShader::GeometryReference);
 
     GlobeRenderer renderer(resources / "shaders");
     expectFailure([&] { renderer.Draw(width, height); });
@@ -689,6 +888,121 @@ void testGpu() {
         topLayer.SetBlendMode(mode);
         checkElevationPixel(elevation);
     }
+    topLayer.SetOpacity(0.5F);
+    for (const auto& [mode, elevation] : std::array{
+             std::pair{LayerBlendMode::Overlay, 5500.0F},
+             std::pair{LayerBlendMode::Add, 6000.0F},
+             std::pair{LayerBlendMode::Subtract, -4000.0F},
+             std::pair{LayerBlendMode::Minimum, 1000.0F},
+             std::pair{LayerBlendMode::Maximum, 5500.0F},
+             std::pair{LayerBlendMode::Multiply, 16883.5F},
+             std::pair{LayerBlendMode::Custom, 5500.0F}}) {
+        topLayer.SetBlendMode(mode);
+        checkElevationPixel(elevation);
+    }
+    topLayer.SetBlendMode(LayerBlendMode::Add);
+    topLayer.SetOpacity(1.0F);
+    checkElevationPixel(11000);
+    topLayer.SetOpacity(0.0F);
+    clear();
+    renderer.Draw(width, height);
+    const auto transparentTop = palettePixel(width, height);
+    for (const auto channel : transparentTop) {
+        check(std::abs(static_cast<float>(channel) -
+                       (1000.0F + 32767.0F) / 65534.0F * 255.0F) <= 2,
+              "Zero-opacity upper layer did not reveal the lower layer and colour map.");
+    }
+    baseLayer.SetOpacity(0.0F);
+    clear();
+    renderer.Draw(width, height);
+    check(palettePixel(width, height) == corner,
+          "A zero-opacity layer stack did not reveal the background.");
+    baseLayer.SetOpacity(1.0F);
+    topLayer.SetOpacity(1.0F);
+    baseLayer.SetVisible(false);
+    topLayer.SetOpacity(0.5F);
+    topLayer.SetBlendMode(LayerBlendMode::Custom);
+    for (const bool equirectangular : {false, true}) {
+        renderer.SetEquirectangular(equirectangular);
+        checkElevationPixel(5000);
+    }
+    renderer.SetEquirectangular(false);
+    baseLayer.SetVisible(true);
+    topLayer.SetOpacity(1.0F);
+    topLayer.SetValidity(std::vector<std::uint8_t>(vertexCount, 0));
+    renderer.SetLayerStack({
+        GlobeRenderLayer(topLayer, defaultMap, grayscaleMap),
+        GlobeRenderLayer(baseLayer, grayscaleMap, grayscaleMap)
+    });
+    topLayer.SetBlendMode(LayerBlendMode::Add);
+    clear();
+    renderer.Draw(width, height);
+    const auto lowerColor = palettePixel(width, height);
+    for (const auto channel : lowerColor) {
+        check(std::abs(static_cast<float>(channel) - (1000.0F + 32767.0F) / 65534.0F * 255.0F) <= 2,
+              "An empty upper layer obscured the lower layer or its colour map.");
+    }
+    baseLayer.SetValidity(std::vector<std::uint8_t>(vertexCount, 0));
+    renderer.SetLayerStack({
+        GlobeRenderLayer(topLayer, defaultMap, grayscaleMap),
+        GlobeRenderLayer(baseLayer, grayscaleMap, grayscaleMap)
+    });
+    clear();
+    renderer.Draw(width, height);
+    check(palettePixel(width, height) == corner,
+          "A no-data stack did not reveal the background.");
+    topLayer.SetValidity(std::vector<std::uint8_t>(vertexCount, 1));
+    renderer.SetLayerStack({
+        GlobeRenderLayer(topLayer, defaultMap, grayscaleMap),
+        GlobeRenderLayer(baseLayer, grayscaleMap, grayscaleMap)
+    });
+    checkElevationPixel(10000);
+    for (const bool equirectangular : {false, true}) {
+        renderer.SetEquirectangular(equirectangular);
+        clear();
+        renderer.Draw(width, height);
+        std::vector<std::array<unsigned char, 3>> reference;
+        for (int y = height / 2 - 16; y <= height / 2 + 16; y += 4) {
+            for (int x = width / 2 - 16; x <= width / 2 + 16; x += 4) {
+                reference.push_back(pixel(x, y));
+            }
+        }
+        std::vector<std::uint8_t> partial(vertexCount);
+        for (std::size_t i = 0; i < vertexCount; ++i) partial[i] = i % 2;
+        topLayer.SetValidity(partial);
+        renderer.SetLayerStack({
+            GlobeRenderLayer(topLayer, defaultMap, grayscaleMap),
+            GlobeRenderLayer(baseLayer, grayscaleMap, grayscaleMap)
+        });
+        clear();
+        renderer.Draw(width, height);
+        std::size_t index = 0;
+        int compared = 0;
+        for (int y = height / 2 - 16; y <= height / 2 + 16; y += 4) {
+            for (int x = width / 2 - 16; x <= width / 2 + 16; x += 4, ++index) {
+                const auto actual = pixel(x, y);
+                if (actual == corner) continue;
+                ++compared;
+                for (int channel = 0; channel < 3; ++channel) {
+                    check(std::abs(static_cast<int>(actual[channel]) -
+                                   static_cast<int>(reference[index][channel])) <= 2,
+                          "No-data vertices affected interpolation of valid elevations.");
+                }
+            }
+        }
+        check(compared > 0, "Partial coverage test did not render any valid pixels.");
+        topLayer.SetValidity(std::vector<std::uint8_t>(vertexCount, 1));
+        renderer.SetLayerStack({
+            GlobeRenderLayer(topLayer, defaultMap, grayscaleMap),
+            GlobeRenderLayer(baseLayer, grayscaleMap, grayscaleMap)
+        });
+    }
+    renderer.SetEquirectangular(false);
+    baseLayer.SetValidity(std::vector<std::uint8_t>(vertexCount, 1));
+    renderer.SetLayerStack({
+        GlobeRenderLayer(topLayer, defaultMap, grayscaleMap),
+        GlobeRenderLayer(baseLayer, grayscaleMap, grayscaleMap)
+    });
     renderer.SetLayerStack({
         GlobeRenderLayer(baseLayer, defaultMap, grayscaleMap),
         GlobeRenderLayer(topLayer, grayscaleMap, grayscaleMap)

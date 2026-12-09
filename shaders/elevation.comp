@@ -7,24 +7,48 @@ layout(std430, binding = 0) readonly buffer Source {
 layout(std430, binding = 1) buffer Composite {
     float composite[];
 };
+layout(std430, binding = 2) readonly buffer SourceValidity {
+    uint sourceValidity[];
+};
+layout(std430, binding = 3) buffer CompositeValidity {
+    float compositeValidity[];
+};
+layout(std430, binding = 4) buffer CompositeLayer {
+    float compositeLayer[];
+};
 uniform uint uVertexCount;
 uniform int uBlendMode;
+uniform float uOpacity;
+uniform bool uFirstLayer;
+uniform float uLayerIndex;
 
 void main() {
     uint index = gl_GlobalInvocationID.x;
     if (index >= uVertexCount) {
         return;
     }
+    if (uFirstLayer) {
+        compositeValidity[index] = 0.0;
+        composite[index] = 0.0;
+        compositeLayer[index] = -1.0;
+    }
+    if (sourceValidity[index] == 0u) {
+        return;
+    }
     float upper = source[index];
-    float lower = uBlendMode == 0 ? 0.0 : composite[index];
+    bool hasLower = compositeValidity[index] > 0.0;
+    float lower = hasLower ? composite[index] : 0.0;
     float result = upper;
     // Matches LayerBlendMode and BlendElevations on the CPU.
-    switch (uBlendMode) {
+    switch (hasLower ? uBlendMode : 0) {
     case 1: result = lower + upper; break;
     case 2: result = lower - upper; break;
     case 3: result = lower * upper; break;
     case 4: result = min(lower, upper); break;
     case 5: result = max(lower, upper); break;
     }
-    composite[index] = clamp(result, -32767.0, 32767.0);
+    composite[index] = clamp(mix(lower, clamp(result, -32767.0, 32767.0),
+                                 uOpacity), -32767.0, 32767.0);
+    compositeValidity[index] = 1.0;
+    compositeLayer[index] = uLayerIndex;
 }

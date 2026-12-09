@@ -662,6 +662,7 @@ void verifyDensityResampling() {
         value *= -3.0F;
     }
     grid.SetElevations(elevations);
+    other.SetValidity(std::vector<std::uint8_t>(elevations.size(), 1));
     other.SetBlendMode(LayerBlendMode::Add);
     grid.SetLayerVisible("Other", false);
     grid.SetActiveLayer("Elevation");
@@ -769,6 +770,66 @@ void verifyOptimisation() {
         check(std::isfinite(vertex.elevation) && vertex.selectionWeight == 0.0F,
               "Optimisation produced invalid attributes.");
     }
+
+    const auto verifyMaskedMeshDecisions = [] {
+        SphericalGrid grid({1000, 0.0, 191, 1});
+        const auto initial = grid.GetSnapshot();
+        const auto count = initial->GetVertices().size();
+        std::vector<std::uint8_t> validity(count);
+        std::vector<float> first(count), second(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            validity[i] = initial->GetVertices()[i].position.x > -0.3F;
+            const auto p = initial->GetVertices()[i].position;
+            first[i] = validity[i] ? 1500.0F + 700.0F * std::sin(12.0F * p.z) : -30000.0F;
+            second[i] = validity[i] ? first[i] : 30000.0F;
+        }
+        grid.SetElevations(first);
+        grid.SetSelectionWeights(std::vector<float>(count, 1.0F));
+        const auto a = grid.GetSnapshot();
+        grid.SetElevations(second);
+        const auto b = grid.GetSnapshot();
+        const auto optimiseA = a->OptimiseDensity(3.0F, nullptr, validity);
+        const auto optimiseB = b->OptimiseDensity(3.0F, nullptr, validity);
+        check(optimiseA && optimiseB &&
+              optimiseA->GetVertices().size() == optimiseB->GetVertices().size(),
+              "Masked optimisation failed or changed point count with placeholders.");
+        for (std::size_t i = 0; i < optimiseA->GetVertices().size(); ++i) {
+            const auto& left = optimiseA->GetVertices()[i];
+            const auto& right = optimiseB->GetVertices()[i];
+            check(left.position == right.position,
+                  "No-data placeholder affected optimisation geometry.");
+            const auto nearest = a->FindNearest(glm::dvec3(left.position));
+            if (a->GetVertices()[nearest].position != left.position) {
+                check(left.elevation == right.elevation,
+                      "No-data placeholder affected optimised elevations.");
+            }
+        }
+        const auto coarseA = a->CoarsenSelectedRegion(100.0F, 30, validity);
+        const auto coarseB = b->CoarsenSelectedRegion(100.0F, 30, validity);
+        check(static_cast<bool>(coarseA) == static_cast<bool>(coarseB),
+              "No-data placeholders affected coarsening eligibility.");
+        if (coarseA) {
+            check(coarseA->GetVertices().size() == coarseB->GetVertices().size(),
+                  "No-data placeholders changed coarsening point count.");
+            for (std::size_t i = 0; i < coarseA->GetVertices().size(); ++i) {
+                const auto& left = coarseA->GetVertices()[i];
+                const auto& right = coarseB->GetVertices()[i];
+                check(left.position == right.position,
+                      "No-data placeholders changed coarsening geometry.");
+                const auto nearest = a->FindNearest(glm::dvec3(left.position));
+                if (a->GetVertices()[nearest].position != left.position) {
+                    check(left.elevation == right.elevation,
+                          "No-data placeholder affected coarsened elevations.");
+                }
+            }
+        }
+        std::vector<std::uint8_t> none(count, 0);
+        check(!a->OptimiseDensity(3.0F, nullptr, none),
+              "Optimisation should not infer terrain variation from no-data values.");
+        expectInvalid([&] { a->OptimiseDensity(3.0F, nullptr, std::span(validity).first(1)); });
+        expectInvalid([&] { a->CoarsenSelectedRegion(1.0F, 0, std::span(validity).first(1)); });
+    };
+    verifyMaskedMeshDecisions();
 
     GridGenerationControl progress;
     check(original->OptimiseDensity(4.0F, &progress) != nullptr &&

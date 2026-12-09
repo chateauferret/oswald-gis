@@ -98,6 +98,17 @@ void testRasterAndStamp() {
     const auto changed = stamp.Apply(*snapshot, values);
     check(!changed.empty() && std::abs(values[0] - 100.0F * 128 / 255) < 0.01F,
           "Stamp did not apply alpha and mapped luminosity.");
+    std::vector<std::uint8_t> noData(values.size(), 0);
+    values.assign(values.size(), 500.0F);
+    const auto populated = stamp.Apply(*snapshot, values, noData);
+    check(!populated.empty() && std::abs(values[0] - 100.0F * 128 / 255) < 0.01F,
+          "Stamp used an invalid placeholder as an elevation.");
+    settings.rangeAnd = 0;
+    const RasterStamp zeroStamp(alpha, nullptr, settings, centre, 6371);
+    values.assign(values.size(), 0.0F);
+    check(!zeroStamp.Apply(*snapshot, values, noData).empty(),
+          "A zero-valued stamp did not report no-data destinations.");
+    settings.rangeAnd = 100;
     settings.mask = StampMask::Image;
     const RasterStamp maskStamp(white, &alpha, settings, centre, 6371);
     check(std::abs(maskStamp.Weight(.5, .5) - 1.0F) < 1e-5F,

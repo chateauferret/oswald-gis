@@ -18,7 +18,8 @@ public:
     EditBuffer(const EditBuffer&) = delete;
     EditBuffer& operator=(const EditBuffer&) = delete;
 
-    void Capture(const SphericalGridSnapshot& grid, std::span<const float> values);
+    void Capture(const SphericalGridSnapshot& grid, std::span<const float> values,
+                 std::span<const std::uint8_t> validity = {});
     bool IsEmpty() const { return index_ == nullptr; }
     glm::dvec3 GetCentre() const { return centre_; }
     double GetMinimumX() const { return minimum_.x; }

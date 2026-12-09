@@ -2,6 +2,7 @@
 
 #include "SphericalGrid.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -24,15 +25,18 @@ class Filter {
 public:
     virtual ~Filter() = default;
     virtual std::string_view GetName() const = 0;
+    // An empty mask means all vertices are valid; no-data vertices remain unchanged.
     virtual std::vector<float> Apply(const SphericalGridSnapshot& grid,
-                                     std::span<const float> elevations) const = 0;
+                                     std::span<const float> elevations,
+                                     std::span<const std::uint8_t> validity = {}) const = 0;
 };
 
 class FillFilter final : public Filter {
 public:
     std::string_view GetName() const override { return "Fill"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
-                             std::span<const float> elevations) const override;
+                             std::span<const float> elevations,
+                             std::span<const std::uint8_t> validity = {}) const override;
     const FillFilterSettings& GetSettings() const { return settings_; }
     void SetSettings(const FillFilterSettings& settings);
 
@@ -44,14 +48,16 @@ class FillBasinsFilter final : public Filter {
 public:
     std::string_view GetName() const override { return "Fill basins"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
-                             std::span<const float> elevations) const override;
+                             std::span<const float> elevations,
+                             std::span<const std::uint8_t> validity = {}) const override;
 };
 
 class AbsoluteMagnitudeNoiseFilter final : public Filter {
 public:
     std::string_view GetName() const override { return "Absolute Magnitude Noise"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
-                             std::span<const float> elevations) const override;
+                             std::span<const float> elevations,
+                             std::span<const std::uint8_t> validity = {}) const override;
     float GetAmplitudeFeet() const { return amplitudeFeet_; }
     void SetAmplitudeFeet(float amplitude);
 
@@ -71,7 +77,8 @@ class InciseFlowFilter final : public Filter {
 public:
     std::string_view GetName() const override { return "Incise flow"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
-                             std::span<const float> elevations) const override;
+                             std::span<const float> elevations,
+                             std::span<const std::uint8_t> validity = {}) const override;
     const InciseFlowSettings& GetSettings() const { return settings_; }
     void SetSettings(const InciseFlowSettings& settings);
 
@@ -87,7 +94,8 @@ class PrecipitonFilter final : public Filter {
 public:
     std::string_view GetName() const override { return "Precipiton diffusion"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
-                             std::span<const float> elevations) const override;
+                             std::span<const float> elevations,
+                             std::span<const std::uint8_t> validity = {}) const override;
     const PrecipitonSettings& GetSettings() const { return settings_; }
     void SetSettings(const PrecipitonSettings& settings);
 
@@ -103,7 +111,8 @@ class ThermalWeatheringFilter final : public Filter {
 public:
     std::string_view GetName() const override { return "Thermal weathering"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
-                             std::span<const float> elevations) const override;
+                             std::span<const float> elevations,
+                             std::span<const std::uint8_t> validity = {}) const override;
     const ThermalWeatheringSettings& GetSettings() const { return settings_; }
     void SetSettings(const ThermalWeatheringSettings& settings);
 
@@ -129,7 +138,8 @@ class GlacialErosionFilter final : public Filter {
 public:
     std::string_view GetName() const override { return "Glacial erosion"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
-                             std::span<const float> elevations) const override;
+                             std::span<const float> elevations,
+                             std::span<const std::uint8_t> validity = {}) const override;
     const GlacialErosionSettings& GetSettings() const { return settings_; }
     void SetSettings(const GlacialErosionSettings& settings);
 
@@ -148,7 +158,8 @@ class CratonicGroovingFilter final : public Filter {
 public:
     std::string_view GetName() const override { return "Cratonic directional grooving"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
-                             std::span<const float> elevations) const override;
+                             std::span<const float> elevations,
+                             std::span<const std::uint8_t> validity = {}) const override;
     const CratonicGroovingSettings& GetSettings() const { return settings_; }
     void SetSettings(const CratonicGroovingSettings& settings);
 
@@ -169,7 +180,8 @@ class CratonicScourFilter final : public Filter {
 public:
     std::string_view GetName() const override { return "Cratonic scour and planation"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
-                             std::span<const float> elevations) const override;
+                             std::span<const float> elevations,
+                             std::span<const std::uint8_t> validity = {}) const override;
     const CratonicScourSettings& GetSettings() const { return settings_; }
     void SetSettings(const CratonicScourSettings& settings);
 

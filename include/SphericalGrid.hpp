@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -110,14 +111,17 @@ public:
     // Eligible face centers are selected and not much smaller than the selected region's
     // area-weighted median face. A tiny selection can instead seed incident faces.
     // A zero limit processes all eligible faces; otherwise the insertion count is capped.
+    // An empty validity mask means all elevations are valid.
     std::shared_ptr<const SphericalGridSnapshot> RefineSelectedRegion(
-        std::size_t maxNewPoints = 0) const;
+        std::size_t maxNewPoints = 0,
+        std::span<const std::uint8_t> validity = {}) const;
     // Removes eligible refinement-created sites, or coarsens flat selected interior sites.
     // A zero limit regenerates the interior at approximately half density when necessary;
     // a nonzero limit caps removals and uses a sparse subset of existing sites instead.
     std::shared_ptr<const SphericalGridSnapshot> CoarsenSelectedRegion(
         float maximumElevationDifference = 0.0F,
-        std::size_t maxRemovedVertices = 0) const;
+        std::size_t maxRemovedVertices = 0,
+        std::span<const std::uint8_t> validity = {}) const;
     // Redistributes sites by terrain steepness while keeping the site count about the same:
     // dense where elevation changes quickly, sparse where it is flat. spacingRatio (>= 1) is
     // the ratio of the typical site spacing in the flattest areas to that in the steepest.
@@ -126,7 +130,8 @@ public:
     // Reports progress and honours cancellation through the optional control, which is checked
     // between stages (throwing GridGenerationCancelled); a Qhull pass in progress completes.
     std::shared_ptr<const SphericalGridSnapshot> OptimiseDensity(
-        float spacingRatio, GridGenerationControl* control = nullptr) const;
+        float spacingRatio, GridGenerationControl* control = nullptr,
+        std::span<const std::uint8_t> validity = {}) const;
 
     std::vector<double> GetVoronoiAreas() const;
     std::vector<float> GetDensityValues() const;
@@ -156,10 +161,24 @@ struct ProjectMetadata {
 
 class SphericalGrid {
 public:
+    struct ElevationLayerState {
+        std::string name;
+        std::string description;
+        LayerBlendMode blendMode = LayerBlendMode::Overlay;
+        std::string colorMap;
+        std::string selectionColorMap;
+        bool visible = true;
+        std::vector<float> values;
+        std::vector<std::uint8_t> validity;
+        std::shared_ptr<const LayerIdentity> identity;
+        float opacity = 1.0F;
+    };
+
     class ResampledGrid {
         friend class SphericalGrid;
         std::shared_ptr<const SphericalGridSnapshot> snapshot;
         std::vector<std::vector<float>> values;
+        std::vector<std::vector<std::uint8_t>> validity;
     };
 
     explicit SphericalGrid(const GridOptions& options = {},
@@ -168,6 +187,8 @@ public:
     void InstallSnapshot(std::shared_ptr<const SphericalGridSnapshot> snapshot);
     // Prepare without modifying this grid. Install on the same grid, with no intervening edits.
     ResampledGrid PrepareResampledGrid(const GridOptions& options,
+                                       GridGenerationControl* control = nullptr) const;
+    ResampledGrid PrepareResampledGrid(std::shared_ptr<const SphericalGridSnapshot> target,
                                        GridGenerationControl* control = nullptr) const;
     void InstallResampledGrid(ResampledGrid result);
     void SetElevations(std::span<const float> elevations);
@@ -184,16 +205,28 @@ public:
     const Layer& GetActiveLayer() const;
     float GetActiveCompositedElevation(std::size_t vertexIndex,
                                       std::span<const float> activePreview = {}) const;
+    std::optional<float> FindActiveCompositedElevation(
+        std::size_t vertexIndex, std::span<const float> activePreview = {},
+        std::span<const std::uint8_t> activeValidityPreview = {}) const;
     void SetActiveLayer(std::string_view name);
     void DeactivateActiveLayer();
     void SetLayerVisible(std::string_view name, bool visible);
     void RenameLayer(std::string_view oldName, std::string newName);
     ElevationLayer& AddElevationLayer(std::string name, std::string colorMap,
                                      std::string selectionColorMap);
+    ElevationLayer& DuplicateLayer(std::string_view name);
+    ElevationLayer& MergeDown(std::string_view name);
+    ElevationLayer& MergeDown();
+    std::vector<ElevationLayerState> GetLayerStates() const;
+    void RestoreLayerStates(std::vector<ElevationLayerState> states,
+                            std::string_view activeName);
     void RemoveLayer(std::string_view name);
     void MoveLayer(std::string_view name, std::size_t newIndex);
 
 private:
+    ResampledGrid PrepareResampledGrid(std::shared_ptr<SphericalGridSnapshot> target,
+                                       GridGenerationControl* control,
+                                       bool resampleSelection) const;
     friend class ProjectFile;
     explicit SphericalGrid(std::nullptr_t) {}
     ProjectMetadata metadata_;

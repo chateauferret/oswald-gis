@@ -554,6 +554,42 @@ void testGaussianBlurBrush() {
     }
     brush.Apply(grid, {0, 0, 1}, varied, settings, 0.0);
     check(varied == expected, "Gaussian blur differs from serial neighbourhood sampling.");
+
+    std::vector<std::uint8_t> validity(varied.size(), 1);
+    for (std::size_t i = 0; i < validity.size(); i += 2) validity[i] = 0;
+    std::vector<float> masked(varied.size(), 123.5F);
+    for (std::size_t i = 0; i < masked.size(); i += 2) masked[i] = 32000.0F;
+    const auto maskedBefore = masked;
+    settings.validity = validity;
+    check(brush.Apply(grid, {0, 0, 1}, masked, settings, 0.0).empty() &&
+          masked == maskedBefore,
+          "Gaussian blur used no-data values or changed invalid vertices.");
+    check(std::abs(SampleGaussian(grid, masked, 1, brush.GetSettings(), validity) - 123.5) < 0.001,
+          "Gaussian sampling did not normalize over valid neighbours.");
+    validity.assign(validity.size(), 0);
+    bool rejected = false;
+    try {
+        SampleGaussian(grid, masked, 1, brush.GetSettings(), validity);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected, "Gaussian sampling accepted a neighbourhood with no data.");
+    settings.validity = validity;
+    settings.writeNoData = true;
+    std::vector<float> selection(masked.size(), 0.0F);
+    selection[0] = 1.0F;
+    selection[1] = 1.0F;
+    SphericalGridSnapshot selected(grid, masked, selection, true);
+    check(brush.Apply(selected, {0, 0, 1}, masked, settings, 0.0).empty() &&
+          masked == maskedBefore,
+          "Gaussian blur created data without valid neighbours.");
+    validity[0] = 1;
+    masked[0] = 100.0F;
+    brush.GetSettings().range = 20020.0;
+    brush.GetSettings().sigma = 10000.0F;
+    const auto created = brush.Apply(selected, {0, 0, 1}, masked, settings, 0.0);
+    check(created.size() == 1 && created[0] == 1 && masked[1] == 100.0F,
+          "Gaussian blur did not create data from valid neighbours.");
 }
 
 void testParallelFor() {

@@ -8,6 +8,7 @@
 #include <glm/glm.hpp>
 
 #include <array>
+#include <tuple>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -45,6 +46,8 @@ public:
     void UpdateElevations(std::span<const GridVertex> vertices);
     void UpdateLayerElevations(const ElevationLayer& layer, std::span<const float> elevations,
                                std::span<const std::size_t> changedIndices = {});
+    void PreviewLayerValidity(const ElevationLayer& layer, std::span<const std::uint8_t> validity);
+    void ClearLayerValidityPreview();
     void UpdateSelection(std::span<const GridVertex> vertices, bool active);
     void SetColorMap(const ColorMap& map);
     void SetSelectionColorMap(const ColorMap& map);
@@ -77,6 +80,8 @@ private:
         GLuint positionBuffer = 0;
         GLuint elevationBuffer = 0;
         GLuint compositeElevationBuffer = 0;
+        GLuint compositeValidityBuffer = 0;
+        GLuint compositeLayerBuffer = 0;
         GLuint densityBuffer = 0;
         GLuint compositeProgram = 0;
         GLuint selectionBuffer = 0;
@@ -85,6 +90,8 @@ private:
         GLuint selectionColorTexture = 0;
         GLuint densityColorTexture = 0;
         std::unordered_map<const ElevationLayer*, GLuint> layerElevationBuffers;
+        std::unordered_map<const ElevationLayer*, GLuint> layerValidityBuffers;
+        std::unordered_map<const ElevationLayer*, std::uint64_t> layerValidityRevisions;
         std::unordered_map<const ColorMap*, GLuint> layerColorTextures;
         std::unordered_map<const ColorMap*, GLuint> layerSelectionColorTextures;
         GLuint globeProgram = 0;
@@ -106,19 +113,26 @@ private:
         GLint equirectangular;
         GLint densityEnabled;
         GLint densityOpacity;
+        GLint layerIndex;
+        GLint layerStack;
     };
     GlobeUniforms globeUniforms_{};
     GlobeUniforms mapUniforms_{};
     GLint compositeCountLocation_ = -1;
     GLint compositeModeLocation_ = -1;
+    GLint compositeOpacityLocation_ = -1;
+    GLint compositeFirstLocation_ = -1;
+    GLint compositeLayerLocation_ = -1;
     bool compositeDirty_ = true;
-    std::vector<std::pair<const ElevationLayer*, LayerBlendMode>> composedLayers_;
+    std::vector<std::tuple<const ElevationLayer*, LayerBlendMode, float>> composedLayers_;
     GLsizei indexCount_ = 0;
     std::size_t vertexCount_ = 0;
     bool hasColorMap_ = false;
     bool hasSelectionColorMap_ = false;
     bool layerVisible_ = true;
     bool layerStackEnabled_ = false;
+    const ElevationLayer* validityPreviewLayer_ = nullptr;
+    bool validityPreviewHasData_ = false;
     std::vector<GlobeRenderLayer> layerStack_;
     bool selectionActive_ = false;
     bool wireframeEnabled_ = false;

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -19,14 +20,17 @@ enum class LayerBlendMode {
     Subtract,
     Multiply,
     Minimum,
-    Maximum
+    Maximum,
+    Custom
 };
 
-float BlendElevations(float lower, float upper, LayerBlendMode mode);
+float BlendElevations(float lower, float upper, LayerBlendMode mode, float opacity = 1.0F);
 
 enum class LayerDataType {
     Float32
 };
+
+struct LayerIdentity {};
 
 class Layer {
 public:
@@ -46,6 +50,8 @@ public:
     LayerType GetType() const { return type_; }
     LayerBlendMode GetBlendMode() const { return blendMode_; }
     void SetBlendMode(LayerBlendMode blendMode);
+    float GetOpacity() const { return opacity_; }
+    void SetOpacity(float opacity);
     std::string_view GetColorMap() const { return colorMap_; }
     void SetColorMap(std::string colorMap);
     std::string_view GetSelectionColorMap() const { return selectionColorMap_; }
@@ -53,14 +59,18 @@ public:
     LayerDataType GetDataType() const { return dataType_; }
     bool IsVisible() const { return visible_; }
     void SetVisible(bool visible) { visible_ = visible; }
+    const std::shared_ptr<const LayerIdentity>& GetIdentity() const { return identity_; }
 
     virtual std::size_t GetValueCount() const = 0;
 
 private:
+    friend class SphericalGrid;
+    std::shared_ptr<const LayerIdentity> identity_ = std::make_shared<LayerIdentity>();
     std::string name_;
     std::string description_;
     LayerType type_;
     LayerBlendMode blendMode_;
+    float opacity_ = 1.0F;
     std::string colorMap_;
     std::string selectionColorMap_;
     LayerDataType dataType_;
@@ -73,8 +83,14 @@ public:
                 std::vector<float> values = {});
 
     std::span<const float> GetValues() const { return values_; }
+    std::span<const std::uint8_t> GetValidity() const { return validity_; }
+    bool HasData(std::size_t index) const;
+    bool HasAnyData() const { return validCount_ != 0; }
+    bool HasAllData() const { return validCount_ == validity_.size(); }
+    void SetValidity(std::span<const std::uint8_t> validity);
     std::size_t GetValueCount() const override { return values_.size(); }
     std::uint64_t GetValuesRevision() const { return valuesRevision_; }
+    std::uint64_t GetValidityRevision() const { return validityRevision_; }
 
 protected:
     void SetValues(std::span<const float> values);
@@ -82,7 +98,10 @@ protected:
 private:
     friend class SphericalGrid;
     std::vector<float> values_;
+    std::vector<std::uint8_t> validity_;
+    std::size_t validCount_ = 0;
     std::uint64_t valuesRevision_ = 0;
+    std::uint64_t validityRevision_ = 0;
 };
 
 class ElevationLayer final : public RasterLayer {

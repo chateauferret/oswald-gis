@@ -49,7 +49,8 @@ public:
     float Weight(double u, double v) const;
     float Value(double u, double v) const;
     std::vector<std::size_t> Apply(const SphericalGridSnapshot& grid,
-                                   std::vector<float>& elevations) const;
+                                   std::vector<float>& elevations,
+                                   std::span<const std::uint8_t> validity = {}) const;
 
 private:
     const StampRaster& image_;

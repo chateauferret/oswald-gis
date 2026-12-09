@@ -1115,6 +1115,50 @@ void testParallelFilterDeterminism() {
     }
 }
 
+void testMaskedFilters() {
+    SphericalGrid model({1000, 0.0, 131});
+    const auto snapshot = model.GetSnapshot();
+    const auto count = snapshot->GetVertices().size();
+    std::vector<std::uint8_t> validity(count);
+    std::vector<float> first(count), second(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        validity[i] = i % 4 != 0;
+        first[i] = validity[i] ? 1000.0F + static_cast<float>((i * 193) % 4000) : -32000.0F;
+        second[i] = validity[i] ? first[i] : 32000.0F;
+    }
+    FillFilter fill;
+    fill.SetSettings({FillOperation::Raise, 10.0F});
+    FillBasinsFilter basins;
+    InciseFlowFilter incise;
+    PrecipitonFilter precipiton;
+    ThermalWeatheringFilter thermal;
+    GlacialErosionFilter glacial;
+    auto glacialSettings = glacial.GetSettings();
+    glacialSettings.initialIceThickness = 100.0;
+    glacial.SetSettings(glacialSettings);
+    CratonicGroovingFilter grooving;
+    CratonicScourFilter scour;
+    const std::array<const Filter*, 8> filters{
+        &fill, &basins, &incise, &precipiton, &thermal, &glacial, &grooving, &scour};
+    for (const auto* filter : filters) {
+        const auto a = filter->Apply(*snapshot, first, validity);
+        const auto b = filter->Apply(*snapshot, second, validity);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (validity[i]) {
+                check(a[i] == b[i], "No-data placeholder affected a valid filter result.");
+            } else {
+                check(a[i] == first[i] && b[i] == second[i],
+                      "Filter changed a no-data vertex.");
+            }
+        }
+        const std::vector<std::uint8_t> empty(count, 0);
+        check(filter->Apply(*snapshot, first, empty) == first,
+              "Filter changed a layer with no valid points.");
+        expectInvalid([&] { filter->Apply(*snapshot, first, std::span(validity).first(1)); },
+                      "Filter accepted a mask with the wrong length.");
+    }
+}
+
 }
 
 int main() {
@@ -1133,6 +1177,7 @@ int main() {
         testCratonicGrooving();
         testCratonicScourAndPlanation();
         testParallelFilterDeterminism();
+        testMaskedFilters();
         testAbsoluteMagnitudeNoise();
         std::cout << "Filter tests passed.\n";
         return 0;

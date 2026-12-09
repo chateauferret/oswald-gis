@@ -71,10 +71,16 @@ float RasterStamp::Value(double u, double v) const {
 }
 
 std::vector<std::size_t> RasterStamp::Apply(const SphericalGridSnapshot& grid,
-                                            std::vector<float>& elevations) const {
+                                            std::vector<float>& elevations,
+                                            std::span<const std::uint8_t> validity) const {
     const auto& vertices = grid.GetVertices();
     if (elevations.size() != vertices.size()) {
         throw std::invalid_argument("Stamp elevation count must match the grid.");
+    }
+    if (!validity.empty() &&
+        (validity.size() != elevations.size() ||
+         std::any_of(validity.begin(), validity.end(), [](auto value) { return value > 1; }))) {
+        throw std::invalid_argument("Stamp validity must contain one boolean per vertex.");
     }
     std::vector<std::pair<std::size_t, float>> updates;
     const double low = std::min(settings_.rangeBetween, settings_.rangeAnd);
@@ -100,7 +106,8 @@ std::vector<std::size_t> RasterStamp::Apply(const SphericalGridSnapshot& grid,
         const double selection = grid.HasSelection() ? vertices[i].selectionWeight : 1.0;
         const double weight = Weight(uv->x, uv->y) * selection;
         if (weight <= 0.0) continue;
-        const double current = elevations[i];
+        const bool missing = !validity.empty() && !validity[i];
+        const double current = missing ? 0.0 : elevations[i];
         if (!std::isfinite(current) || std::abs(current) > 32767.0) {
             throw std::invalid_argument("Stamp input elevations must be finite and in range.");
         }
@@ -116,7 +123,7 @@ std::vector<std::size_t> RasterStamp::Apply(const SphericalGridSnapshot& grid,
         target = std::clamp(target, -32767.0, 32767.0);
         const float result = static_cast<float>(std::clamp(
             current + weight * (target - current), -32767.0, 32767.0));
-        if (result != elevations[i]) updates.emplace_back(i, result);
+        if (result != elevations[i] || missing) updates.emplace_back(i, result);
     }
     std::vector<std::size_t> changed;
     changed.reserve(updates.size());

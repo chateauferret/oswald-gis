@@ -4,6 +4,13 @@
 #include <cmath>
 #include <limits>
 
+namespace {
+class EmptyGaussianNeighbourhood final : public ScriptError {
+public:
+    EmptyGaussianNeighbourhood() : ScriptError("Gaussian neighbourhood has no data.") {}
+};
+}
+
 void ScriptParameter::ValidateValue(const ScriptParameterValue& value) const {
     if (type == Type::Choice) {
         const auto* text = std::get_if<std::string>(&value);
@@ -64,9 +71,11 @@ ScriptedBrushTool::Inputs ScriptedBrushTool::DefineInputs(
         if (!std::isfinite(a[1]) || a[1] <= 0.0 || a[1] > std::numeric_limits<float>::max()) {
             throw ScriptError("gaussian() sigma must be a positive finite float.");
         }
-        return SampleGaussian(*context->grid, *context->elevations, context->index,
+        const auto value = TrySampleGaussian(*context->grid, *context->elevations, context->index,
             {a[2] == 0.0 ? BrushDistanceUnit::Kilometres : BrushDistanceUnit::Miles,
-             a[0], static_cast<float>(a[1])});
+             a[0], static_cast<float>(a[1])}, context->validity);
+        if (!value) throw EmptyGaussianNeighbourhood();
+        return *value;
     });
     return {&engine.DefineVariable("x"), &engine.DefineVariable("y"),
             &engine.DefineVariable("z"), &engine.DefineVariable("lat"),
@@ -184,6 +193,7 @@ std::vector<std::size_t> ScriptedBrushTool::Apply(
     }
     context_->grid = &grid;
     context_->elevations = &elevations;
+    context_->validity = settings.validity;
     struct ResetContext {
         EvaluationContext& context;
         ~ResetContext() { context = {}; }
@@ -191,7 +201,7 @@ std::vector<std::size_t> ScriptedBrushTool::Apply(
     const auto common = parameters.application == BrushApplication::Noise ?
         static_cast<const NoiseSettings&>(parameters) : NoiseSettings{};
     return ApplyNoiseSampler(grid, center, elevations, settings, elapsedSeconds, common,
-        [&](const NoiseSample& sample) {
+        [&](const NoiseSample& sample) -> std::optional<double> {
             context_->index = sample.index;
             *inputs_.x = sample.position.x;
             *inputs_.y = sample.position.y;
@@ -216,7 +226,14 @@ std::vector<std::size_t> ScriptedBrushTool::Apply(
                         std::get<std::string>(parameterValues_[i]);
                 }
             }
-            const double value = script_->Evaluate();
+            double value;
+            try {
+                value = script_->Evaluate();
+            } catch (const EmptyGaussianNeighbourhood&) {
+                if (settings.writeNoData && !settings.validity.empty() &&
+                    !settings.validity[sample.index]) return std::nullopt;
+                throw;
+            }
             if (!std::isfinite(value)) {
                 throw ScriptError("The brush script returned a non-finite value.");
             }

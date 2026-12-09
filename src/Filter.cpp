@@ -66,10 +66,16 @@ bool validOperation(FillOperation operation) {
 }
 
 void validateFilterElevations(const SphericalGridSnapshot& grid,
-                               std::span<const float> elevations, std::string_view name) {
+                               std::span<const float> elevations, std::string_view name,
+                               std::span<const std::uint8_t> validity) {
     if (elevations.size() != grid.GetVertices().size()) {
         throw std::invalid_argument(std::string(name) +
             " elevation count must match the grid vertex count.");
+    }
+    if (!validity.empty() &&
+        (validity.size() != elevations.size() ||
+         std::any_of(validity.begin(), validity.end(), [](auto value) { return value > 1; }))) {
+        throw std::invalid_argument(std::string(name) + " validity must contain one boolean per vertex.");
     }
     for (const float elevation : elevations) {
         if (!std::isfinite(elevation) || elevation < minimumElevation ||
@@ -80,19 +86,55 @@ void validateFilterElevations(const SphericalGridSnapshot& grid,
     }
 }
 
+bool hasData(std::span<const std::uint8_t> validity, std::size_t index) {
+    return validity.empty() || validity[index] != 0;
+}
+
 std::vector<bool> erosionSinks(const SphericalGridSnapshot& grid,
-                              std::span<const float> elevations) {
+                              std::span<const float> elevations,
+                              std::span<const std::uint8_t> validity) {
     std::vector<bool> sinks(elevations.size(), false);
-    bool hasSink = false;
     for (std::size_t i = 0; i < elevations.size(); ++i) {
+        if (!hasData(validity, i)) {
+            sinks[i] = true;
+            continue;
+        }
         sinks[i] = elevations[i] <= 0.0F ||
             (grid.HasSelection() && grid.GetVertices()[i].selectionWeight == 0.0F);
-        hasSink |= sinks[i];
     }
-    if (!hasSink && !elevations.empty()) {
-        const float minimum = *std::min_element(elevations.begin(), elevations.end());
-        for (std::size_t i = 0; i < elevations.size(); ++i) {
-            sinks[i] = elevations[i] == minimum;
+    if (validity.empty() || std::all_of(validity.begin(), validity.end(),
+                                         [](auto value) { return value != 0; })) {
+        if (std::none_of(sinks.begin(), sinks.end(), [](bool sink) { return sink; }) &&
+            !elevations.empty()) {
+            const auto minimum = *std::min_element(elevations.begin(), elevations.end());
+            for (std::size_t i = 0; i < elevations.size(); ++i) sinks[i] = elevations[i] == minimum;
+        }
+        return sinks;
+    }
+    const IncidentEdges incident(grid);
+    const auto& edges = grid.GetHalfEdges();
+    std::vector<bool> visited(elevations.size(), false);
+    for (std::size_t start = 0; start < elevations.size(); ++start) {
+        if (visited[start] || !hasData(validity, start)) continue;
+        std::vector<std::size_t> component{start};
+        visited[start] = true;
+        bool hasSink = false;
+        float minimum = maximumElevation;
+        for (std::size_t cursor = 0; cursor < component.size(); ++cursor) {
+            const auto i = component[cursor];
+            hasSink |= sinks[i];
+            minimum = std::min(minimum, elevations[i]);
+            for (const auto edge : incident[i]) {
+                const auto neighbor = static_cast<std::size_t>(
+                    edges[static_cast<std::size_t>(edges[edge].nextEdge)].originVertex);
+                if (hasData(validity, neighbor) && !visited[neighbor]) {
+                    visited[neighbor] = true;
+                    component.push_back(neighbor);
+                }
+            }
+        }
+        if (!hasSink) {
+            for (const auto i : component) sinks[i] = elevations[i] == minimum;
         }
     }
     return sinks;
@@ -194,7 +236,8 @@ void FillFilter::SetSettings(const FillFilterSettings& settings) {
 }
 
 std::vector<float> FillFilter::Apply(const SphericalGridSnapshot& grid,
-                                    std::span<const float> elevations) const {
+                                    std::span<const float> elevations,
+    std::span<const std::uint8_t> validity) const {
     if (!validOperation(settings_.operation)) {
         throw std::invalid_argument("Fill filter operation is invalid.");
     }
@@ -203,9 +246,7 @@ std::vector<float> FillFilter::Apply(const SphericalGridSnapshot& grid,
         throw std::invalid_argument("Fill filter value must be finite and in the range [-32767, 32767].");
     }
     const auto& vertices = grid.GetVertices();
-    if (elevations.size() != vertices.size()) {
-        throw std::invalid_argument("Fill filter elevation count must match the grid vertex count.");
-    }
+    validateFilterElevations(grid, elevations, "Fill filter", validity);
 
     std::vector<float> result;
     result.reserve(elevations.size());
@@ -213,6 +254,10 @@ std::vector<float> FillFilter::Apply(const SphericalGridSnapshot& grid,
         const float current = elevations[i];
         if (!std::isfinite(current) || current < minimumElevation || current > maximumElevation) {
             throw std::invalid_argument("Fill filter input elevations must be finite and in the range [-32767, 32767].");
+        }
+        if (!hasData(validity, i)) {
+            result.push_back(current);
+            continue;
         }
         float target = current;
         switch (settings_.operation) {
@@ -241,12 +286,13 @@ std::vector<float> FillFilter::Apply(const SphericalGridSnapshot& grid,
 }
 
 std::vector<float> FillBasinsFilter::Apply(const SphericalGridSnapshot& grid,
-                                          std::span<const float> elevations) const {
+                                          std::span<const float> elevations,
+    std::span<const std::uint8_t> validity) const {
     const auto& vertices = grid.GetVertices();
-    validateFilterElevations(grid, elevations, "Fill basins");
+    validateFilterElevations(grid, elevations, "Fill basins", validity);
 
     std::vector<float> result(elevations.begin(), elevations.end());
-    auto resolved = erosionSinks(grid, elevations);
+    auto resolved = erosionSinks(grid, elevations, validity);
     using QueueEntry = std::pair<float, std::size_t>;
     std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> queue;
     const auto seed = [&](std::size_t index) {
@@ -254,7 +300,7 @@ std::vector<float> FillBasinsFilter::Apply(const SphericalGridSnapshot& grid,
         queue.emplace(result[index], index);
     };
     for (std::size_t i = 0; i < vertices.size(); ++i) {
-        if (resolved[i]) {
+        if (resolved[i] && hasData(validity, i)) {
             seed(i);
         }
     }
@@ -273,7 +319,7 @@ std::vector<float> FillBasinsFilter::Apply(const SphericalGridSnapshot& grid,
             const auto& edge = edges[static_cast<std::size_t>(edgeIndex)];
             const auto neighbor = static_cast<std::size_t>(
                 edges[static_cast<std::size_t>(edge.nextEdge)].originVertex);
-            if (!resolved[neighbor]) {
+            if (hasData(validity, neighbor) && !resolved[neighbor]) {
                 if (result[neighbor] <= height) {
                     // At high elevations epsilon can round away in Float32.
                     result[neighbor] = std::max(height + 1.0e-4F,
@@ -304,8 +350,9 @@ void AbsoluteMagnitudeNoiseFilter::SetAmplitudeFeet(float amplitude) {
 }
 
 std::vector<float> AbsoluteMagnitudeNoiseFilter::Apply(
-    const SphericalGridSnapshot& grid, std::span<const float> elevations) const {
-    validateFilterElevations(grid, elevations, "Absolute Magnitude Noise");
+    const SphericalGridSnapshot& grid, std::span<const float> elevations,
+    std::span<const std::uint8_t> validity) const {
+    validateFilterElevations(grid, elevations, "Absolute Magnitude Noise", validity);
     std::vector<float> result(elevations.begin(), elevations.end());
     if (amplitudeFeet_ == 0.0F) {
         return result;
@@ -315,6 +362,7 @@ std::vector<float> AbsoluteMagnitudeNoiseFilter::Apply(
     const double amplitudeMetres = static_cast<double>(amplitudeFeet_) * 0.3048;
     std::uniform_real_distribution<double> noise(-amplitudeMetres, amplitudeMetres);
     for (std::size_t i = 0; i < elevations.size(); ++i) {
+        if (!hasData(validity, i)) continue;
         const double weight = grid.HasSelection() ? grid.GetVertices()[i].selectionWeight : 1.0;
         if (weight == 0.0) {
             continue;
@@ -331,15 +379,16 @@ void InciseFlowFilter::SetSettings(const InciseFlowSettings& settings) {
 }
 
 std::vector<float> InciseFlowFilter::Apply(const SphericalGridSnapshot& grid,
-                                          std::span<const float> elevations) const {
+                                          std::span<const float> elevations,
+    std::span<const std::uint8_t> validity) const {
     validateInciseFlowSettings(settings_);
-    validateFilterElevations(grid, elevations, "Incise flow");
+    validateFilterElevations(grid, elevations, "Incise flow", validity);
     std::vector<float> result(elevations.begin(), elevations.end());
     if (settings_.incisionRate == 0.0 || settings_.precipitation == 0.0) {
         return result;
     }
     const auto& vertices = grid.GetVertices();
-    const auto sinks = erosionSinks(grid, elevations);
+    const auto sinks = erosionSinks(grid, elevations, validity);
     const auto& edges = grid.GetHalfEdges();
     const std::size_t noReceiver = vertices.size();
     std::vector<std::size_t> receivers(vertices.size(), noReceiver);
@@ -351,7 +400,8 @@ std::vector<float> InciseFlowFilter::Apply(const SphericalGridSnapshot& grid,
             const auto source = static_cast<std::size_t>(edge.originVertex);
             const auto target = static_cast<std::size_t>(
                 edges[static_cast<std::size_t>(edge.nextEdge)].originVertex);
-            if (sinks[source] || elevations[source] <= elevations[target]) {
+            if (sinks[source] || !hasData(validity, target) ||
+                elevations[source] <= elevations[target]) {
                 continue;
             }
             const auto from = glm::normalize(glm::dvec3(vertices[source].position));
@@ -412,16 +462,17 @@ void PrecipitonFilter::SetSettings(const PrecipitonSettings& settings) {
 }
 
 std::vector<float> PrecipitonFilter::Apply(const SphericalGridSnapshot& grid,
-                                           std::span<const float> elevations) const {
+                                           std::span<const float> elevations,
+    std::span<const std::uint8_t> validity) const {
     validatePrecipitonSettings(settings_);
-    validateFilterElevations(grid, elevations, "Precipiton diffusion");
+    validateFilterElevations(grid, elevations, "Precipiton diffusion", validity);
     std::vector<float> result(elevations.begin(), elevations.end());
     if (settings_.diffusionCoefficient == 0.0 || elevations.empty()) {
         return result;
     }
 
     const auto& vertices = grid.GetVertices();
-    const auto sinks = erosionSinks(grid, elevations);
+    const auto sinks = erosionSinks(grid, elevations, validity);
     std::vector<double> laplacian(elevations.size(), 0.0);
     const auto& edges = grid.GetHalfEdges();
     const IncidentEdges incident(grid);
@@ -434,6 +485,7 @@ std::vector<float> PrecipitonFilter::Apply(const SphericalGridSnapshot& grid,
             }
             const auto target = static_cast<std::size_t>(
                 edges[static_cast<std::size_t>(edge.nextEdge)].originVertex);
+            if (!hasData(validity, target)) continue;
             const auto from = glm::normalize(glm::dvec3(vertices[source].position));
             const auto to = glm::normalize(glm::dvec3(vertices[target].position));
             const double distance = grid.GetOptions().planetRadius *
@@ -479,9 +531,10 @@ void ThermalWeatheringFilter::SetSettings(const ThermalWeatheringSettings& setti
 }
 
 std::vector<float> ThermalWeatheringFilter::Apply(
-    const SphericalGridSnapshot& grid, std::span<const float> elevations) const {
+    const SphericalGridSnapshot& grid, std::span<const float> elevations,
+    std::span<const std::uint8_t> validity) const {
     validateThermalWeatheringSettings(settings_);
-    validateFilterElevations(grid, elevations, "Thermal weathering");
+    validateFilterElevations(grid, elevations, "Thermal weathering", validity);
     std::vector<float> result(elevations.begin(), elevations.end());
     if (elevations.empty()) {
         return result;
@@ -495,7 +548,7 @@ std::vector<float> ThermalWeatheringFilter::Apply(
             "Thermal weathering repose slope exceeds the supported numeric range.");
     }
     const auto& vertices = grid.GetVertices();
-    const auto sinks = erosionSinks(grid, elevations);
+    const auto sinks = erosionSinks(grid, elevations, validity);
     std::vector<double> displacement(elevations.size(), 0.0);
     const auto& edges = grid.GetHalfEdges();
     const IncidentEdges incident(grid, true);
@@ -564,9 +617,10 @@ void GlacialErosionFilter::SetSettings(const GlacialErosionSettings& settings) {
 }
 
 std::vector<float> GlacialErosionFilter::Apply(
-    const SphericalGridSnapshot& grid, std::span<const float> elevations) const {
+    const SphericalGridSnapshot& grid, std::span<const float> elevations,
+    std::span<const std::uint8_t> validity) const {
     validateGlacialErosionSettings(settings_);
-    validateFilterElevations(grid, elevations, "Glacial erosion");
+    validateFilterElevations(grid, elevations, "Glacial erosion", validity);
     std::vector<float> result(elevations.begin(), elevations.end());
     if (elevations.empty()) {
         return result;
@@ -576,7 +630,7 @@ std::vector<float> GlacialErosionFilter::Apply(
     constexpr double mantleDensity = 3300.0;
     constexpr double metresToDegrees = 180.0 / 3.14159265358979323846;
     const auto& vertices = grid.GetVertices();
-    const auto sinks = erosionSinks(grid, elevations);
+    const auto sinks = erosionSinks(grid, elevations, validity);
     const std::size_t count = vertices.size();
 
     struct Neighbor {
@@ -588,11 +642,13 @@ std::vector<float> GlacialErosionFilter::Apply(
     const auto& edges = grid.GetHalfEdges();
     const IncidentEdges incident(grid);
     parallelFor(count, 1024, [&](std::size_t vertex) {
+        if (!hasData(validity, vertex)) return;
         for (const auto edgeIndex : incident[vertex]) {
             const auto& edge = edges[edgeIndex];
             const auto source = static_cast<std::size_t>(edge.originVertex);
             const auto target = static_cast<std::size_t>(
                 edges[static_cast<std::size_t>(edge.nextEdge)].originVertex);
+            if (!hasData(validity, target)) continue;
             const auto from = glm::normalize(glm::dvec3(vertices[source].position));
             const auto to = glm::normalize(glm::dvec3(vertices[target].position));
             const double distance = grid.GetOptions().planetRadius *
@@ -612,6 +668,7 @@ std::vector<float> GlacialErosionFilter::Apply(
 
     std::vector<double> iceThickness(count, settings_.initialIceThickness);
     parallelFor(count, 1024, [&](std::size_t i) {
+        if (!hasData(validity, i)) return;
         const auto position = glm::normalize(glm::dvec3(vertices[i].position));
         const double latitude = std::asin(std::clamp(position.z, -1.0, 1.0)) * metresToDegrees;
         const double ela = settings_.equilibriumLineAltitude -
@@ -630,6 +687,7 @@ std::vector<float> GlacialErosionFilter::Apply(
 
     std::vector<double> surface(count);
     parallelFor(count, 1024, [&](std::size_t i) {
+        if (!hasData(validity, i)) return;
         surface[i] = static_cast<double>(elevations[i]) + iceThickness[i];
         if (!std::isfinite(surface[i])) {
             throw std::overflow_error("Glacial ice surface exceeds the supported numeric range.");
@@ -767,9 +825,10 @@ void CratonicGroovingFilter::SetSettings(const CratonicGroovingSettings& setting
 }
 
 std::vector<float> CratonicGroovingFilter::Apply(
-    const SphericalGridSnapshot& grid, std::span<const float> elevations) const {
+    const SphericalGridSnapshot& grid, std::span<const float> elevations,
+    std::span<const std::uint8_t> validity) const {
     validateCratonicGroovingSettings(settings_);
-    validateFilterElevations(grid, elevations, "Cratonic directional grooving");
+    validateFilterElevations(grid, elevations, "Cratonic directional grooving", validity);
     std::vector<float> result(elevations.begin(), elevations.end());
     if (elevations.empty() || settings_.grooveCoefficient == 0.0 ||
         settings_.erodibility == 0.0) {
@@ -777,18 +836,20 @@ std::vector<float> CratonicGroovingFilter::Apply(
     }
 
     const auto& vertices = grid.GetVertices();
-    const auto sinks = erosionSinks(grid, elevations);
+    const auto sinks = erosionSinks(grid, elevations, validity);
     const auto flowDirection = glm::normalize(settings_.iceFlowDirection);
     std::vector<double> parallelDistanceSum(vertices.size(), 0.0);
     std::vector<std::size_t> neighborCounts(vertices.size(), 0);
     const auto& edges = grid.GetHalfEdges();
     const IncidentEdges incident(grid);
     parallelFor(vertices.size(), 1024, [&](std::size_t vertex) {
+        if (!hasData(validity, vertex)) return;
         for (const auto edgeIndex : incident[vertex]) {
             const auto& edge = edges[edgeIndex];
             const auto source = static_cast<std::size_t>(edge.originVertex);
             const auto target = static_cast<std::size_t>(
                 edges[static_cast<std::size_t>(edge.nextEdge)].originVertex);
+            if (!hasData(validity, target)) continue;
             const auto from = glm::normalize(glm::dvec3(vertices[source].position));
             const auto to = glm::normalize(glm::dvec3(vertices[target].position));
             const double dot = std::clamp(glm::dot(from, to), -1.0, 1.0);
@@ -842,16 +903,17 @@ void CratonicScourFilter::SetSettings(const CratonicScourSettings& settings) {
 }
 
 std::vector<float> CratonicScourFilter::Apply(
-    const SphericalGridSnapshot& grid, std::span<const float> elevations) const {
+    const SphericalGridSnapshot& grid, std::span<const float> elevations,
+    std::span<const std::uint8_t> validity) const {
     validateCratonicScourSettings(settings_);
-    validateFilterElevations(grid, elevations, "Cratonic scour and planation");
+    validateFilterElevations(grid, elevations, "Cratonic scour and planation", validity);
     std::vector<float> result(elevations.begin(), elevations.end());
     if (elevations.empty()) {
         return result;
     }
 
     const auto& vertices = grid.GetVertices();
-    const auto sinks = erosionSinks(grid, elevations);
+    const auto sinks = erosionSinks(grid, elevations, validity);
     const auto flowDirection = glm::normalize(settings_.iceFlowDirection);
     std::vector<double> laplacian(vertices.size(), 0.0);
     std::vector<glm::dvec3> gradient(vertices.size(), glm::dvec3(0.0));
@@ -859,11 +921,13 @@ std::vector<float> CratonicScourFilter::Apply(
     const auto& edges = grid.GetHalfEdges();
     const IncidentEdges incident(grid);
     parallelFor(vertices.size(), 1024, [&](std::size_t vertex) {
+        if (!hasData(validity, vertex)) return;
         for (const auto edgeIndex : incident[vertex]) {
             const auto& edge = edges[edgeIndex];
             const auto source = static_cast<std::size_t>(edge.originVertex);
             const auto target = static_cast<std::size_t>(
                 edges[static_cast<std::size_t>(edge.nextEdge)].originVertex);
+            if (!hasData(validity, target)) continue;
             const auto from = glm::normalize(glm::dvec3(vertices[source].position));
             const auto to = glm::normalize(glm::dvec3(vertices[target].position));
             const double dot = std::clamp(glm::dot(from, to), -1.0, 1.0);

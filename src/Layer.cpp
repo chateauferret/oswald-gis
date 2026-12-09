@@ -19,6 +19,7 @@ bool validBlendMode(LayerBlendMode blendMode) {
     case LayerBlendMode::Multiply:
     case LayerBlendMode::Minimum:
     case LayerBlendMode::Maximum:
+    case LayerBlendMode::Custom:
         return true;
     }
     return false;
@@ -48,13 +49,15 @@ void validateElevationValues(std::span<const float> elevations) {
 
 }
 
-float BlendElevations(float lower, float upper, LayerBlendMode mode) {
-    if (!std::isfinite(lower) || !std::isfinite(upper)) {
-        throw std::invalid_argument("Blended elevations must be finite.");
+float BlendElevations(float lower, float upper, LayerBlendMode mode, float opacity) {
+    if (!std::isfinite(lower) || !std::isfinite(upper) ||
+        !std::isfinite(opacity) || opacity < 0.0F || opacity > 1.0F) {
+        throw std::invalid_argument("Blended elevations and opacity must be finite and valid.");
     }
     float result = upper;
     switch (mode) {
     case LayerBlendMode::Overlay: break;
+    case LayerBlendMode::Custom: break;
     case LayerBlendMode::Add: result = lower + upper; break;
     case LayerBlendMode::Subtract: result = lower - upper; break;
     case LayerBlendMode::Multiply: result = lower * upper; break;
@@ -62,7 +65,8 @@ float BlendElevations(float lower, float upper, LayerBlendMode mode) {
     case LayerBlendMode::Maximum: result = std::max(lower, upper); break;
     default: throw std::invalid_argument("Layer blend mode is invalid.");
     }
-    return std::clamp(result, -32767.0F, 32767.0F);
+    return std::clamp(std::lerp(lower, std::clamp(result, -32767.0F, 32767.0F),
+                                opacity), -32767.0F, 32767.0F);
 }
 
 Layer::Layer(std::string name, std::string description, LayerType type,
@@ -101,6 +105,13 @@ void Layer::SetBlendMode(LayerBlendMode blendMode) {
     blendMode_ = blendMode;
 }
 
+void Layer::SetOpacity(float opacity) {
+    if (!std::isfinite(opacity) || opacity < 0.0F || opacity > 1.0F) {
+        throw std::invalid_argument("Layer opacity must be finite and in [0, 1].");
+    }
+    opacity_ = opacity;
+}
+
 void Layer::SetColorMap(std::string colorMap) {
     if (colorMap.empty()) {
         throw std::invalid_argument("Layer colour maps must not be empty.");
@@ -121,11 +132,33 @@ RasterLayer::RasterLayer(std::string name, std::string description, std::string 
             LayerBlendMode::Overlay, std::move(colorMap), LayerDataType::Float32),
       values_(std::move(values)) {
     validateValues(values_);
+    validity_.assign(values_.size(), 1);
+    validCount_ = validity_.size();
+}
+
+bool RasterLayer::HasData(std::size_t index) const {
+    return validity_.at(index) != 0;
+}
+
+void RasterLayer::SetValidity(std::span<const std::uint8_t> validity) {
+    if (validity.size() != values_.size() ||
+        std::any_of(validity.begin(), validity.end(), [](auto value) { return value > 1; })) {
+        throw std::invalid_argument("Layer validity must contain one boolean per value.");
+    }
+    validity_.assign(validity.begin(), validity.end());
+    validCount_ = static_cast<std::size_t>(std::count(validity_.begin(), validity_.end(), 1));
+    ++valuesRevision_;
+    ++validityRevision_;
 }
 
 void RasterLayer::SetValues(std::span<const float> values) {
     validateValues(values);
     values_.assign(values.begin(), values.end());
+    if (validity_.size() != values_.size()) {
+        validity_.assign(values_.size(), 1);
+        validCount_ = validity_.size();
+        ++validityRevision_;
+    }
     ++valuesRevision_;
 }
 

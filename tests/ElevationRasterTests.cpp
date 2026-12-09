@@ -1,5 +1,6 @@
 #include "ElevationRaster.hpp"
 #include "ColorMap.hpp"
+#include "StampRaster.hpp"
 #include <tiffio.h>
 #include <stb_image.h>
 
@@ -225,6 +226,7 @@ void testExport() {
     auto& offset = grid.AddElevationLayer("Offset", "default.map", "grayscale.map");
     offset.SetBlendMode(LayerBlendMode::Add);
     grid.SetElevations(std::vector<float>(values.size(), 1000));
+    offset.SetValidity(std::vector<std::uint8_t>(values.size(), 1));
     grid.AddElevationLayer("Excluded upper layer", "default.map", "grayscale.map");
     grid.SetElevations(std::vector<float>(values.size(), -32767));
     grid.SetActiveLayer("Offset");
@@ -410,6 +412,7 @@ void testImageExport() {
     auto& offset = grid.AddElevationLayer("Offset", "image.map", "selection.map");
     offset.SetBlendMode(LayerBlendMode::Add);
     grid.SetElevations(std::vector<float>(weights.size(), 1000.0F));
+    offset.SetValidity(std::vector<std::uint8_t>(weights.size(), 1));
     grid.AddElevationLayer("Excluded", "image.map", "selection.map");
     grid.SetElevations(std::vector<float>(weights.size(), 32767.0F));
     grid.SetActiveLayer("Offset");
@@ -486,6 +489,272 @@ void testImageExport() {
     expectFailure([&] { ElevationRaster::ExportImage(plain, grid, map); });
 }
 
+void testNoDataExportAndImport() {
+    TemporaryDirectory temporary;
+    SphericalGrid grid({1000, 0.0, 42});
+    const auto snapshot = grid.GetSnapshot();
+    std::vector<std::uint8_t> validity(snapshot->GetVertices().size());
+    for (std::size_t i = 0; i < validity.size(); ++i) {
+        validity[i] = snapshot->GetVertices()[i].position.x >= 0.0F ? 1 : 0;
+    }
+    grid.GetElevationLayer().SetValidity(validity);
+    constexpr int width = 64;
+    constexpr int height = 32;
+    const auto png = temporary.path / "mask.png";
+    ElevationRaster::Export(png, grid, width, height);
+    int w = 0, h = 0, channels = 0;
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> image(
+        stbi_load(png.string().c_str(), &w, &h, &channels, 4), stbi_image_free);
+    check(image && w == width && h == height && channels == 2,
+          "No-data PNG must have a grayscale alpha channel.");
+    std::size_t opaque = 0, transparent = 0;
+    for (int i = 0; i < width * height; ++i) {
+        if (image.get()[i * 4 + 3] == 0) ++transparent;
+        if (image.get()[i * 4 + 3] == 255) ++opaque;
+    }
+    check(opaque > 0 && transparent > 0, "PNG did not preserve the no-data mask.");
+    const auto imported = ElevationRaster::Load(png);
+    const auto importedValidity = imported.SampleValidity(*snapshot);
+    check(std::find(importedValidity.begin(), importedValidity.end(), 0) != importedValidity.end() &&
+          std::find(importedValidity.begin(), importedValidity.end(), 1) != importedValidity.end(),
+          "PNG import did not recover validity.");
+    const auto tiff = temporary.path / "mask.tif";
+    ElevationRaster::Export(tiff, grid, width, height, ElevationRaster::TiffSampleType::Elevation32);
+    const auto tiffRaster = ElevationRaster::Load(tiff);
+    const auto tiffValidity = tiffRaster.SampleValidity(*snapshot);
+    check(std::find(tiffValidity.begin(), tiffValidity.end(), 0) != tiffValidity.end() &&
+          std::find(tiffValidity.begin(), tiffValidity.end(), 1) != tiffValidity.end(),
+          "Numeric TIFF import did not recover no-data values.");
+    const auto bmp = temporary.path / "mask.bmp";
+    ElevationRaster::Export(bmp, grid, width, height);
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> bmpImage(
+        stbi_load(bmp.string().c_str(), &w, &h, &channels, 4), stbi_image_free);
+    check(bmpImage && channels == 4, "No-data BMP must have an alpha channel.");
+    opaque = transparent = 0;
+    for (int i = 0; i < width * height; ++i) {
+        if (bmpImage.get()[i * 4 + 3] == 0) ++transparent;
+        if (bmpImage.get()[i * 4 + 3] == 255) ++opaque;
+    }
+    check(opaque > 0 && transparent > 0, "BMP did not preserve the no-data mask.");
+}
+
+void testLayerExport() {
+    TemporaryDirectory temporary;
+    SphericalGrid grid({1000, 0.0, 42});
+    const auto snapshot = grid.GetSnapshot();
+    const auto count = snapshot->GetVertices().size();
+    grid.SetElevations(std::vector<float>(count, 30000.0F));
+    auto& layer = grid.AddElevationLayer("Layer", "default.map", "grayscale.map");
+    layer.SetBlendMode(LayerBlendMode::Add);
+    layer.SetOpacity(0.0F);
+    std::vector<float> values(count);
+    std::vector<std::uint8_t> mask(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto position = snapshot->GetVertices()[i].position;
+        values[i] = position.z > 0 ? 10000.0F : -10000.0F;
+        mask[i] = position.y > 0;
+    }
+    grid.SetElevations(values);
+    layer.SetValidity(mask);
+    auto& above = grid.AddElevationLayer("Above", "default.map", "grayscale.map");
+    grid.SetElevations(std::vector<float>(count, -30000.0F));
+    above.SetValidity(std::vector<std::uint8_t>(count, 1));
+    grid.SetActiveLayer("Layer");
+    constexpr int width = 64, height = 32;
+    const auto mapPath = temporary.path / "layer.map";
+    std::ofstream(mapPath) << "-32767 0.0 0.0 1.0\n32767 1.0 0.0 0.0\n";
+    const auto map = ColorMap::Load(mapPath);
+    const auto verify = [&](const std::filesystem::path& path, bool color, bool allValid) {
+        std::vector<unsigned char> rgba(width * height * 4);
+        if (path.extension() == ".tif") {
+            std::unique_ptr<TIFF, decltype(&TIFFClose)> image(TIFFOpen(path.string().c_str(), "r"), TIFFClose);
+            check(static_cast<bool>(image), "Cannot read layer TIFF.");
+            std::uint16_t channels = 0, extras = 0;
+            std::uint16_t* types = nullptr;
+            TIFFGetField(image.get(), TIFFTAG_SAMPLESPERPIXEL, &channels);
+            check(channels == (color ? 4 : 2) &&
+                  TIFFGetField(image.get(), TIFFTAG_EXTRASAMPLES, &extras, &types) &&
+                  extras == 1 && types[0] == EXTRASAMPLE_UNASSALPHA,
+                  "Layer TIFF did not contain straight alpha.");
+            std::vector<unsigned char> row(width * channels);
+            for (int y = 0; y < height; ++y) {
+                check(TIFFReadScanline(image.get(), row.data(), y, 0) >= 0,
+                      "Cannot read layer TIFF scanline.");
+                for (int x = 0; x < width; ++x) {
+                    for (int c = 0; c < 3; ++c)
+                        rgba[(y * width + x) * 4 + c] = row[x * channels + (color ? c : 0)];
+                    rgba[(y * width + x) * 4 + 3] = row[x * channels + channels - 1];
+                }
+            }
+        } else {
+            int w = 0, h = 0, channels = 0;
+            std::unique_ptr<unsigned char, decltype(&stbi_image_free)> image(
+                stbi_load(path.string().c_str(), &w, &h, &channels, 4), stbi_image_free);
+            check(image && w == width && h == height &&
+                  channels == ((path.extension() == ".bmp" || color) ? 4 : 2),
+                  "Layer image did not contain an alpha channel.");
+            std::copy_n(image.get(), rgba.size(), rgba.data());
+        }
+        std::size_t transparent = 0, opaque = 0;
+        for (int y = 0; y < height; ++y) {
+            const double latitude = std::acos(-1.0) * (0.5 - (y + 0.5) / height);
+            for (int x = 0; x < width; ++x) {
+                const double longitude = 2.0 * std::acos(-1.0) * ((x + 0.5) / width - 0.5);
+                const auto index = snapshot->FindNearest({std::cos(latitude) * std::cos(longitude),
+                    std::cos(latitude) * std::sin(longitude), std::sin(latitude)});
+                const auto* pixel = rgba.data() + (y * width + x) * 4;
+                const bool valid = allValid || mask[index];
+                check(pixel[3] == (valid ? 255 : 0), "Layer alpha did not match its own mask.");
+                if (!valid) { ++transparent; continue; }
+                ++opaque;
+                if (color) {
+                    const auto expected = map.Sample(values[index]);
+                    for (int c = 0; c < 3; ++c)
+                        check(pixel[c] == std::lround(expected[c] * 255),
+                              "Layer colour used blended rather than raw elevation.");
+                } else {
+                    const auto expected = std::lround((values[index] + 32767.0F) / 65534.0F * 255);
+                    check(pixel[0] == expected && pixel[1] == expected && pixel[2] == expected,
+                          "Layer grayscale used blended rather than raw elevation.");
+                }
+            }
+        }
+        const bool anyValid = allValid || std::any_of(mask.begin(), mask.end(),
+                                                       [](auto value) { return value != 0; });
+        check((opaque > 0) == anyValid && (allValid || transparent > 0),
+              "Layer export fixture lacks expected coverage.");
+    };
+    for (const auto* extension : {".png", ".bmp", ".tga", ".tif"}) {
+        for (const bool color : {false, true}) {
+            const auto path = temporary.path / (std::string(color ? "color" : "data") + extension);
+            ElevationRaster::ExportLayer(path, grid, color ? &map : nullptr, width, height);
+            verify(path, color, false);
+        }
+    }
+    layer.SetValidity(std::vector<std::uint8_t>(count, 1));
+    for (const auto* extension : {".png", ".bmp", ".tga", ".tif"}) {
+        const auto path = temporary.path / (std::string("opaque") + extension);
+        ElevationRaster::ExportLayer(path, grid, nullptr, width, height);
+        verify(path, false, true);
+    }
+    mask.assign(count, 0);
+    layer.SetValidity(mask);
+    for (const auto* extension : {".png", ".bmp", ".tga", ".tif"}) {
+        const auto path = temporary.path / (std::string("empty") + extension);
+        ElevationRaster::ExportLayer(path, grid, nullptr, width, height);
+        verify(path, false, false);
+    }
+    grid.DeactivateActiveLayer();
+    expectFailure([&] { ElevationRaster::ExportLayer(temporary.path / "inactive.png", grid, nullptr); });
+}
+
+void testLayerExport16Bit() {
+    TemporaryDirectory temporary;
+    SphericalGrid grid({1000, 0.0, 42});
+    const auto snapshot = grid.GetSnapshot();
+    const auto count = snapshot->GetVertices().size();
+    auto& layer = grid.AddElevationLayer("16-bit", "default.map", "grayscale.map");
+    const std::array<float, 5> heights{-32767.0F, -1234.5F, 0.0F, 1234.5F, 32767.0F};
+    std::vector<float> values(count);
+    std::vector<std::uint8_t> mask(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        values[i] = heights[i % heights.size()];
+        mask[i] = i % 3 != 0;
+    }
+    grid.SetElevations(values);
+    layer.SetValidity(mask);
+    constexpr int width = 64, height = 32;
+    for (const auto* ext : {".png", ".tif"}) {
+        const auto path = temporary.path / (std::string("layer16") + ext);
+        ElevationRaster::ExportLayer(path, grid, nullptr, width, height, nullptr, {},
+                                     ElevationRaster::LayerBitDepth::Grayscale16);
+        std::vector<std::uint16_t> image(width * height * 2);
+        if (std::string_view(ext) == ".png") {
+            int w = 0, h = 0, channels = 0;
+            check(stbi_is_16_bit(path.string().c_str()) != 0, "PNG did not use 16-bit samples.");
+            std::unique_ptr<stbi_us, decltype(&stbi_image_free)> png(
+                stbi_load_16(path.string().c_str(), &w, &h, &channels, 2), stbi_image_free);
+            check(png && w == width && h == height && channels == 2,
+                  "16-bit PNG did not have grayscale and alpha channels.");
+            std::copy_n(png.get(), image.size(), image.data());
+        } else {
+            std::unique_ptr<TIFF, decltype(&TIFFClose)> tiff(TIFFOpen(path.string().c_str(), "r"), TIFFClose);
+            check(static_cast<bool>(tiff), "Cannot read 16-bit layer TIFF.");
+            std::uint16_t bits = 0, format = 0, channels = 0, extras = 0;
+            std::uint16_t* types = nullptr;
+            TIFFGetField(tiff.get(), TIFFTAG_BITSPERSAMPLE, &bits);
+            TIFFGetField(tiff.get(), TIFFTAG_SAMPLEFORMAT, &format);
+            TIFFGetField(tiff.get(), TIFFTAG_SAMPLESPERPIXEL, &channels);
+            check(bits == 16 && format == SAMPLEFORMAT_UINT && channels == 2 &&
+                  TIFFGetField(tiff.get(), TIFFTAG_EXTRASAMPLES, &extras, &types) &&
+                  extras == 1 && types[0] == EXTRASAMPLE_UNASSALPHA,
+                  "16-bit TIFF has incorrect grayscale or alpha tags.");
+            for (int y = 0; y < height; ++y)
+                check(TIFFReadScanline(tiff.get(), image.data() + y * width * 2, y, 0) >= 0,
+                      "Cannot read 16-bit TIFF samples.");
+        }
+        std::size_t validPixels = 0, missingPixels = 0;
+        for (int y = 0; y < height; ++y) {
+            const double latitude = std::acos(-1.0) * (0.5 - (y + 0.5) / height);
+            for (int x = 0; x < width; ++x) {
+                const double longitude = 2.0 * std::acos(-1.0) * ((x + 0.5) / width - 0.5);
+                const auto site = snapshot->FindNearest({std::cos(latitude) * std::cos(longitude),
+                    std::cos(latitude) * std::sin(longitude), std::sin(latitude)});
+                const auto index = static_cast<std::size_t>(y * width + x) * 2;
+                check(image[index + 1] == (mask[site] ? 65535 : 0), "16-bit alpha was incorrect.");
+                if (mask[site]) {
+                    ++validPixels;
+                    const auto expected = std::lround((values[site] + 32767.0) / 65534.0 * 65535.0);
+                    check(image[index] == expected, "16-bit grayscale did not preserve the mapped value.");
+                } else {
+                    ++missingPixels;
+                }
+            }
+        }
+        check(validPixels && missingPixels, "16-bit export fixture lacks mixed validity.");
+        const auto imported = ElevationRaster::Load(path);
+        check(imported.SampleValidity(*snapshot).size() == count,
+              "16-bit layer export could not be reimported with validity.");
+    }
+    for (const float value : heights) {
+        grid.SetElevations(std::vector<float>(count, value));
+        layer.SetValidity(std::vector<std::uint8_t>(count, 1));
+        for (const auto* ext : {".png", ".tif"}) {
+            const auto path = temporary.path / (std::string("roundtrip") + ext);
+            ElevationRaster::ExportLayer(path, grid, nullptr, width, height, nullptr, {},
+                                         ElevationRaster::LayerBitDepth::Grayscale16);
+            const auto imported = ElevationRaster::Load(path).SampleElevations(*snapshot);
+            check(std::abs(imported[0] - value) <= 0.51F,
+                  "16-bit grayscale round trip exceeded half a grayscale step.");
+            const auto stamp = StampRaster::Load(path);
+            check(stamp.HasAlpha() && stamp.Alpha(0.5, 0.5) == 1.0F &&
+                  std::abs(stamp.Luminance(0.5, 0.5) -
+                           (value + 32767.0F) / 65534.0F) <= 1.0F / 65535.0F,
+                  "16-bit stamp import did not preserve luminance and alpha.");
+        }
+    }
+    layer.SetValidity(std::vector<std::uint8_t>(count, 0));
+    for (const auto* ext : {".png", ".tif"}) {
+        const auto path = temporary.path / (std::string("empty16") + ext);
+        ElevationRaster::ExportLayer(path, grid, nullptr, width, height, nullptr, {},
+                                     ElevationRaster::LayerBitDepth::Grayscale16);
+        const auto maskValues = ElevationRaster::Load(path).SampleValidity(*snapshot);
+        check(std::none_of(maskValues.begin(), maskValues.end(), [](auto value) { return value != 0; }),
+              "16-bit empty-layer alpha became valid on import.");
+    }
+    for (const auto* ext : {".bmp", ".tga"}) {
+        const auto path = temporary.path / (std::string("unsupported") + ext);
+        expectFailure([&] { ElevationRaster::ExportLayer(path, grid, nullptr, width, height, nullptr, {},
+                                  ElevationRaster::LayerBitDepth::Grayscale16); });
+        check(!std::filesystem::exists(path), "Unsupported 16-bit export wrote an image.");
+    }
+    const auto mapPath = temporary.path / "invalid-color.map";
+    std::ofstream(mapPath) << "-32767 0.0 0.0 0.0\n32767 1.0 1.0 1.0\n";
+    const auto map = ColorMap::Load(mapPath);
+    expectFailure([&] { ElevationRaster::ExportLayer(temporary.path / "invalid-color.png", grid,
+        &map, width, height, nullptr, {}, ElevationRaster::LayerBitDepth::Grayscale16); });
+}
+
 } // namespace
 
 int main() {
@@ -496,6 +765,9 @@ int main() {
         testExport();
         testTiffPrecision();
         testImageExport();
+        testNoDataExportAndImport();
+        testLayerExport();
+        testLayerExport16Bit();
         std::cout << "Elevation raster tests passed.\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

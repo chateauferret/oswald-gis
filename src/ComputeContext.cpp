@@ -482,12 +482,23 @@ std::optional<ComputeError> ComputeContext::CheckErrors() {
 
 std::vector<float> ComputeContext::ApplyFilter(
     const Filter& filter, std::shared_ptr<const SphericalGridSnapshot> snapshot,
-    std::span<const float> elevations, const std::filesystem::path& shaderDirectory) {
+    std::span<const float> elevations, const std::filesystem::path& shaderDirectory,
+    std::span<const std::uint8_t> validity) {
     if (!snapshot) {
         throw std::invalid_argument("Cannot run a GPU filter without a grid snapshot.");
     }
     if (elevations.size() != snapshot->GetVertices().size()) {
         throw std::invalid_argument("GPU filter elevation count must match the grid vertex count.");
+    }
+    if (!validity.empty() &&
+        (validity.size() != elevations.size() ||
+         std::any_of(validity.begin(), validity.end(), [](auto value) { return value > 1; }))) {
+        throw std::invalid_argument("Filter validity must contain one boolean per vertex.");
+    }
+    if (std::find(validity.begin(), validity.end(), 0) != validity.end() ||
+        dynamic_cast<const FillBasinsFilter*>(&filter) != nullptr ||
+        dynamic_cast<const InciseFlowFilter*>(&filter) != nullptr) {
+        return filter.Apply(*snapshot, elevations, validity);
     }
     if (elevations.empty()) {
         return {};

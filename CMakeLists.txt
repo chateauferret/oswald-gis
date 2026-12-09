@@ -139,12 +139,13 @@ target_include_directories(tomlplusplus_header SYSTEM INTERFACE "${tomlplusplus_
 find_package(OpenGL REQUIRED)
 find_package(Threads REQUIRED)
 find_package(TIFF REQUIRED)
+find_package(PNG REQUIRED)
 
 add_library(oswald_model STATIC src/Layer.cpp src/ColorMap.cpp src/SphericalGrid.cpp src/DensityMap.cpp src/ProjectFile.cpp src/ElevationRaster.cpp src/BrushTool.cpp src/StampProjection.cpp src/StampRaster.cpp
     src/SelectionTool.cpp src/EditBuffer.cpp src/Filter.cpp src/Noise.cpp)
 target_include_directories(oswald_model PUBLIC include)
 target_include_directories(oswald_model PRIVATE "${stb_SOURCE_DIR}")
-target_link_libraries(oswald_model PUBLIC glm::glm nanoflann::nanoflann PRIVATE qhullstatic_r TIFF::TIFF FastNoise Threads::Threads)
+target_link_libraries(oswald_model PUBLIC glm::glm nanoflann::nanoflann PRIVATE qhullstatic_r TIFF::TIFF PNG::PNG FastNoise Threads::Threads)
 
 # exprtk is only included by ScriptEngine.cpp, keeping its compile cost in one unit.
 add_library(oswald_scripting STATIC src/ScriptEngine.cpp src/ScriptedBrushTool.cpp
@@ -390,6 +391,16 @@ if(BUILD_TESTING)
     set_tests_properties(edit_buffer_drag_ui PROPERTIES LABELS gpu TIMEOUT 120)
     add_test(NAME affine_transform_ui COMMAND ui_manager_tests --affine-transforms)
     set_tests_properties(affine_transform_ui PROPERTIES LABELS gpu TIMEOUT 120)
+    add_test(NAME no_data_editing_ui COMMAND ui_manager_tests --no-data-editing)
+    set_tests_properties(no_data_editing_ui PROPERTIES LABELS gpu TIMEOUT 30)
+    add_test(NAME layer_export_ui COMMAND ui_manager_tests --layer-export)
+    set_tests_properties(layer_export_ui PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME layer_borders_ui COMMAND ui_manager_tests --layer-borders)
+    set_tests_properties(layer_borders_ui PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME layer_names_ui COMMAND ui_manager_tests --layer-names)
+    set_tests_properties(layer_names_ui PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME layer_controls_ui COMMAND ui_manager_tests --layer-controls)
+    set_tests_properties(layer_controls_ui PROPERTIES LABELS gpu TIMEOUT 60)
     add_test(NAME memory_status_bar COMMAND ui_manager_tests --memory-status-bar)
     set_tests_properties(memory_status_bar PROPERTIES LABELS gpu TIMEOUT 30)
     add_test(NAME planet_density COMMAND ui_manager_tests --planet-density)

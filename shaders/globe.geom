@@ -7,11 +7,17 @@ in float vElevation[];
 in float vSelectionWeight[];
 in vec3 vObjectPosition[];
 in float vDensity[];
+in float vValidity[];
+in float vLayerWeight[];
+in float vCumulativeWeight[];
 
 out float gElevation;
 out float gSelectionWeight;
 out vec3 gObjectPosition;
 out float gDensity;
+out float gValidity;
+out float gLayerWeight;
+out float gCumulativeWeight;
 
 uniform mat4 uModelViewProjection;
 uniform bool uEquirectangular;
@@ -24,6 +30,9 @@ void emitVertex(int index, float longitude, float offset) {
     gSelectionWeight = vSelectionWeight[index];
     gObjectPosition = vObjectPosition[index];
     gDensity = vDensity[index];
+    gValidity = vValidity[index];
+    gLayerWeight = vLayerWeight[index];
+    gCumulativeWeight = vCumulativeWeight[index];
     vec3 position = vObjectPosition[index];
     if (uEquirectangular) {
         float latitude = asin(clamp(position.z, -1.0, 1.0));

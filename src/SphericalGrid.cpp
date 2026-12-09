@@ -228,6 +228,42 @@ private:
     std::vector<std::uint32_t> incidentFaces_;
 };
 
+void validateMeshValidity(std::span<const std::uint8_t> validity, std::size_t count) {
+    if (!validity.empty() &&
+        (validity.size() != count ||
+         std::any_of(validity.begin(), validity.end(), [](auto value) { return value > 1; }))) {
+        throw std::invalid_argument("Mesh validity must contain one boolean per vertex.");
+    }
+}
+
+void sampleMaskedElevations(const SphericalGridSnapshot& source,
+                            std::span<const std::uint8_t> validity,
+                            std::vector<GridVertex>& target,
+                            GridGenerationControl* control = nullptr) {
+    if (validity.empty() || std::all_of(validity.begin(), validity.end(),
+                                         [](auto value) { return value != 0; })) return;
+    const GridInterpolator interpolator(source);
+    const auto& original = source.GetVertices();
+    for (auto& vertex : target) {
+        if (control && control->IsCancelled()) throw GridGenerationCancelled();
+        const auto sample = interpolator.Locate(vertex.position);
+        if (original[sample.indices[0]].position == vertex.position) {
+            vertex.elevation = original[sample.indices[0]].elevation;
+            continue;
+        }
+        double sum = 0.0;
+        double weight = 0.0;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto index = sample.indices[i];
+            if (validity[index] && sample.weights[i] > 0.0) {
+                weight += sample.weights[i];
+                sum += sample.weights[i] * original[index].elevation;
+            }
+        }
+        vertex.elevation = weight > 0.0 ? static_cast<float>(sum / weight) : 0.0F;
+    }
+}
+
 void insertHullPoint(std::vector<GridVertex>& vertices,
                      std::vector<std::uint32_t>& indices,
                      std::vector<HalfEdge>& edges,
@@ -614,7 +650,8 @@ SphericalGridSnapshot::SphericalGridSnapshot(const GridOptions& options,
 }
 
 std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::RefineSelectedRegion(
-    std::size_t maxNewPoints) const {
+    std::size_t maxNewPoints, std::span<const std::uint8_t> validity) const {
+    validateMeshValidity(validity, vertices_.size());
     if (maxNewPoints > GridOptions::maximumPointCount) {
         throw std::invalid_argument("Refinement point limit cannot exceed 10,000,000.");
     }
@@ -723,13 +760,16 @@ std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::RefineSelect
         edges.clear();
         triangulate(vertices, edges, indices);
     }
+    sampleMaskedElevations(*this, validity, vertices);
     return std::shared_ptr<const SphericalGridSnapshot>(new SphericalGridSnapshot(
         options_, std::move(vertices), std::move(indices),
         std::move(refinementVertices), selectionActive_));
 }
 
 std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::CoarsenSelectedRegion(
-    float maximumElevationDifference, std::size_t maxRemovedVertices) const {
+    float maximumElevationDifference, std::size_t maxRemovedVertices,
+    std::span<const std::uint8_t> validity) const {
+    validateMeshValidity(validity, vertices_.size());
     if (!std::isfinite(maximumElevationDifference) || maximumElevationDifference < 0.0F ||
         maximumElevationDifference > 65534.0F) {
         throw std::invalid_argument("Coarsening elevation tolerance must be finite and in [0, 65534].");
@@ -754,8 +794,11 @@ std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::CoarsenSelec
     std::vector<std::size_t> generalCandidates;
     std::vector<bool> relaxable(vertices_.size(), false);
     for (std::size_t vertexIndex = 0; vertexIndex < vertices_.size(); ++vertexIndex) {
-        float minimum = vertices_[vertexIndex].elevation;
-        float maximum = minimum;
+        float minimum = std::numeric_limits<float>::infinity();
+        float maximum = -std::numeric_limits<float>::infinity();
+        if (validity.empty() || validity[vertexIndex]) {
+            minimum = maximum = vertices_[vertexIndex].elevation;
+        }
         if (firstEdges[vertexIndex] < 0) {
             continue;
         }
@@ -767,8 +810,10 @@ std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::CoarsenSelec
             const auto neighbor = static_cast<std::size_t>(
                 halfEdges_[static_cast<std::size_t>(halfEdges_[static_cast<std::size_t>(edgeIndex)].nextEdge)]
                     .originVertex);
-            minimum = std::min(minimum, vertices_[neighbor].elevation);
-            maximum = std::max(maximum, vertices_[neighbor].elevation);
+            if (validity.empty() || validity[neighbor]) {
+                minimum = std::min(minimum, vertices_[neighbor].elevation);
+                maximum = std::max(maximum, vertices_[neighbor].elevation);
+            }
             neighborSelected |= vertices_[neighbor].selectionWeight >= 0.5F;
             neighborUnselected |= vertices_[neighbor].selectionWeight < 0.5F;
             edgeIndex = halfEdges_[static_cast<std::size_t>(
@@ -1019,6 +1064,7 @@ std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::CoarsenSelec
             triangulate(vertices, edges, indices);
         }
     }
+    sampleMaskedElevations(*this, validity, vertices);
     return std::shared_ptr<const SphericalGridSnapshot>(new SphericalGridSnapshot(
         options_, std::move(vertices), std::move(indices),
         std::move(refinementVertices), selectionActive_));
@@ -1049,7 +1095,9 @@ void parallelFor(std::size_t count, Function function) {
 } // namespace
 
 std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::OptimiseDensity(
-    float spacingRatio, GridGenerationControl* control) const {
+    float spacingRatio, GridGenerationControl* control,
+    std::span<const std::uint8_t> validity) const {
+    validateMeshValidity(validity, vertices_.size());
     const auto checkCancelled = [control] {
         if (control != nullptr && control->IsCancelled()) {
             throw GridGenerationCancelled();
@@ -1114,8 +1162,10 @@ std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::OptimiseDens
     // the terrain around it as well as at it.
     std::vector<double> steepness(count, 0.0);
     for (std::size_t i = 0; i < count; ++i) {
+        if (!validity.empty() && !validity[i]) continue;
         const auto a = unitDirection(glm::dvec3(vertices_[i].position));
         forEachNeighbor(i, [&](std::size_t neighbor) {
+            if (!validity.empty() && !validity[neighbor]) return;
             const auto b = unitDirection(glm::dvec3(vertices_[neighbor].position));
             const double arc = std::acos(std::clamp(glm::dot(a, b), -1.0, 1.0));
             if (arc > 0.0) {
@@ -1128,9 +1178,11 @@ std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::OptimiseDens
     for (int pass = 0; pass < 2; ++pass) {
         auto smoothed = steepness;
         for (std::size_t i = 0; i < count; ++i) {
+            if (!validity.empty() && !validity[i]) continue;
             double sum = 0.0;
             std::size_t degree = 0;
             forEachNeighbor(i, [&](std::size_t neighbor) {
+                if (!validity.empty() && !validity[neighbor]) return;
                 sum += steepness[neighbor];
                 ++degree;
             });
@@ -1143,10 +1195,11 @@ std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::OptimiseDens
     std::vector<double> regionSteepness;
     regionSteepness.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-        if (inRegion[i]) {
+        if (inRegion[i] && (validity.empty() || validity[i])) {
             regionSteepness.push_back(steepness[i]);
         }
     }
+    if (regionSteepness.empty()) return nullptr;
     const double maximumSteepness = *std::max_element(regionSteepness.begin(),
                                                       regionSteepness.end());
     if (maximumSteepness <= 1e-9) {
@@ -1300,6 +1353,7 @@ std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::OptimiseDens
     });
     checkCancelled();
     reportProgress(0.95F);
+    sampleMaskedElevations(*this, validity, vertices, control);
     return std::shared_ptr<const SphericalGridSnapshot>(new SphericalGridSnapshot(
         options_, std::move(vertices), std::move(indices),
         std::move(refinementVertices), selectionActive_));
@@ -1357,6 +1411,7 @@ void SphericalGrid::GenerateGrid(const GridOptions& options) {
     const std::vector<float> elevations(snapshot->GetVertices().size(), 0.0F);
     for (auto& layer : layers_) {
         layer->SetElevations(elevations);
+        layer->SetValidity(std::vector<std::uint8_t>(elevations.size(), 1));
     }
     snapshot_.store(std::move(snapshot));
 }
@@ -1367,6 +1422,16 @@ void SphericalGrid::InstallSnapshot(std::shared_ptr<const SphericalGridSnapshot>
     }
     const auto previous = GetSnapshot();
     for (auto& layer : layers_) {
+        std::vector<std::uint8_t> validity;
+        validity.reserve(snapshot->GetVertices().size());
+        const auto oldValidity = layer->GetValidity();
+        if (layer->HasAllData() || !layer->HasAnyData()) {
+            validity.assign(snapshot->GetVertices().size(), layer->HasAnyData() ? 1 : 0);
+        } else {
+            for (const auto& vertex : snapshot->GetVertices()) {
+                validity.push_back(oldValidity[previous->FindNearest(glm::dvec3(vertex.position))]);
+            }
+        }
         if (layer.get() == activeLayer_) {
             std::vector<float> elevations;
             elevations.reserve(snapshot->GetVertices().size());
@@ -1377,19 +1442,37 @@ void SphericalGrid::InstallSnapshot(std::shared_ptr<const SphericalGridSnapshot>
         } else {
             layer->SetElevations(ValuesForLayer(*layer, *snapshot, *previous));
         }
+        layer->SetValidity(validity);
     }
     snapshot_.store(std::move(snapshot));
 }
 
 SphericalGrid::ResampledGrid SphericalGrid::PrepareResampledGrid(
     const GridOptions& options, GridGenerationControl* control) const {
+    return PrepareResampledGrid(std::make_shared<SphericalGridSnapshot>(options, control),
+                                control, true);
+}
+
+SphericalGrid::ResampledGrid SphericalGrid::PrepareResampledGrid(
+    std::shared_ptr<const SphericalGridSnapshot> target, GridGenerationControl* control) const {
+    if (!target) throw std::invalid_argument("Cannot resample to a null grid snapshot.");
+    std::vector<float> elevations;
+    elevations.reserve(target->GetVertices().size());
+    for (const auto& vertex : target->GetVertices()) elevations.push_back(vertex.elevation);
+    return PrepareResampledGrid(std::make_shared<SphericalGridSnapshot>(*target, elevations),
+                                control, false);
+}
+
+SphericalGrid::ResampledGrid SphericalGrid::PrepareResampledGrid(
+    std::shared_ptr<SphericalGridSnapshot> target, GridGenerationControl* control,
+    bool resampleSelection) const {
     const auto source = GetSnapshot();
-    auto target = std::make_shared<SphericalGridSnapshot>(options, control);
     const GridInterpolator interpolator(*source);
     ResampledGrid result;
     std::vector<std::span<const float>> sourceValues;
     sourceValues.reserve(layers_.size());
     result.values.resize(layers_.size());
+    result.validity.resize(layers_.size());
     std::size_t activeIndex = layers_.size();
     for (std::size_t i = 0; i < layers_.size(); ++i) {
         const auto values = layers_[i]->GetValues();
@@ -1398,23 +1481,42 @@ SphericalGrid::ResampledGrid SphericalGrid::PrepareResampledGrid(
         }
         sourceValues.push_back(values);
         result.values[i].reserve(target->vertices_.size());
+        result.validity[i].reserve(target->vertices_.size());
         if (layers_[i].get() == activeLayer_) {
             activeIndex = i;
         }
     }
 
-    target->selectionActive_ = source->selectionActive_;
+    if (resampleSelection) target->selectionActive_ = source->selectionActive_;
     for (auto& vertex : target->vertices_) {
         if (control && control->IsCancelled()) {
             throw GridGenerationCancelled();
         }
         const auto sample = interpolator.Locate(vertex.position);
+        const auto nearest = sample.indices[0];
+        const bool retained = source->vertices_[nearest].position == vertex.position;
         for (std::size_t i = 0; i < sourceValues.size(); ++i) {
-            result.values[i].push_back(sample.Apply([&](auto index) { return sourceValues[i][index]; }));
+            if (retained) {
+                result.validity[i].push_back(layers_[i]->HasData(nearest) ? 1 : 0);
+                result.values[i].push_back(sourceValues[i][nearest]);
+                continue;
+            }
+            double totalWeight = 0.0;
+            double sum = 0.0;
+            for (std::size_t j = 0; j < 3; ++j) {
+                const auto index = sample.indices[j];
+                const double weight = sample.weights[j];
+                if (weight > 0.0 && layers_[i]->HasData(index)) {
+                    totalWeight += weight;
+                    sum += weight * sourceValues[i][index];
+                }
+            }
+            result.validity[i].push_back(totalWeight > 0.0 ? 1 : 0);
+            result.values[i].push_back(totalWeight > 0.0 ? static_cast<float>(sum / totalWeight) : 0.0F);
         }
         vertex.elevation = activeIndex < result.values.size() ? result.values[activeIndex].back()
             : sample.Apply([&](auto index) { return source->vertices_[index].elevation; });
-        if (target->selectionActive_) {
+        if (resampleSelection && target->selectionActive_) {
             vertex.selectionWeight = sample.Apply([&](auto index) {
                 return source->vertices_[index].selectionWeight;
             });
@@ -1425,11 +1527,17 @@ SphericalGrid::ResampledGrid SphericalGrid::PrepareResampledGrid(
 }
 
 void SphericalGrid::InstallResampledGrid(ResampledGrid result) {
-    if (!result.snapshot || result.values.size() != layers_.size()) {
+    if (!result.snapshot || result.values.size() != layers_.size() ||
+        result.validity.size() != layers_.size()) {
         throw std::invalid_argument("Resampled data do not match the current layers.");
     }
     for (std::size_t i = 0; i < layers_.size(); ++i) {
         layers_[i]->values_.swap(result.values[i]);
+        layers_[i]->validity_.swap(result.validity[i]);
+        layers_[i]->validCount_ = static_cast<std::size_t>(std::count(
+            layers_[i]->validity_.begin(), layers_[i]->validity_.end(), 1));
+        ++layers_[i]->valuesRevision_;
+        ++layers_[i]->validityRevision_;
     }
     snapshot_.store(std::move(result.snapshot));
 }
@@ -1510,11 +1618,24 @@ const Layer& SphericalGrid::GetActiveLayer() const {
 
 float SphericalGrid::GetActiveCompositedElevation(
     std::size_t vertexIndex, std::span<const float> activePreview) const {
+    const auto value = FindActiveCompositedElevation(vertexIndex, activePreview);
+    if (!value) {
+        throw std::logic_error("No visible layer contains data at this point.");
+    }
+    return *value;
+}
+
+std::optional<float> SphericalGrid::FindActiveCompositedElevation(
+    std::size_t vertexIndex, std::span<const float> activePreview,
+    std::span<const std::uint8_t> activeValidityPreview) const {
     if (activeLayer_ == nullptr) {
         throw std::logic_error("There is no active layer.");
     }
     if (vertexIndex >= activeLayer_->GetValueCount() ||
-        (!activePreview.empty() && activePreview.size() != activeLayer_->GetValueCount())) {
+        (!activePreview.empty() && activePreview.size() != activeLayer_->GetValueCount()) ||
+        (!activeValidityPreview.empty() &&
+         (activeValidityPreview.size() != activeLayer_->GetValueCount() ||
+          activeValidityPreview[vertexIndex] > 1))) {
         throw std::invalid_argument("Composited elevation query must match the grid vertices.");
     }
     float result = 0.0F;
@@ -1523,13 +1644,18 @@ float SphericalGrid::GetActiveCompositedElevation(
         if (!(*layer)->IsVisible()) {
             continue;
         }
-        const float value = layer->get() == activeLayer_ && !activePreview.empty()
-            ? activePreview[vertexIndex] : (*layer)->GetValues()[vertexIndex];
-        result = BlendElevations(result, value,
-            hasBase ? (*layer)->GetBlendMode() : LayerBlendMode::Overlay);
-        hasBase = true;
+        const bool hasData = layer->get() == activeLayer_ && !activeValidityPreview.empty()
+            ? activeValidityPreview[vertexIndex] != 0 : (*layer)->HasData(vertexIndex);
+        if (hasData && (*layer)->GetOpacity() > 0.0F) {
+            const float value = layer->get() == activeLayer_ && !activePreview.empty()
+                ? activePreview[vertexIndex] : (*layer)->GetValues()[vertexIndex];
+            result = BlendElevations(result, value,
+                hasBase ? (*layer)->GetBlendMode() : LayerBlendMode::Overlay,
+                (*layer)->GetOpacity());
+            hasBase = true;
+        }
         if (layer->get() == activeLayer_) {
-            return result;
+            return hasBase ? std::optional<float>(result) : std::nullopt;
         }
     }
     throw std::logic_error("The active layer must be visible.");
@@ -1601,6 +1727,7 @@ ElevationLayer& SphericalGrid::AddElevationLayer(std::string name, std::string c
     auto layer = std::make_unique<ElevationLayer>(std::move(name), std::move(colorMap),
                                                    std::move(selectionColorMap),
                                                    std::move(values));
+    layer->SetValidity(std::vector<std::uint8_t>(vertexCount, 0));
     auto* result = layer.get();
     const auto current = GetSnapshot();
     auto snapshot = std::make_shared<const SphericalGridSnapshot>(
@@ -1618,6 +1745,170 @@ ElevationLayer& SphericalGrid::AddElevationLayer(std::string name, std::string c
                    std::move(layer));
     snapshot_.store(std::move(snapshot));
     return *result;
+}
+
+ElevationLayer& SphericalGrid::DuplicateLayer(std::string_view name) {
+    const auto found = std::find_if(layers_.begin(), layers_.end(), [&](const auto& layer) {
+        return layer->GetName() == name;
+    });
+    if (found == layers_.end()) {
+        throw std::out_of_range("Layer does not exist: " + std::string(name));
+    }
+
+    std::string duplicateName = std::string(name) + " copy";
+    for (std::size_t suffix = 2;
+         std::any_of(layers_.begin(), layers_.end(), [&](const auto& layer) {
+             return layer->GetName() == duplicateName;
+         });
+         ++suffix) {
+        duplicateName = std::string(name) + " copy " + std::to_string(suffix);
+    }
+
+    const ElevationLayer& source = **found;
+    auto duplicate = std::make_unique<ElevationLayer>(
+        std::move(duplicateName),
+        std::string(source.GetColorMap()),
+        std::string(source.GetSelectionColorMap()),
+        std::vector<float>(source.GetValues().begin(), source.GetValues().end()));
+    duplicate->SetDescription(std::string(source.GetDescription()));
+    duplicate->SetBlendMode(source.GetBlendMode());
+    duplicate->SetOpacity(source.GetOpacity());
+    duplicate->SetVisible(source.IsVisible());
+    duplicate->SetValidity(source.GetValidity());
+
+    auto* result = duplicate.get();
+    const auto index = static_cast<std::size_t>(std::distance(layers_.begin(), found));
+    layers_.insert(found, std::move(duplicate));
+    activeLayer_ = result;
+    auto snapshot = std::make_shared<const SphericalGridSnapshot>(
+        *GetSnapshot(), result->GetValues());
+    snapshot_.store(std::move(snapshot));
+    return *result;
+}
+
+ElevationLayer& SphericalGrid::MergeDown(std::string_view name) {
+    const auto found = std::find_if(layers_.begin(), layers_.end(), [&](const auto& layer) {
+        return layer->GetName() == name;
+    });
+    if (found == layers_.end()) {
+        throw std::out_of_range("Layer does not exist: " + std::string(name));
+    }
+    if (found == layers_.end() - 1) {
+        throw std::logic_error("The active layer has no layer below it.");
+    }
+    const auto lower = std::next(found);
+    if ((*found)->GetType() != (*lower)->GetType()) {
+        throw std::logic_error("The active and lower layers have different types.");
+    }
+    if ((*found)->GetValueCount() != (*lower)->GetValueCount()) {
+        throw std::logic_error("Merged layers have different value counts.");
+    }
+
+    std::vector<float> merged((*found)->GetValueCount());
+    std::vector<std::uint8_t> validity(merged.size());
+    for (std::size_t index = 0; index < merged.size(); ++index) {
+        const bool upperValid = (*found)->HasData(index) && (*found)->GetOpacity() > 0.0F;
+        const bool lowerValid = (*lower)->HasData(index);
+        validity[index] = upperValid || lowerValid;
+        merged[index] = upperValid
+            ? BlendElevations(lowerValid ? (*lower)->GetValues()[index] : 0.0F,
+                              (*found)->GetValues()[index],
+                              lowerValid ? (*found)->GetBlendMode() : LayerBlendMode::Overlay,
+                              (*found)->GetOpacity())
+            : (*lower)->GetValues()[index];
+    }
+    (*lower)->SetElevations(merged);
+    (*lower)->SetValidity(validity);
+
+    ElevationLayer* lowerResult = lower->get();
+    layers_.erase(found);
+    activeLayer_ = lowerResult;
+    lowerResult->SetVisible(true);
+    auto snapshot = std::make_shared<const SphericalGridSnapshot>(
+        *GetSnapshot(), lowerResult->GetValues());
+    snapshot_.store(std::move(snapshot));
+    return *lowerResult;
+}
+
+ElevationLayer& SphericalGrid::MergeDown() {
+    if (!HasActiveLayer()) {
+        throw std::logic_error("There is no active layer.");
+    }
+    return MergeDown(GetActiveLayer().GetName());
+}
+
+std::vector<SphericalGrid::ElevationLayerState> SphericalGrid::GetLayerStates() const {
+    std::vector<ElevationLayerState> states;
+    states.reserve(layers_.size());
+    for (const auto& layer : layers_) {
+        states.push_back({
+            std::string(layer->GetName()),
+            std::string(layer->GetDescription()),
+            layer->GetBlendMode(),
+            std::string(layer->GetColorMap()),
+            std::string(layer->GetSelectionColorMap()),
+            layer->IsVisible(),
+            std::vector<float>(layer->GetValues().begin(), layer->GetValues().end()),
+            std::vector<std::uint8_t>(layer->GetValidity().begin(), layer->GetValidity().end()),
+            layer->GetIdentity(),
+            layer->GetOpacity(),
+        });
+    }
+    return states;
+}
+
+void SphericalGrid::RestoreLayerStates(
+    std::vector<ElevationLayerState> states, std::string_view activeName) {
+    if (states.empty()) {
+        throw std::invalid_argument("A layer stack cannot be empty.");
+    }
+    for (const auto& state : states) {
+        if (state.values.size() != GetSnapshot()->GetVertices().size()) {
+            throw std::invalid_argument("Restored layer values do not match the grid.");
+        }
+    }
+    if (std::any_of(states.begin(), states.end(), [&](const ElevationLayerState& state) {
+            return state.name.empty() ||
+                   (state.identity &&
+                    std::count_if(states.begin(), states.end(),
+                                  [&](const ElevationLayerState& other) {
+                                      return other.identity == state.identity;
+                                  }) != 1) ||
+                   std::count_if(states.begin(), states.end(),
+                                 [&](const ElevationLayerState& other) {
+                                     return other.name == state.name;
+                                 }) != 1;
+        })) {
+        throw std::invalid_argument("Restored layer names and identities must be unique.");
+    }
+
+    layers_.clear();
+    activeLayer_ = nullptr;
+    ElevationLayer* restoredActive = nullptr;
+    for (auto& state : states) {
+        auto layer = std::make_unique<ElevationLayer>(
+            std::move(state.name),
+            std::move(state.colorMap),
+            std::move(state.selectionColorMap),
+            std::move(state.values));
+        layer->SetDescription(std::move(state.description));
+        layer->SetBlendMode(state.blendMode);
+        layer->SetOpacity(state.opacity);
+        layer->SetVisible(state.visible);
+        layer->SetValidity(state.validity);
+        if (state.identity) layer->identity_ = std::move(state.identity);
+        if (layer->GetName() == activeName) {
+            restoredActive = layer.get();
+        }
+        layers_.push_back(std::move(layer));
+    }
+    if (restoredActive == nullptr) {
+        restoredActive = layers_.front().get();
+    }
+    activeLayer_ = restoredActive;
+    auto snapshot = std::make_shared<const SphericalGridSnapshot>(
+        *GetSnapshot(), restoredActive->GetValues());
+    snapshot_.store(std::move(snapshot));
 }
 
 void SphericalGrid::RemoveLayer(std::string_view name) {

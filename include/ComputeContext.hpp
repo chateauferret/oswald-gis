@@ -94,10 +94,12 @@ public:
     std::vector<float> Readback(GLuint buffer, std::size_t floatCount) const;
     void ClearErrors();
     std::optional<ComputeError> CheckErrors();
+    // Partially valid layers and filters without GPU implementations use the CPU.
     std::vector<float> ApplyFilter(const Filter& filter,
                                    std::shared_ptr<const SphericalGridSnapshot> snapshot,
                                    std::span<const float> elevations,
-                                   const std::filesystem::path& shaderDirectory);
+                                   const std::filesystem::path& shaderDirectory,
+                                   std::span<const std::uint8_t> validity = {});
     std::vector<float> ApplySelection(SelectionComputeOperation operation,
                                       std::shared_ptr<const SphericalGridSnapshot> snapshot,
                                       std::span<const float> currentWeights,

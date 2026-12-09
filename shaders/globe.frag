@@ -4,6 +4,9 @@ in float gElevation;
 in float gSelectionWeight;
 in vec3 gObjectPosition;
 in float gDensity;
+in float gValidity;
+in float gLayerWeight;
+in float gCumulativeWeight;
 
 uniform sampler1D uColorLut;
 uniform sampler1D uSelectionColorLut;
@@ -17,6 +20,7 @@ uniform vec3 uViewDirectionObject;
 uniform vec3 uGraticuleColor;
 uniform vec3 uHighlightedGraticuleColor;
 uniform bool uEquirectangular;
+uniform bool uLayerStack;
 
 out vec4 FragColor;
 
@@ -56,9 +60,13 @@ float highlightedLine(float angle) {
 }
 
 void main() {
-    vec3 color = GetHypsometricColor(gElevation, uColorLut);
+    if (gValidity <= 0.0 || (uLayerStack && gLayerWeight <= 0.0)) {
+        discard;
+    }
+    float elevation = gElevation / gValidity;
+    vec3 color = GetHypsometricColor(elevation, uColorLut);
     if (uSelectionActive) {
-        color = mix(GetHypsometricColor(gElevation, uSelectionColorLut), color,
+        color = mix(GetHypsometricColor(elevation, uSelectionColorLut), color,
                 clamp(gSelectionWeight, 0.0, 1.0));
     }
     if (uDensityEnabled) {
@@ -86,5 +94,5 @@ void main() {
         float rim = pow(1.0 - facing, 3.0);
         color = mix(color, vec3(0.24, 0.62, 0.95), rim * 0.35);
     }
-    FragColor = vec4(color, 1.0);
+    FragColor = vec4(color, uLayerStack ? gLayerWeight / gCumulativeWeight : 1.0);
 }

@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -55,6 +56,8 @@ struct BrushSettings {
     double intensityPercent = 100.0;
     double raiseLowerRate = 8192.0;
     float value = 0.0F;
+    std::span<const std::uint8_t> validity{};
+    bool writeNoData = false;
 };
 
 struct NoiseSettings {
@@ -124,7 +127,8 @@ struct NoiseSample {
 };
 
 // Returns noise in [-1, 1]; values outside it are clamped.
-using NoiseSampler = std::function<double(const NoiseSample&)>;
+// A sampler can skip a destination by returning no value.
+using NoiseSampler = std::function<std::optional<double>(const NoiseSample&)>;
 
 enum class BrushApplication { Noise, Elevation, Delta };
 
@@ -136,7 +140,12 @@ std::vector<std::size_t> ApplyNoiseSampler(
     const NoiseSampler& sample, BrushApplication application = BrushApplication::Noise);
 
 double SampleGaussian(const SphericalGridSnapshot& grid, const std::vector<float>& source,
-                      std::size_t index, const GaussianBlurSettings& settings);
+                      std::size_t index, const GaussianBlurSettings& settings,
+                      std::span<const std::uint8_t> validity = {});
+std::optional<double> TrySampleGaussian(const SphericalGridSnapshot& grid,
+                                        const std::vector<float>& source, std::size_t index,
+                                        const GaussianBlurSettings& settings,
+                                        std::span<const std::uint8_t> validity = {});
 
 class BrushTool {
 public:

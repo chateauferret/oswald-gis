@@ -18,7 +18,7 @@ static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
 
 constexpr std::array<char, 8> magic{'O', 'S', 'W', 'A', 'L', 'D', '\r', '\n'};
-constexpr std::uint32_t version = 2;
+constexpr std::uint32_t version = 4;
 constexpr std::uint32_t maxString = 1'048'576;
 constexpr std::uint32_t maxLayers = 1024;
 constexpr auto noActiveLayer = std::numeric_limits<std::uint32_t>::max();
@@ -198,11 +198,14 @@ void ProjectFile::Save(const std::filesystem::path& path, SphericalGrid& grid) {
         writer.String(layer->GetColorMap());
         writer.String(layer->GetSelectionColorMap());
         writer.U32(static_cast<std::uint32_t>(layer->GetBlendMode()));
+        writer.Float(layer->GetOpacity());
         writer.U32(layer->IsVisible() ? 1 : 0);
         writer.U32(static_cast<std::uint32_t>(layer->GetValueCount()));
         for (float value : layer->GetValues()) {
             writer.Float(value);
         }
+        const auto validity = layer->GetValidity();
+        writer.Bytes(reinterpret_cast<const char*>(validity.data()), validity.size());
     }
     writer.Close();
     file.Commit();
@@ -214,7 +217,7 @@ std::unique_ptr<SphericalGrid> ProjectFile::Load(const std::filesystem::path& pa
     std::array<char, 8> header{};
     reader.Bytes(header.data(), header.size());
     const auto fileVersion = reader.U32();
-    if (header != magic || (fileVersion != 1 && fileVersion != version)) {
+    if (header != magic || fileVersion < 1 || fileVersion > version) {
         throw std::runtime_error("Not an Oswald project or unsupported project version.");
     }
     ProjectMetadata metadata{reader.String(), reader.String(), reader.String()};
@@ -280,10 +283,14 @@ std::unique_ptr<SphericalGrid> ProjectFile::Load(const std::filesystem::path& pa
         auto colorMap = reader.String();
         auto selectionColorMap = reader.String();
         const auto mode = reader.U32();
+        const float opacity = fileVersion >= 4 ? reader.Float() : 1.0F;
         const bool visible = reader.Bool();
         const auto valueCount = reader.U32();
         if (!names.insert(name).second || valueCount != count ||
-            mode > static_cast<std::uint32_t>(LayerBlendMode::Maximum)) {
+            mode > static_cast<std::uint32_t>(fileVersion >= 4
+                                                   ? LayerBlendMode::Custom
+                                                   : LayerBlendMode::Maximum) ||
+            opacity < 0.0F || opacity > 1.0F) {
             throw std::runtime_error("Project layer name, blend mode or value count is invalid.");
         }
         reader.Require(std::uint64_t(count) * sizeof(float));
@@ -293,8 +300,14 @@ std::unique_ptr<SphericalGrid> ProjectFile::Load(const std::filesystem::path& pa
         }
         auto layer = std::make_unique<ElevationLayer>(
             std::move(name), std::move(colorMap), std::move(selectionColorMap), std::move(values));
+        if (fileVersion >= 3) {
+            std::vector<std::uint8_t> validity(count);
+            reader.Bytes(reinterpret_cast<char*>(validity.data()), validity.size());
+            layer->SetValidity(validity);
+        }
         layer->SetDescription(std::move(description));
         layer->SetBlendMode(static_cast<LayerBlendMode>(mode));
+        layer->SetOpacity(opacity);
         layer->SetVisible(visible);
         layers.push_back(std::move(layer));
     }

@@ -32,6 +32,12 @@ void validate(const SphericalGridSnapshot& grid, const std::vector<float>& eleva
     if (elevations.size() != grid.GetVertices().size()) {
         throw std::invalid_argument("Brush elevation count must match the grid vertex count.");
     }
+    if (!settings.validity.empty() &&
+        (settings.validity.size() != elevations.size() ||
+         std::any_of(settings.validity.begin(), settings.validity.end(),
+                     [](std::uint8_t value) { return value > 1; }))) {
+        throw std::invalid_argument("Brush validity must contain one boolean per vertex.");
+    }
     if (!std::isfinite(settings.radius) || settings.radius <= 0.0 ||
         !std::isfinite(settings.falloffPercent) || settings.falloffPercent < 0.0 ||
         settings.falloffPercent > 100.0 || !std::isfinite(elapsedSeconds) ||
@@ -50,6 +56,7 @@ std::vector<std::pair<std::size_t, double>> brushWeights(
         const auto& vertices = grid.GetVertices();
         result.reserve(vertices.size());
         for (std::size_t index = 0; index < vertices.size(); ++index) {
+            if (!settings.writeNoData && !settings.validity.empty() && !settings.validity[index]) continue;
             const double weight = grid.HasSelection() ? vertices[index].selectionWeight : 1.0;
             if (weight > 0.0) {
                 result.emplace_back(index, weight);
@@ -70,6 +77,7 @@ std::vector<std::pair<std::size_t, double>> brushWeights(
     result.reserve(candidates.size());
     const auto& vertices = grid.GetVertices();
     for (const auto index : candidates) {
+        if (!settings.writeNoData && !settings.validity.empty() && !settings.validity[index]) continue;
         const glm::dvec3 point = glm::normalize(glm::dvec3(vertices[index].position));
         const double angle = std::atan2(glm::length(glm::cross(center, point)),
                                         glm::dot(center, point));
@@ -113,9 +121,10 @@ std::vector<std::size_t> applyBrush(
     std::vector<std::size_t> changed;
     changed.reserve(weights.size());
     for (const auto& [index, falloff] : weights) {
-        const float current = elevations[index];
+        const bool missing = !settings.validity.empty() && !settings.validity[index];
+        const float current = missing ? 0.0F : elevations[index];
         const float updated = operation(current, falloff);
-        if (updated != elevations[index]) {
+        if (updated != elevations[index] || (missing && settings.writeNoData)) {
             elevations[index] = updated;
             changed.push_back(index);
         }
@@ -198,7 +207,8 @@ std::vector<std::size_t> applyNoiseSamplesBatch(
     std::vector<NoiseSample> samples;
     samples.reserve(weights.size());
     for (const auto& [index, weight] : weights) {
-        const float current = elevations[index];
+        const float current = !brushSettings.validity.empty() && !brushSettings.validity[index]
+            ? 0.0F : elevations[index];
         if (!validElevation(current)) {
             throw std::invalid_argument("Noise input elevations must be finite and in range.");
         }
@@ -227,7 +237,8 @@ std::vector<std::size_t> applyNoiseSamplesBatch(
         const auto index = noiseSample.index;
         const double weight = noiseSample.weight;
         const float current = noiseSample.elevation;
-        const double value = values[i];
+        if (!values[i]) continue;
+        const double value = *values[i];
         if (!std::isfinite(value)) {
             throw std::invalid_argument("Brush sampler returned a non-finite value.");
         }
@@ -242,7 +253,9 @@ std::vector<std::size_t> applyNoiseSamplesBatch(
             updated = blendElevation(current, static_cast<float>(std::clamp(value, -32767.0, 32767.0)),
                                      weight);
         }
-        if (updated != current) {
+        if (updated != elevations[index] ||
+            (brushSettings.writeNoData && !brushSettings.validity.empty() &&
+             !brushSettings.validity[index])) {
             updates.emplace_back(index, updated);
         }
     }
@@ -262,7 +275,7 @@ std::vector<std::size_t> applyNoiseSamples(
     Sampler&& sample, BrushApplication application = BrushApplication::Noise) {
     return applyNoiseSamplesBatch(grid, center, elevations, brushSettings, elapsedSeconds,
         parameters, [&](std::span<const NoiseSample> samples) {
-            std::vector<double> values;
+            std::vector<std::optional<double>> values;
             values.reserve(samples.size());
             for (const auto& noiseSample : samples) {
                 values.push_back(sample(noiseSample));
@@ -557,9 +570,12 @@ double PowerLawNoiseBrushTool::Sample(glm::dvec3 position,
     return sampleSpectralField(*field, parameters.gridResolution, position, parameters.frequency);
 }
 
-double SampleGaussian(const SphericalGridSnapshot& grid, const std::vector<float>& source,
-                      std::size_t index, const GaussianBlurSettings& settings) {
+std::optional<double> TrySampleGaussian(const SphericalGridSnapshot& grid,
+                                        const std::vector<float>& source,
+                                        std::size_t index, const GaussianBlurSettings& settings,
+                                        std::span<const std::uint8_t> validity) {
     if (source.size() != grid.GetVertices().size() || index >= source.size() ||
+        (!validity.empty() && validity.size() != source.size()) ||
         !std::isfinite(settings.range) || settings.range <= 0.0 ||
         !std::isfinite(settings.sigma) || settings.sigma <= 0.0F) {
         throw std::invalid_argument("Gaussian blur needs matching elevations and positive finite range/sigma.");
@@ -571,6 +587,7 @@ double SampleGaussian(const SphericalGridSnapshot& grid, const std::vector<float
     double weightedSum = 0.0;
     double weightSum = 0.0;
     for (const auto neighbor : neighbors) {
+        if (!validity.empty() && !validity[neighbor]) continue;
         if (!validElevation(source[neighbor])) {
             throw std::invalid_argument("Gaussian blur input elevations must be finite and in range.");
         }
@@ -583,9 +600,17 @@ double SampleGaussian(const SphericalGridSnapshot& grid, const std::vector<float
         weightSum += gaussianWeight;
     }
     if (!(weightSum > 0.0)) {
-        throw std::runtime_error("Gaussian blur neighbourhood has no positive weight.");
+        return std::nullopt;
     }
     return weightedSum / weightSum;
+}
+
+double SampleGaussian(const SphericalGridSnapshot& grid, const std::vector<float>& source,
+                      std::size_t index, const GaussianBlurSettings& settings,
+                      std::span<const std::uint8_t> validity) {
+    const auto value = TrySampleGaussian(grid, source, index, settings, validity);
+    if (!value) throw std::runtime_error("Gaussian blur neighbourhood has no positive weight.");
+    return *value;
 }
 
 std::vector<std::size_t> GaussianBlurBrushTool::Apply(
@@ -602,18 +627,23 @@ std::vector<std::size_t> GaussianBlurBrushTool::Apply(
             throw std::invalid_argument("Gaussian blur input elevations must be finite and in range.");
         }
     }
-    std::vector<float> updatedValues(weights.size());
+    std::vector<std::optional<float>> updatedValues(weights.size());
     parallelFor(weights.size(), 256, [&](std::size_t i) {
         const auto [index, brushWeight] = weights[i];
-        const float destination = static_cast<float>(SampleGaussian(grid, source, index, settings_));
-        updatedValues[i] = blendElevation(source[index], destination, brushWeight);
+        const auto destination = TrySampleGaussian(grid, source, index, settings_, settings.validity);
+        if (!destination) return;
+        const float current = !settings.validity.empty() && !settings.validity[index]
+            ? 0.0F : source[index];
+        updatedValues[i] = blendElevation(current, static_cast<float>(*destination), brushWeight);
     });
     std::vector<std::size_t> changed;
     changed.reserve(weights.size());
     for (std::size_t i = 0; i < weights.size(); ++i) {
         const auto index = weights[i].first;
-        const auto updated = updatedValues[i];
-        if (updated != source[index]) {
+        if (!updatedValues[i]) continue;
+        const auto updated = *updatedValues[i];
+        const bool missing = !settings.validity.empty() && !settings.validity[index];
+        if (updated != source[index] || (missing && settings.writeNoData)) {
             elevations[index] = updated;
             changed.push_back(index);
         }

@@ -5,6 +5,7 @@
 #include "CameraController.hpp"
 #include "GlobeRenderer.hpp"
 #include "MemoryStatusBar.hpp"
+#include "ScrollInput.hpp"
 #include "UIManager.hpp"
 
 #include <imgui.h>
@@ -72,8 +73,9 @@ void cursorPosition(GLFWwindow* window, double x, double y) {
     activeCamera->HandleCursorPosition(x, y, down, captured);
 }
 
-void scroll(GLFWwindow* window, double, double yOffset) {
+void scroll(GLFWwindow* window, double xOffset, double yOffset) {
     if (activeCamera == nullptr) {
+        ImGui_ImplGlfw_ScrollCallback(window, xOffset, yOffset);
         return;
     }
     const bool captured = ImGui::GetCurrentContext() != nullptr && ImGui::GetIO().WantCaptureMouse;
@@ -83,14 +85,11 @@ void scroll(GLFWwindow* window, double, double yOffset) {
                            glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
     const bool ctrlDown = glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS ||
                           glfwGetKey(window, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS;
-    if (activeUiManager != nullptr &&
-        activeUiManager->HandleBrushScroll(yOffset, shiftDown, ctrlDown, captured)) {
-        return;
+    const auto [remainingX, remainingY] = RouteScroll(
+        activeUiManager, *activeCamera, xOffset, yOffset, shiftDown, ctrlDown, altDown, captured);
+    if (remainingX != 0.0 || remainingY != 0.0) {
+        ImGui_ImplGlfw_ScrollCallback(window, remainingX, remainingY);
     }
-    if (activeUiManager != nullptr && activeUiManager->HandleStampScroll(yOffset, altDown, captured)) {
-        return;
-    }
-    activeCamera->HandleScroll(yOffset, captured);
 }
 
 struct ImGuiSession {
@@ -152,8 +151,8 @@ int runApplication() {
     CameraController camera;
     glfwSetMouseButtonCallback(window.get(), mouseButton);
     glfwSetCursorPosCallback(window.get(), cursorPosition);
-    glfwSetScrollCallback(window.get(), scroll);
     const ImGuiSession imgui(window.get());
+    glfwSetScrollCallback(window.get(), scroll);
 
     int framebufferWidth = 0;
     int framebufferHeight = 0;

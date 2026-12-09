@@ -4,6 +4,7 @@
 #include "ProjectFile.hpp"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <misc/cpp/imgui_stdlib.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -51,6 +52,21 @@ void showRangeTooltip(int minimum, int maximum) {
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Valid range: %d to %d", minimum, maximum);
     }
+}
+
+double adjustedBrushNumber(double value, double minimum, double maximum, double delta,
+                           bool logarithmic) {
+    if (delta == 0.0) return value;
+    if (logarithmic) {
+        const double lower = std::log(minimum);
+        const double upper = std::log(maximum);
+        const double position = std::clamp(std::log(value) + delta * (upper - lower) * 0.01,
+                                           lower, upper);
+        if (position <= lower) return minimum;
+        if (position >= upper) return maximum;
+        return std::exp(position);
+    }
+    return std::clamp(value + delta * (maximum * 0.01 - minimum * 0.01), minimum, maximum);
 }
 
 glm::mat4 brushMvp(const ImVec2& displaySize, const glm::mat4& modelMatrix, float zoom,
@@ -630,6 +646,8 @@ void UIManager::RescanScriptLibrary() {
     }
     // Preserve the Custom editor/tool and its compiled state across rescans.
     brushTools_.ReplaceTools(std::move(tools), "Custom");
+    selectedBrushControl_ = 0;
+    brushControlScroll_ = brushControlRemainder_ = 0.0;
     selectedLibraryScript_ = -1;
     for (std::size_t index = 0; index < scriptLibrary_.entries.size(); ++index) {
         if (scriptLibrary_.entries[index].path == selectedPath) {
@@ -639,6 +657,8 @@ void UIManager::RescanScriptLibrary() {
 }
 
 void UIManager::LoadScriptIntoEditor(const BrushScriptFile& file) {
+    selectedBrushControl_ = 0;
+    brushControlScroll_ = brushControlRemainder_ = 0.0;
     scriptName_ = file.name;
     scriptDescription_ = file.description;
     scriptDraft_ = file.script;
@@ -846,6 +866,49 @@ void UIManager::RenderScriptLibrary() {
     ImGui::Separator();
 }
 
+double UIManager::BrushControlDelta(unsigned int id, bool discrete, bool spin) {
+    const auto& item = ImGui::GetCurrentContext()->LastItemData;
+    if (!(item.InFlags & ImGuiItemFlags_Disabled) && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        (ImGui::GetHoveredID() == id || ImGui::IsItemHovered())) {
+        if (selectedBrushControl_ != id) {
+            selectedBrushControl_ = id;
+            selectedBrushControlIsSpin_ = spin;
+            brushControlScroll_ = brushControlRemainder_ = 0.0;
+        }
+    }
+    if (selectedBrushControl_ != id || (item.InFlags & ImGuiItemFlags_Disabled)) return 0.0;
+    selectedBrushControlSeen_ = true;
+    double delta = brushControlScroll_;
+    brushControlScroll_ = 0.0;
+    const bool spinEditing = spin && ImGui::GetCurrentContext()->ActiveId == id;
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+        (!ImGui::GetIO().WantTextInput || ImGui::GetCurrentContext()->ActiveId == 0 || spinEditing) &&
+        !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true)) delta += 1.0;
+        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true)) delta -= 1.0;
+    }
+    if (discrete) {
+        delta += brushControlRemainder_;
+        const double whole = std::trunc(delta);
+        brushControlRemainder_ = delta - whole;
+        delta = whole;
+    }
+    if (delta != 0.0 && spinEditing) ImGui::ClearActiveID();
+    return delta;
+}
+
+bool UIManager::BrushCombo(const char* label, int& value, const char* const* names, int count) {
+    const auto id = ImGui::GetID(label);
+    bool changed = ImGui::Combo(label, &value, names, count);
+    const double delta = BrushControlDelta(id, true);
+    if (delta != 0.0) {
+        value = static_cast<int>(std::clamp(static_cast<double>(value) + delta,
+                                            0.0, static_cast<double>(count - 1)));
+        changed = true;
+    }
+    return changed;
+}
+
 void UIManager::RenderScriptParameters(ScriptedBrushTool& tool, bool custom) {
     const auto definitions = custom ? scriptParameters_ : tool.GetParameters();
     auto values = custom ? scriptParameterValues_ : tool.GetParameterValues();
@@ -870,9 +933,20 @@ void UIManager::RenderScriptParameters(ScriptedBrushTool& tool, bool custom) {
             ImGui::PushID(static_cast<int>(i));
             const auto label = (parameter.label.empty() ? parameter.name : parameter.label) +
                                "###ScriptParameter";
+            const auto id = ImGui::GetID(label.c_str());
             if (parameter.type == ScriptParameter::Type::Choice) {
                 auto& text = std::get<std::string>(value);
-                if (ImGui::BeginCombo(label.c_str(), text.c_str())) {
+                const bool open = ImGui::BeginCombo(label.c_str(), text.c_str());
+                const double delta = BrushControlDelta(id, true);
+                if (delta != 0.0) {
+                    const auto current = std::find(parameter.choices.begin(), parameter.choices.end(), text);
+                    const auto index = static_cast<std::size_t>(current - parameter.choices.begin());
+                    const double target = std::clamp(static_cast<double>(index) + delta, 0.0,
+                                                     static_cast<double>(parameter.choices.size() - 1));
+                    text = parameter.choices[static_cast<std::size_t>(target)];
+                    changed = true;
+                }
+                if (open) {
                     for (const auto& choice : parameter.choices) {
                         if (ImGui::Selectable(choice.c_str(), choice == text)) {
                             text = choice;
@@ -895,6 +969,15 @@ void UIManager::RenderScriptParameters(ScriptedBrushTool& tool, bool custom) {
                     changed = ImGui::InputScalar(label.c_str(), ImGuiDataType_S64, &number,
                                                  spin ? &step : nullptr, spin ? &fastStep : nullptr);
                 }
+                if (parameter.control != ScriptParameter::Control::Text) {
+                    const double delta = BrushControlDelta(id, true,
+                        parameter.control == ScriptParameter::Control::Spin);
+                    if (delta != 0.0) {
+                        number = static_cast<std::int64_t>(std::clamp(
+                            static_cast<double>(number) + delta, parameter.minimum, parameter.maximum));
+                        changed = true;
+                    }
+                }
                 value = static_cast<double>(number);
             } else {
                 auto& number = std::get<double>(value);
@@ -909,6 +992,21 @@ void UIManager::RenderScriptParameters(ScriptedBrushTool& tool, bool custom) {
                         (parameter.scale == ScriptParameter::Scale::Log ?
                             number * 0.01 : parameter.maximum * 0.01 - parameter.minimum * 0.01) : 0.0;
                     changed = ImGui::InputDouble(label.c_str(), &number, step, step * 10.0, "%.6g");
+                }
+                if (parameter.control != ScriptParameter::Control::Text) {
+                    const double delta = BrushControlDelta(id, false,
+                        parameter.control == ScriptParameter::Control::Spin);
+                    if (delta != 0.0) {
+                        if (parameter.control == ScriptParameter::Control::Spin &&
+                            parameter.scale == ScriptParameter::Scale::Log) {
+                            number = std::clamp(number + delta * number * 0.01,
+                                                parameter.minimum, parameter.maximum);
+                        } else {
+                            number = adjustedBrushNumber(number, parameter.minimum, parameter.maximum,
+                                                         delta, parameter.scale == ScriptParameter::Scale::Log);
+                        }
+                        changed = true;
+                    }
                 }
             }
             ImGui::PopID();
@@ -945,7 +1043,7 @@ void UIManager::RenderScriptEditor(ScriptedBrushTool& tool) {
     constexpr std::array outputNames{"Normalised (-1 to 1 mapped to range)",
                                      "Elevation (clamped to range)"};
     int output = static_cast<int>(parameters.output);
-    if (ImGui::Combo("Script output", &output, outputNames.data(),
+    if (BrushCombo("Script output", output, outputNames.data(),
                      static_cast<int>(outputNames.size()))) {
         parameters.output = static_cast<ScriptedBrushSettings::Output>(output);
     }
@@ -976,6 +1074,8 @@ void UIManager::RenderScriptEditor(ScriptedBrushTool& tool) {
     }
     ImGui::SameLine();
     if (ImGui::Button("Revert")) {
+        selectedBrushControl_ = 0;
+        brushControlScroll_ = brushControlRemainder_ = 0.0;
         scriptDraft_ = compiled;
         scriptParameters_ = tool.GetParameters();
         scriptParameterValues_ = tool.GetParameterValues();
@@ -1282,9 +1382,33 @@ void UIManager::SetTransformCursor() const {
     }
 }
 
+bool UIManager::HandleBrushParameterScroll(double offset, bool captureMouse) {
+    if (!brushTools_.IsActive()) return false;
+    if (captureMouse && ImGui::GetCurrentContext() != nullptr) {
+        const auto* hovered = ImGui::GetCurrentContext()->HoveredWindow;
+        const auto* panel = ImGui::FindWindowByName("###BrushParameters");
+        if (hovered == nullptr || hovered != panel) return false;
+    }
+    const auto* context = ImGui::GetCurrentContext();
+    const bool spinEditing = context != nullptr && selectedBrushControlIsSpin_ &&
+                             context->ActiveId == selectedBrushControl_;
+    const bool textEditing = context != nullptr && ImGui::GetIO().WantTextInput &&
+                             context->ActiveId != 0 && !spinEditing;
+    const bool popupOpen = context != nullptr &&
+        ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    if (selectedBrushControl_ == 0 || textEditing || popupOpen) return !captureMouse;
+    if (std::isfinite(offset)) {
+        constexpr double limit = 1.0e15;
+        brushControlScroll_ = std::clamp(brushControlScroll_ + std::clamp(offset, -limit, limit),
+                                         -limit, limit);
+    }
+    return true;
+}
+
 bool UIManager::HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown,
-                                  bool captureMouse) {
-    if (captureMouse || (!shiftDown && !ctrlDown) ||
+                                  bool captureMouse, bool altDown) {
+    const bool sizeModifier = brushTools_.IsActive() ? altDown : shiftDown;
+    if (captureMouse || (!sizeModifier && !ctrlDown) ||
         (!pasteActive_ && !stampActive_ && !brushTools_.IsActive() &&
          selectionMode_ != SelectionMode::Radius)) {
         return false;
@@ -1292,7 +1416,7 @@ bool UIManager::HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown,
     if (pasteActive_) return true;
     if (!std::isfinite(yOffset)) return true;
 
-    if (shiftDown) {
+    if (sizeModifier) {
         double* size = nullptr;
         double minimum = 0.1;
         double maximum = 0.0;
@@ -1640,11 +1764,34 @@ void UIManager::RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
     bool open = true;
     auto& tool = brushTools_.GetSelectedTool();
     auto* scripted = dynamic_cast<ScriptedBrushTool*>(&tool);
+    selectedBrushControlSeen_ = false;
     NoiseSettings* noiseCommon = scripted != nullptr &&
         scripted->GetSettings().application == BrushApplication::Noise ?
             &scripted->GetSettings() : nullptr;
     const std::string title = std::string(tool.GetName()) + "###BrushParameters";
     if (ImGui::Begin(title.c_str(), &open)) {
+        const auto sliderFloat = [&](const char* label, float* value, float minimum, float maximum,
+                                     const char* format, ImGuiSliderFlags flags) {
+            const auto id = ImGui::GetID(label);
+            const bool changed = ImGui::SliderFloat(label, value, minimum, maximum, format, flags);
+            const double delta = BrushControlDelta(id);
+            if (delta != 0.0) {
+                *value = static_cast<float>(adjustedBrushNumber(*value, minimum, maximum, delta,
+                    (flags & ImGuiSliderFlags_Logarithmic) != 0));
+            }
+            return changed || delta != 0.0;
+        };
+        const auto sliderInt = [&](const char* label, int* value, int minimum, int maximum,
+                                   const char* format, ImGuiSliderFlags flags) {
+            const auto id = ImGui::GetID(label);
+            const bool changed = ImGui::SliderInt(label, value, minimum, maximum, format, flags);
+            const double delta = BrushControlDelta(id, true);
+            if (delta != 0.0) {
+                *value = static_cast<int>(std::clamp(static_cast<double>(*value) + delta,
+                                                     static_cast<double>(minimum), static_cast<double>(maximum)));
+            }
+            return changed || delta != 0.0;
+        };
         if (!brushError_.empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0F, 0.4F, 0.4F, 1.0F));
             ImGui::TextWrapped("Brush failed: %s", brushError_.c_str());
@@ -1656,7 +1803,7 @@ void UIManager::RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
                                                 "Minimum", "Maximum"};
             auto& operation = noiseCommon->operation;
             int selectedOperation = static_cast<int>(operation);
-            if (ImGui::Combo("Operation", &selectedOperation, operationNames.data(),
+            if (BrushCombo("Operation", selectedOperation, operationNames.data(),
                              static_cast<int>(operationNames.size()))) {
                 operation = static_cast<NoiseSettings::Operation>(selectedOperation);
             }
@@ -1664,7 +1811,7 @@ void UIManager::RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
 
         int unit = static_cast<int>(settings.distanceUnit);
         constexpr std::array unitNames{"Kilometres", "Miles"};
-        if (ImGui::Combo("Distance unit", &unit, unitNames.data(),
+        if (BrushCombo("Distance unit", unit, unitNames.data(),
                          static_cast<int>(unitNames.size()))) {
             if (unit != static_cast<int>(settings.distanceUnit)) {
                 settings.radius *= unit == static_cast<int>(BrushDistanceUnit::Miles)
@@ -1697,7 +1844,7 @@ void UIManager::RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
             ImGui::TextDisabled("Noise settings affect new strokes.");
         }
         float falloff = static_cast<float>(settings.falloffPercent);
-        ImGui::SliderFloat("Falloff (%)", &falloff, 0.0F, 100.0F, "%.0f%%",
+        sliderFloat("Falloff (%)", &falloff, 0.0F, 100.0F, "%.0f%%",
                            ImGuiSliderFlags_AlwaysClamp);
         falloff = clipUiValue(falloff, 0.0F, 100.0F, 25.0F);
         settings.falloffPercent = falloff;
@@ -1721,36 +1868,36 @@ void UIManager::RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
             if (!simplexSeedError_.empty()) {
                 ImGui::TextWrapped("Could not randomise seed: %s", simplexSeedError_.c_str());
             }
-            ImGui::SliderFloat("Between", &common.rangeBetween, -32767.0F, 32767.0F,
+            sliderFloat("Between", &common.rangeBetween, -32767.0F, 32767.0F,
                                "%.0f", ImGuiSliderFlags_AlwaysClamp);
             common.rangeBetween = clipUiValue(common.rangeBetween, -32767.0F, 32767.0F,
                                               -32767.0F);
             showRangeTooltip(-32767.0F, 32767.0F);
-            ImGui::SliderFloat("And", &common.rangeAnd, -32767.0F, 32767.0F,
+            sliderFloat("And", &common.rangeAnd, -32767.0F, 32767.0F,
                                "%.0f", ImGuiSliderFlags_AlwaysClamp);
             common.rangeAnd = clipUiValue(common.rangeAnd, -32767.0F, 32767.0F, 32767.0F);
             showRangeTooltip(-32767.0F, 32767.0F);
 
             ImGui::Checkbox("Domain warp", &common.domainWarpEnabled);
             if (common.domainWarpEnabled) {
-                ImGui::SliderFloat("Warp frequency", &common.warpFrequency, 0.01F, 64.0F,
+                sliderFloat("Warp frequency", &common.warpFrequency, 0.01F, 64.0F,
                                    "%.2f", ImGuiSliderFlags_Logarithmic |
                                                ImGuiSliderFlags_AlwaysClamp);
                 common.warpFrequency = clipUiValue(common.warpFrequency, 0.01F, 64.0F, 4.0F);
                 showRangeTooltip(0.01F, 64.0F);
-                ImGui::SliderFloat("Warp strength", &common.warpStrength, 0.0F, 5.0F,
+                sliderFloat("Warp strength", &common.warpStrength, 0.0F, 5.0F,
                                    "%.2f", ImGuiSliderFlags_AlwaysClamp);
                 common.warpStrength = clipUiValue(common.warpStrength, 0.0F, 5.0F, 1.25F);
                 showRangeTooltip(0.0F, 5.0F);
-                ImGui::SliderInt("Warp octaves", &common.warpOctaves, 1, 16,
+                sliderInt("Warp octaves", &common.warpOctaves, 1, 16,
                                  "%d", ImGuiSliderFlags_AlwaysClamp);
                 common.warpOctaves = std::clamp(common.warpOctaves, 1, 16);
                 showRangeTooltip(1, 16);
-                ImGui::SliderFloat("Warp lacunarity", &common.warpLacunarity, 1.0F, 4.0F,
+                sliderFloat("Warp lacunarity", &common.warpLacunarity, 1.0F, 4.0F,
                                    "%.2f", ImGuiSliderFlags_AlwaysClamp);
                 common.warpLacunarity = clipUiValue(common.warpLacunarity, 1.0F, 4.0F, 2.0F);
                 showRangeTooltip(1.0F, 4.0F);
-                ImGui::SliderFloat("Warp persistence", &common.warpPersistence, 0.0F, 1.0F,
+                sliderFloat("Warp persistence", &common.warpPersistence, 0.0F, 1.0F,
                                    "%.2f", ImGuiSliderFlags_AlwaysClamp);
                 common.warpPersistence = clipUiValue(common.warpPersistence, 0.0F, 1.0F, 0.5F);
                 showRangeTooltip(0.0F, 1.0F);
@@ -1773,7 +1920,7 @@ void UIManager::RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
                 "Without a selection, fill the active layer. Continuous brushes apply one second.\n"
                 "Scripts receive distance=0 and the configured radius.");
         }
-        ImGui::TextWrapped("Left-drag over the globe to apply this tool. Shift+wheel changes radius; Ctrl+wheel changes falloff. Falloff sets the tapered portion of the outer radius: 0%% is a cylinder, 100%% is a cone.");
+        ImGui::TextWrapped("Left-drag over the globe to apply this tool. Alt+wheel changes radius; Ctrl+wheel changes falloff. Select a slider, spin box or choice, then use Shift+wheel, the horizontal wheel or Up/Down to adjust it. Falloff sets the tapered portion of the outer radius: 0%% is a cylinder, 100%% is a cone.");
         if (tool.IsContinuous()) {
             ImGui::TextWrapped("The script runs continuously while held. The rate input is %.0f units per second, configured in File > Settings.",
                               settings.raiseLowerRate);
@@ -1782,6 +1929,11 @@ void UIManager::RenderBrushPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
         }
     }
     ImGui::End();
+    if (!selectedBrushControlSeen_) {
+        selectedBrushControl_ = 0;
+        brushControlRemainder_ = 0.0;
+    }
+    brushControlScroll_ = 0.0;
     if (!open) {
         brushTools_.SetActive(false);
     }
@@ -1833,6 +1985,8 @@ void UIManager::RenderSelectionPanel() {
 }
 
 void UIManager::SetSelectionMode(SelectionMode mode) {
+    selectedBrushControl_ = 0;
+    brushControlScroll_ = brushControlRemainder_ = 0.0;
     EndPaste(false);
     transformMode_ = TransformMode::None;
     brushTools_.SetActive(false);

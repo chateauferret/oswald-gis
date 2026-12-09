@@ -2,6 +2,7 @@
 #include "BrushScriptFile.hpp"
 #include "MemoryStatusBar.hpp"
 #include "ProjectFile.hpp"
+#include "ScrollInput.hpp"
 
 #include <GLFW/glfw3.h>
 #include <imgui.h>
@@ -35,6 +36,9 @@ public:
     static double transformRotation(const UIManager& ui) { return ui.pasteRotation_; }
     static glm::dvec3 transformCentre(const UIManager& ui) { return ui.pasteCentre_; }
     static bool brushActive(const UIManager& ui) { return ui.brushTools_.IsActive(); }
+    static ScriptedBrushTool& scriptedBrush(UIManager& ui) {
+        return dynamic_cast<ScriptedBrushTool&>(ui.brushTools_.GetSelectedTool());
+    }
     static void setBrushActive(UIManager& ui, bool active) {
         ui.brushTools_.SetActive(active);
     }
@@ -907,10 +911,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     if (brushScrollOnly) {
         CameraController camera;
         const auto scroll = [&](double offset, bool shift, bool ctrl, bool alt, bool captured) {
-            if (!ui.HandleBrushScroll(offset, shift, ctrl, captured) &&
-                !ui.HandleStampScroll(offset, alt, captured)) {
-                camera.HandleScroll(offset, captured);
-            }
+            RouteScroll(&ui, camera, 0.0, offset, shift, ctrl, alt, captured);
         };
         const auto panelText = [&](int panel) {
             std::string text;
@@ -937,7 +938,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         selectMenuItem(3, 0, "Elevation Brush");
         auto& brush = UIManagerTestAccess::brush(ui);
         brush.radius = 100.0;
-        scroll(1.0, true, false, false, false);
+        scroll(1.0, false, false, true, false);
         scroll(1.0, false, true, false, false);
         check(std::abs(brush.radius - 110.0) < 0.001 && brush.falloffPercent == 30.0 &&
               camera.GetZoom() == 1.0F, "Brush wheel shortcuts changed the wrong values or zoomed.");
@@ -945,40 +946,169 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         if (text.find("110.0") == std::string::npos || text.find("30%") == std::string::npos) {
             throw std::runtime_error("Brush panel did not display wheel-adjusted values: " + text);
         }
-        scroll(-1.0, true, false, false, false);
+        scroll(-1.0, false, false, true, false);
         scroll(-2.0, false, true, false, false);
         check(std::abs(brush.radius - 100.0) < 0.001 && brush.falloffPercent == 20.0,
               "Negative wheel input did not decrease brush parameters.");
-        scroll(1.0, true, true, false, false);
+        scroll(1.0, false, true, true, false);
         check(std::abs(brush.radius - 110.0) < 0.001 && brush.falloffPercent == 20.0,
-              "Shift did not take precedence over Ctrl.");
-        scroll(1.0, true, false, false, true);
+              "Alt did not take precedence over Ctrl.");
+        scroll(1.0, false, false, true, true);
         scroll(1.0, false, true, false, true);
         check(std::abs(brush.radius - 110.0) < 0.001 && brush.falloffPercent == 20.0 &&
               camera.GetZoom() == 1.0F, "Captured scrolling changed the brush or zoom.");
-        scroll(1000.0, true, false, false, false);
+        scroll(1000.0, false, false, true, false);
         scroll(-1000.0, false, true, false, false);
         check(brush.radius == 500.0 && brush.falloffPercent == 0.0,
               "Brush wheel values did not clamp to their panel ranges.");
-        scroll(-1000.0, true, false, false, false);
+        scroll(-1000.0, false, false, true, false);
         scroll(1000.0, false, true, false, false);
         check(std::abs(brush.radius - 0.1) < 1e-10 && brush.falloffPercent == 100.0,
               "Brush wheel values did not clamp at the opposite bounds.");
         brush.distanceUnit = BrushDistanceUnit::Miles;
         brush.radius = 100.0;
-        scroll(0.5, true, false, false, false);
+        scroll(0.5, false, false, true, false);
         scroll(-0.5, false, true, false, false);
         check(std::abs(brush.radius - 100.0 * std::sqrt(1.1)) < 0.001 &&
               brush.falloffPercent == 97.5, "Fractional wheel input was not preserved.");
-        scroll(1000.0, true, false, false, false);
+        scroll(1000.0, false, false, true, false);
         check(brush.radius == static_cast<float>(MaximumBrushRadius(BrushDistanceUnit::Miles)),
               "Brush wheel did not respect the radius limit in miles.");
-        scroll(std::numeric_limits<double>::quiet_NaN(), true, false, false, false);
+        scroll(std::numeric_limits<double>::quiet_NaN(), false, false, true, false);
         check(std::isfinite(brush.radius) && camera.GetZoom() == 1.0F,
               "Non-finite wheel input changed the brush or zoom.");
         scroll(1.0, false, false, false, false);
         check(camera.GetZoom() > 1.0F, "Unmodified wheel did not zoom with a brush active.");
         camera.Reset();
+
+        panelClick("Falloff (%)");
+        const double falloffStart = brush.falloffPercent;
+        const auto horizontal = RouteScroll(&ui, camera, 1.0, 0.0, false, false, false, false);
+        check(horizontal.first == 0.0 && horizontal.second == 0.0,
+              "Horizontal wheel was not handled.");
+        frame();
+        check(std::abs(brush.falloffPercent - (falloffStart + 1.0)) < 0.001,
+              "Horizontal wheel did not adjust the selected common slider.");
+        const auto captured = RouteScroll(&ui, camera, 0.0, -1.0, true, false, false, true);
+        frame();
+        check(captured.second == 0.0 && std::abs(brush.falloffPercent - falloffStart) < 0.001,
+              "Shift+wheel over the brush panel did not adjust the selected control.");
+        const auto mixed = RouteScroll(&ui, camera, 1.0, 1.0, false, false, false, false);
+        frame();
+        check(mixed.first == 0.0 && mixed.second == 1.0 && camera.GetZoom() > 1.0F &&
+              std::abs(brush.falloffPercent - (falloffStart + 1.0)) < 0.001,
+              "Combined horizontal and vertical scrolling did not adjust and zoom independently.");
+        camera.Reset();
+        selectBrushCombo("Distance unit", 0, 0, "Kilometres");
+        const double kilometres = brush.radius;
+        scroll(1.0, true, false, false, false);
+        frame();
+        check(brush.distanceUnit == BrushDistanceUnit::Miles &&
+              std::abs(brush.radius - kilometres * 0.621371192) < 0.001,
+              "Selected common combo did not update its associated units.");
+
+        auto& scripted = UIManagerTestAccess::scriptedBrush(ui);
+        const auto controls = BrushScriptFile::Parse(
+            "name='controls'\nscript='amount + count + logarithmic'\n"
+            "[[parameter]]\nname='amount'\ntype='float'\ncontrol='slider'\n"
+            "min=0\nmax=100\ndefault=50\n"
+            "[[parameter]]\nname='count'\ntype='integer'\ncontrol='spin'\n"
+            "min=0\nmax=10\ndefault=5\n"
+            "[[parameter]]\nname='mode'\ntype='choice'\nchoices=['one','two','three']\ndefault='one'\n"
+            "[[parameter]]\nname='logarithmic'\ntype='float'\ncontrol='slider'\n"
+            "min=1\nmax=10000\nscale='log'\ndefault=100\n"
+            "[[parameter]]\nname='text'\ntype='float'\ncontrol='text'\n"
+            "min=0\nmax=100\ndefault=7\n"
+            "[[parameter]]\nname='integerSlider'\ntype='integer'\ncontrol='slider'\n"
+            "min=0\nmax=10\ndefault=5\n"
+            "[[parameter]]\nname='floatSpin'\ntype='float'\ncontrol='spin'\n"
+            "min=1\nmax=10000\nscale='log'\ndefault=100\n");
+        scripted.SetScript(controls.script, controls.parameters);
+        frame();
+        panelClick("###ScriptParameter", 0);
+        const double start = std::get<double>(scripted.GetParameterValues()[0]);
+        scroll(1.0, true, false, false, false);
+        frame();
+        check(std::abs(std::get<double>(scripted.GetParameterValues()[0]) - start - 1.0) < 1e-8 &&
+              camera.GetZoom() == 1.0F, "Shift+wheel did not adjust the selected slider.");
+        key(ImGuiKey_UpArrow);
+        check(std::abs(std::get<double>(scripted.GetParameterValues()[0]) - start - 2.0) < 1e-8,
+              "Up did not increase the selected slider.");
+        key(ImGuiKey_DownArrow);
+        check(std::abs(std::get<double>(scripted.GetParameterValues()[0]) - start - 1.0) < 1e-8,
+              "Down did not decrease the selected slider.");
+        RouteScroll(&ui, camera, -1000.0, 0.0, false, false, false, false);
+        frame();
+        check(std::get<double>(scripted.GetParameterValues()[0]) == 0.0,
+              "Horizontal wheel did not clamp the selected slider.");
+
+        panelClick("###ScriptParameter", 1);
+        const double spinStart = std::get<double>(scripted.GetParameterValues()[1]);
+        scroll(0.5, true, false, false, false);
+        frame();
+        check(std::get<double>(scripted.GetParameterValues()[1]) == spinStart,
+              "Fractional spin input should wait for a whole step.");
+        scroll(0.5, true, false, false, false);
+        frame();
+        check(std::get<double>(scripted.GetParameterValues()[1]) == spinStart + 1.0,
+              "Shift+wheel did not adjust the selected spin box.");
+        key(ImGuiKey_UpArrow);
+        check(std::get<double>(scripted.GetParameterValues()[1]) == spinStart + 2.0,
+              "Up did not increase the selected spin box.");
+        key(ImGuiKey_DownArrow);
+        check(std::get<double>(scripted.GetParameterValues()[1]) == spinStart + 1.0,
+              "Down did not decrease the selected spin box.");
+
+        panelClick("###ScriptParameter", 2);
+        frame();
+        auto* choices = ImGui::FindWindowByName("##Combo_00");
+        check(choices && choices->Active, "Parameter choice did not open.");
+        click(choices->DC.CursorStartPos.x + 10.0F,
+              choices->DC.CursorStartPos.y + ImGui::GetTextLineHeight() * 0.5F);
+        scroll(1.0, true, false, false, false);
+        frame();
+        check(std::get<std::string>(scripted.GetParameterValues()[2]) == "two",
+              "Shift+wheel did not advance the selected choice.");
+        key(ImGuiKey_DownArrow);
+        check(std::get<std::string>(scripted.GetParameterValues()[2]) == "one",
+              "Down did not decrement the selected choice.");
+
+        panelClick("###ScriptParameter", 3);
+        const double logStart = std::get<double>(scripted.GetParameterValues()[3]);
+        scroll(1.0, true, false, false, false);
+        frame();
+        check(std::abs(std::get<double>(scripted.GetParameterValues()[3]) -
+                       logStart * std::pow(10000.0, 0.01)) < 1e-7,
+              "Logarithmic slider did not use logarithmic wheel steps.");
+
+        panelClick("###ScriptParameter", 4);
+        const auto logBeforeText = std::get<double>(scripted.GetParameterValues()[3]);
+        const auto textWheel = RouteScroll(&ui, camera, 0.0, 1.0, true, false, false, true);
+        check(textWheel.second == 1.0, "Text editing did not retain its UI wheel event.");
+        scroll(1.0, true, false, false, false);
+        frame();
+        key(ImGuiKey_UpArrow);
+        check(std::get<double>(scripted.GetParameterValues()[4]) == 7.0 &&
+              std::get<double>(scripted.GetParameterValues()[3]) == logBeforeText,
+              "Input while editing text changed a parameter.");
+
+        panelClick("###ScriptParameter", 5);
+        const double integerStart = std::get<double>(scripted.GetParameterValues()[5]);
+        scroll(1.0, true, false, false, false);
+        frame();
+        check(std::get<double>(scripted.GetParameterValues()[5]) == integerStart + 1.0,
+              "Integer slider did not use whole steps.");
+        scroll(1000.0, true, false, false, false);
+        frame();
+        check(std::get<double>(scripted.GetParameterValues()[5]) == 10.0,
+              "Integer slider did not clamp at its maximum.");
+
+        panelClick("###ScriptParameter", 6);
+        const double floatStart = std::get<double>(scripted.GetParameterValues()[6]);
+        scroll(1.0, true, false, false, false);
+        frame();
+        check(std::abs(std::get<double>(scripted.GetParameterValues()[6]) - floatStart * 1.01) < 1e-8,
+              "Float spin box did not use its configured step.");
 
         selectMenuItem(2, 0, "Radius Selection");
         auto& selection = UIManagerTestAccess::selection(ui);
@@ -2492,6 +2622,21 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         check(!dialogOpen(), "Importing a parameterized script did not close the browser.");
     };
     importScript(parameterized);
+    panelClick("Script output");
+    frame();
+    {
+        const auto* list = ImGui::FindWindowByName("##Combo_00");
+        check(list && list->Active, "Script output choice did not open.");
+        click(list->DC.CursorStartPos.x + 10.0F,
+              list->DC.CursorStartPos.y + ImGui::GetTextLineHeight() * 0.5F);
+    }
+    check(UIManagerTestAccess::scriptedBrush(ui).GetSettings().output ==
+              ScriptedBrushSettings::Output::Normalized, "Script output did not select normalized.");
+    CameraController scriptCamera;
+    RouteScroll(&ui, scriptCamera, 0.0, 1.0, true, false, false, false);
+    frame();
+    check(UIManagerTestAccess::scriptedBrush(ui).GetSettings().output ==
+              ScriptedBrushSettings::Output::Elevation, "Script output did not respond to Shift+wheel.");
     const auto sliderPoint = panelClick("###ScriptParameter", 0);
     auto* panel = ImGui::FindWindowByName("###BrushParameters");
     const float midpoint = panel->DC.CursorStartPos.x + panel->ItemWidthDefault * 0.5F;

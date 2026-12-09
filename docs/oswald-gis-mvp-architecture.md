@@ -640,12 +640,20 @@ values and stages updates before writing; failures are reported in the panel
 without partial edits. The button is disabled during a stroke or without an
 active layer.
 
-With the pointer outside UI controls, Shift+wheel multiplies the brush radius
-by 1.1 per upward wheel step (and divides it by 1.1 per downward step);
-Ctrl+wheel adjusts falloff by 5 percentage points per step,
-within the panel's ranges, instead of zooming. These shortcuts also work for
-radius selection. If both modifiers are held, Shift takes precedence. Ordinary
-wheel input still zooms, and scrolling over UI controls remains with the UI.
+With the pointer outside UI controls, Alt+wheel multiplies the brush radius by
+1.1 per upward wheel step (and divides it by 1.1 per downward step); Ctrl+wheel
+adjusts falloff by 5 percentage points per step, within the panel's ranges.
+Alt takes precedence when both are held. Radius selection retains Shift+wheel
+for radius and Ctrl+wheel for falloff, with Shift taking precedence.
+
+In the brush parameters panel, select a slider, spin box or choice and use
+Shift+wheel or horizontal wheel input to adjust it, including with the pointer
+over the globe. Up and Down adjust the selected control while the panel has
+keyboard focus. Numeric adjustments are clamped to the control's range;
+integer and choice controls advance one item per whole step, linear float
+controls use one percent of their range, and logarithmic sliders step in log
+space. Text fields retain their normal editing behavior. Unmodified vertical
+wheel input still zooms outside UI controls.
 
 ### Raster Stamp
 

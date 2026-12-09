@@ -164,3 +164,5 @@ boundaries, script format, and build/test details.
 23. **Phase 23: Density map overlay**
 
 Render the mesh density as an optional overlay on the globe, using per-vertex spherical Voronoi cell areas to derive density values and the configured density colour map to visualize them. Add a View-menu toggle and an opacity control, and composite the overlay with the terrain and selection rendering without modifying terrain, selection, or mesh data. Keep the visualization current when the mesh changes and support both Orthographic and Equirectangular projections. 
+
+24. **Phase 24: Layer operations**

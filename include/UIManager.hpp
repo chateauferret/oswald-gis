@@ -49,7 +49,9 @@ public:
                stampActive_ || brushTools_.IsActive() ||
                selectionMode_ != SelectionMode::None;
     }
-    bool HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown, bool captureMouse);
+    bool HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown, bool captureMouse,
+                           bool altDown = false);
+    bool HandleBrushParameterScroll(double offset, bool captureMouse);
     bool HandleStampScroll(double yOffset, bool altDown, bool captureMouse);
     void SetCameraController(CameraController* camera) { camera_ = camera; }
     CameraController* GetCameraController() const { return camera_; }
@@ -116,6 +118,8 @@ private:
     void FillSelection(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderScriptEditor(ScriptedBrushTool& tool);
     void RenderScriptParameters(ScriptedBrushTool& tool, bool custom);
+    double BrushControlDelta(unsigned int id, bool discrete = false, bool spin = false);
+    bool BrushCombo(const char* label, int& value, const char* const* names, int count);
     void RenderScriptLibrary();
     void LoadScriptIntoEditor(const BrushScriptFile& file);
     BrushScriptFile CurrentScriptFile() const;
@@ -174,6 +178,11 @@ private:
     bool gridCancelRequested_ = false;
     UndoStack undoStack_;
     BrushToolManager brushTools_;
+    unsigned int selectedBrushControl_ = 0;
+    bool selectedBrushControlIsSpin_ = false;
+    double brushControlScroll_ = 0.0;
+    double brushControlRemainder_ = 0.0;
+    bool selectedBrushControlSeen_ = false;
     FilterManager filters_;
     std::optional<Stroke> stroke_;
     SelectionMode selectionMode_ = SelectionMode::None;

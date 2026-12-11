@@ -163,7 +163,7 @@ Recommended MVP additions are `nlohmann/json`, Earcut, and an extent index, alon
 
 ### B-01: Import geometry and collection policy (25.1, 25.3)
 
-**Decision: TBD.** One geometry family per layer or mixed families? Split mixed FeatureCollections, preserve them, or reject them? Define GeometryCollection/unsupported types, null/empty geometry, invalid rings, out-of-range/nonfinite coordinates, optional altitude/extra ordinates, and whole-import failure versus reported per-feature rejection.
+**Decision: TBD.** We will need mixed geometry families on the same layer so that we can easily put together a map of tectonic features, for example. Preserve mixed FeatureCollections, but provide an action which will split a vector layer into three, one for points, one for lines and one for polygons, so that we can export layers that are compatible with QGIS. The application shall reject null/empty geometry, invalid rings, and out-of-range/nonfinite coordinates. Where these occur in a file, the application shall import any objects that are valid and shall report to the user a list of those that could not be imported. For the time being, altitude and additional extra ordinates shall be ignored (this will be addressed in a future requirement).
 
 ### B-02: Attributes and feature IDs (25.1 to 25.3)
 

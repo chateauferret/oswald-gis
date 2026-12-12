@@ -163,19 +163,22 @@ Recommended MVP additions are `nlohmann/json`, Earcut, and an extent index, alon
 
 ### B-01: Import geometry and collection policy (25.1, 25.3)
 
-**Decision: TBD.** We will need mixed geometry families on the same layer so that we can easily put together a map of tectonic features, for example. Preserve mixed FeatureCollections, but provide an action which will split a vector layer into three, one for points, one for lines and one for polygons, so that we can export layers that are compatible with QGIS. The application shall reject null/empty geometry, invalid rings, and out-of-range/nonfinite coordinates. Where these occur in a file, the application shall import any objects that are valid and shall report to the user a list of those that could not be imported. For the time being, altitude and additional extra ordinates shall be ignored (this will be addressed in a future requirement).
+**Decision.** We will need mixed geometry families on the same layer so that we can easily put together a map of tectonic features, for example. Preserve mixed FeatureCollections, but provide an action which will split a vector layer into three, one for points, one for lines and one for polygons, so that we can export layers that are compatible with QGIS. The application shall reject null/empty geometry, invalid rings, and out-of-range/nonfinite coordinates. Where these occur in a file, the application shal import any objects that are valid and shall report to the user a list of those that could not be imported. For the time being, altitude and additional extra ordinates shall be ignored (this will be addressed in a future requirement).
 
 ### B-02: Attributes and feature IDs (25.1 to 25.3)
 
-**Decision: TBD.** Define null versus missing values, mixed property types, integer range/precision, nested objects/arrays, schema/type promotion, and round-trip preservation. Define handling of absent/duplicate/string/numeric external IDs, internal-ID stability, and copied-feature IDs.
+**Decision.** Define null versus missing values, mixed property types, integer range/precision, nested objects/arrays, schema/type promotion, and round-trip preservation. Define handling of absent/duplicate/string/numeric external IDs, internal-ID stability, and copied-feature IDs.
 
 ### B-03: Edge interpretation and export (25.1, 25.3, 25.4)
 
-**Decision: TBD.** Choose coordinate-linear versus great-circle source semantics and any import conversion. Define seam wrapping, coincident/antipodal endpoints, geodesic export densification/tolerance, and how source geometry is preserved independently of display tessellation.
+**Decision.** All worlds shall be modelled as spherical; oblateness 0. Vector objects shall be converted to this geometry (approximating WGS-84 as spherical is acceptable). They shall be interpreted as great-circle semantics and all points regarded as on the surface of the sphere. Lines with coincident endpoints shall be interpreted as polygons. 
+
+**TBD:** Define seam wrapping, coincident/antipodal endpoints, geodesic export densification/tolerance, and how source geometry is preserved independently of display tessellation.
 
 ### B-04: Polygon validity and global coverage (25.1, 25.4, 25.6)
 
 **Decision: TBD.** Specify MVP geographic limits or global patch splitting. Define antimeridian/polar/larger-than-hemisphere polygons, interior-side and winding rules, self-intersections, touching/overlapping rings, hole validity, repair versus rejection, and shared-boundary consistency. State which cases are supported and which produce explicit errors.
+
 
 ### B-05: Symbols, opacity, and rendering order (25.2, 25.4, 25.5)
 
@@ -183,7 +186,9 @@ Recommended MVP additions are `nlohmann/json`, Earcut, and an extent index, alon
 
 ### B-06: Layer commands and capabilities (25.2)
 
-**Decision: TBD.** Define vector create/import/export entry points, duplication/deletion confirmation, merge eligibility and schema/style reconciliation, mixed-type selected-layer actions, and allowed reorder operations. Explicitly reconcile vector operations with raster-oriented requirement 24, including unsupported/disabled commands and active-layer fallback.
+**Decision.** For now, access vector actions via a Vector menu; and "pens", analagous to raster "brushes" whose behaviour we'll define in TOML files in a similar way. Don't confirm duplication or deletion. 
+
+**TBD:** merge eligibility and schema/style reconciliation, mixed-type selected-layer actions, and allowed reorder operations. Explicitly reconcile vector operations with raster-oriented requirement 24, including unsupported/disabled commands and active-layer fallback.
 
 ### B-07: Identification and selection (25.2, 25.5)
 

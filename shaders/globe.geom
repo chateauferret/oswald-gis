@@ -10,6 +10,7 @@ in float vDensity[];
 in float vValidity[];
 in float vLayerWeight[];
 in float vCumulativeWeight[];
+in float vPositionElevation[];
 
 out float gElevation;
 out float gSelectionWeight;
@@ -36,7 +37,7 @@ void emitVertex(int index, float longitude, float offset) {
     vec3 position = vObjectPosition[index];
     if (uEquirectangular) {
         float latitude = asin(clamp(position.z, -1.0, 1.0));
-        position = vec3(longitude + offset, latitude, vElevation[index] * (0.025 / 32767.0));
+        position = vec3(longitude + offset, latitude, vPositionElevation[index] * (0.025 / 32767.0));
     }
     gl_Position = uModelViewProjection * vec4(position, 1.0);
     EmitVertex();

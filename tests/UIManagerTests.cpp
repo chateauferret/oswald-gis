@@ -566,8 +566,15 @@ void testLayerDisplayControls() {
                  std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
     const ImGuiSession imgui;
     auto& io = ImGui::GetIO();
+    std::string logged;
+    bool capture = false;
+    io.ClipboardUserData = &logged;
+    io.SetClipboardTextFn = [](void* data, const char* text) {
+        *static_cast<std::string*>(data) = text;
+    };
     const auto frame = [&] {
         ImGui::NewFrame();
+        if (capture) ImGui::LogToClipboard();
         ImGui::SetNextWindowSize(ImVec2(500.0F, 680.0F), ImGuiCond_Always);
         UIManagerTestAccess::renderLayers(ui, grid, renderer);
         ImGui::Render();
@@ -603,6 +610,45 @@ void testLayerDisplayControls() {
     const auto item = [&](const char* label) { return ImHashStr(label, 0, panel->GetID(0)); };
 
     auto slider = locate(panel, item("##Opacity"));
+    const auto mapControl = locate(panel, item("##SelectedColourMap"));
+    const auto blendControl = locate(panel, item("##BlendMode"));
+    const float rowHeight = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y;
+    check(std::abs(mapControl.x - slider.x) < 8.0F &&
+              std::abs(blendControl.x - slider.x) < 8.0F &&
+              std::abs(mapControl.y - slider.y - rowHeight) < 5.0F &&
+              std::abs(blendControl.y - mapControl.y - rowHeight) < 5.0F,
+          "Layer controls are not aligned in consecutive compact rows.");
+    io.AddMousePosEvent(panel->Pos.x + 5.0F, panel->Pos.y + 5.0F);
+    frame();
+    capture = true;
+    frame();
+    capture = false;
+    check(logged.find("default.map") == std::string::npos,
+          "Colour map name was displayed in the combo preview.");
+    io.AddMousePosEvent(mapControl.x, mapControl.y);
+    frame();
+    capture = true;
+    frame();
+    capture = false;
+    check(logged.find("default.map") != std::string::npos,
+          "Colour map name was not displayed in the hover tooltip.");
+    const auto defaultMap = ColorMap::Load(std::filesystem::path(OSWALD_RESOURCE_DIR) /
+                                           "assets/colormaps/default.map");
+    const auto stops = defaultMap.GetStops();
+    const ImU32 firstColor = ImGui::GetColorU32(
+        ImVec4(stops.front().y, stops.front().z, stops.front().w, 1.0F));
+    const ImU32 lastColor = ImGui::GetColorU32(
+        ImVec4(stops.back().y, stops.back().z, stops.back().w, 1.0F));
+    bool firstFound = false;
+    bool lastFound = false;
+    for (const auto& vertex : panel->DrawList->VtxBuffer) {
+        if (vertex.pos.y >= mapControl.y - 5.0F &&
+            vertex.pos.y <= mapControl.y + ImGui::GetFrameHeight()) {
+            firstFound |= vertex.col == firstColor;
+            lastFound |= vertex.col == lastColor;
+        }
+    }
+    check(firstFound && lastFound, "Colour map preview did not draw the gradient endpoints.");
     slider.x += 120.0F;
     click(slider);
     check(layer.GetOpacity() > 0.1F && layer.GetOpacity() < 0.9F,
@@ -611,6 +657,13 @@ void testLayerDisplayControls() {
     choose(panel, item("##SelectedColourMap"), "density.map");
     check(layer.GetColorMap() == "density.map" && layer.GetSelectionColorMap() == "grayscale.map",
           "List colour map did not change the selected-region map.");
+    io.AddMousePosEvent(mapControl.x, mapControl.y);
+    frame();
+    capture = true;
+    frame();
+    capture = false;
+    check(logged.find("density.map") != std::string::npos,
+          "Colour map tooltip did not update after changing the map.");
     choose(panel, item("##BlendMode"), "Custom");
     check(layer.GetBlendMode() == LayerBlendMode::Custom,
           "List blend control did not select Custom.");

@@ -161,7 +161,7 @@ boundaries, script format, and build/test details.
 
    24.5. **Properties**. Replace the existing Properties button (on the layer's panel itself) with this menu item. Move the editable Layer Name text field off the layer's panel into the Properties panel. Make the layer's name editable in the Layers list if it is double-clicked and commit any changes to the name when the field loses focus. Keep both displays in sync, including the draft while editing properties. Place a border around each layer's panel, using white for the active layer instead of an asterisk in its name.
 
-   24.6. **Layer panel**. Place the following controls onto each layer's panel in the Layers list and on the layer's Properties panel. Opacity blends the clamped elevation result with the lower composite, using zero where there is no lower data; 0% contributes no data. Custom currently renders as Replace and its button has no action.
+   24.6. **Layer panel**. Place the following controls onto each layer's panel in the Layers list and on the layer's Properties panel. Opacity blends each layer's colourmapped result over the lower colours or background without altering elevations; 0% is visually transparent. Custom currently renders as Replace and its button has no action.
 
       (a) an opacity slider (0 - 100%) on the layer's panel in the Layers list. Render the layer with the selected opacity;
       (b) a combo box for selecting the layer's primary (i.e. selected region) colour map;

@@ -1646,12 +1646,11 @@ std::optional<float> SphericalGrid::FindActiveCompositedElevation(
         }
         const bool hasData = layer->get() == activeLayer_ && !activeValidityPreview.empty()
             ? activeValidityPreview[vertexIndex] != 0 : (*layer)->HasData(vertexIndex);
-        if (hasData && (*layer)->GetOpacity() > 0.0F) {
+        if (hasData) {
             const float value = layer->get() == activeLayer_ && !activePreview.empty()
                 ? activePreview[vertexIndex] : (*layer)->GetValues()[vertexIndex];
             result = BlendElevations(result, value,
-                hasBase ? (*layer)->GetBlendMode() : LayerBlendMode::Overlay,
-                (*layer)->GetOpacity());
+                hasBase ? (*layer)->GetBlendMode() : LayerBlendMode::Overlay);
             hasBase = true;
         }
         if (layer->get() == activeLayer_) {
@@ -1807,14 +1806,13 @@ ElevationLayer& SphericalGrid::MergeDown(std::string_view name) {
     std::vector<float> merged((*found)->GetValueCount());
     std::vector<std::uint8_t> validity(merged.size());
     for (std::size_t index = 0; index < merged.size(); ++index) {
-        const bool upperValid = (*found)->HasData(index) && (*found)->GetOpacity() > 0.0F;
+        const bool upperValid = (*found)->HasData(index);
         const bool lowerValid = (*lower)->HasData(index);
         validity[index] = upperValid || lowerValid;
         merged[index] = upperValid
             ? BlendElevations(lowerValid ? (*lower)->GetValues()[index] : 0.0F,
                               (*found)->GetValues()[index],
-                              lowerValid ? (*found)->GetBlendMode() : LayerBlendMode::Overlay,
-                              (*found)->GetOpacity())
+                              lowerValid ? (*found)->GetBlendMode() : LayerBlendMode::Overlay)
             : (*lower)->GetValues()[index];
     }
     (*lower)->SetElevations(merged);

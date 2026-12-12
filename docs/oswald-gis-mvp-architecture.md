@@ -112,7 +112,7 @@ The software is structured strictly around a Model-View-Controller design patter
 ### 3.1 Component Responsibilities
 
 * **Model (`SphericalGrid`)**: Owns the CPU-side vertex buffers, topological edge connectivities, its data-layer collection, and the `nanoflann` 3D k-d tree index. `Layer` defines shared metadata, `RasterLayer` stores raster values, and each `ElevationLayer` has independent values synchronized with immutable mesh snapshots when active. Elevation- and selection-only snapshots share the geometry's immutable spatial index; it is rebuilt only when mesh geometry changes. The per-vertex selection channel remains separate from the layer collection. The model exposes cancellable grid generation, immutable snapshots, and spatial point sampling.
-* **View (`GlobeRenderer`)**: Manages GPU-side OpenGL resources (Vertex Array Objects, Vertex Buffer Objects, Element Buffer Objects). Each layer has a persistent elevation buffer, and brush previews update changed vertex ranges in the active layer. A compute shader combines visible elevations bottom-to-top before drawing, using the topmost contributing layer's selected/unselected colour maps. Replace, Add, Subtract (lower minus upper), Multiply, Minimum, and Maximum operate on elevations, not RGB colours; Custom currently uses Replace. Each operation clamps to [-32767, 32767], then its result is blended with the lower elevation by opacity. The bottommost contributing layer uses Replace against zero. Composition is cached until values, order, visibility, blend mode, or opacity changes. Selection, graticules, and rim shading are applied once, after composition.
+* **View (`GlobeRenderer`)**: Manages GPU-side OpenGL resources (Vertex Array Objects, Vertex Buffer Objects, Element Buffer Objects). Each layer has a persistent elevation buffer, and brush previews update changed vertex ranges in the active layer. A compute shader combines visible elevations bottom-to-top, retaining each layer's cumulative result for drawing with that layer's selected/unselected colour maps. Replace, Add, Subtract (lower minus upper), Multiply, Minimum, and Maximum operate on elevations, not RGB colours; Custom currently uses Replace. Each operation clamps to [-32767, 32767]; opacity blends the resulting colours, not elevations. The bottommost contributing layer uses Replace against zero. Composition is cached until values, order, visibility, blend mode, or zero-opacity coverage changes.
 * **Controller (`CameraController` & `UIManager`)**: Processes window input events. It translates 2D mouse drags into 3D camera rotations, handles double-click raycasts for globe re-centering, and renders Dear ImGui interface overlays.
 * **Scripting (`ScriptEngine`)**: Wraps exprtk so scripts can combine maths, control flow, string-valued choices, and noise to generate values. The engine owns one symbol table shared by all scripts it compiles. It stores numeric and string variables at stable addresses, binds caller-owned numeric variables, constants, and C++ functions (fixed arity 0–4 or variadic), and compiles source into a `CompiledScript`. Compiled scripts keep the engine state alive and can be evaluated repeatedly. Built-in `simplex`, `valuenoise`, `fbm`, `billow`, `valuefbm`, and `ridged` functions use the shared FastNoise2-backed `Noise` wrappers; `spectral` uses the cached FFT-filtered field. These functions use an engine-level uint64 seed, set from C++ because a double cannot represent every seed.
   * Compile failures raise `ScriptError` with 1-based line and column diagnostics. Unknown symbols, file/console I/O, and `return` statements are rejected. Strings and comparisons such as `mode == 'one'` are supported.
@@ -178,12 +178,14 @@ properties dialog also permits renaming. Both displays stay synchronized,
 including the properties draft, and valid edits commit on focus loss. Empty and
 duplicate names are rejected and reported. Each card and its Properties dialog
 provide opacity, the primary (selected-region) colour map, and the blend mode.
+Each card places these controls alongside their labels. The primary colour-map
+combo shows the map's gradient, with its name available on hover.
 The primary map is also used when there is no selection; the other map applies
-to unselected points when a selection exists. Opacity interpolates between the
-lower composite and the clamped blend result. Where no lower data exists the
-lower elevation is zero; 0% opacity contributes no data or colour map. Hover and
-composite exports follow the same elevation calculation; layer export remains
-raw and ignores opacity. Custom currently renders as Replace; its enabled `...`
+to unselected points when a selection exists. Opacity blends each layer's
+colourmapped result over the lower colours or background; it does not change
+data values, including at 0%. Hover, composite data exports and Merge Down use
+the full elevation blend independently of opacity; layer export remains raw.
+Custom currently renders as Replace; its enabled `...`
 button is reserved for future configuration.
 
 ---
@@ -1223,7 +1225,8 @@ numeric data. It shares the same cumulative-through-active-layer data,
 north-up global equirectangular extent, nearest-site sampling, resolution
 choices, file formats (PNG/BMP/TGA/TIFF), atomic staging, and overwrite checks.
 The active layer's colourmap is sampled using clamped, piecewise-linear stop
-interpolation, matching the globe shader. Output uses three 8-bit RGB channels;
+interpolation, matching the globe shader. This export ignores layer opacity and
+does not composite the colours of individual layers. Output uses three 8-bit RGB channels;
 TIFF image export always writes unsigned RGB bytes, independently of the data
 export precision choice, and includes the same GeoTIFF tags and sidecars.
 

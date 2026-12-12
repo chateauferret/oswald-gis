@@ -128,6 +128,12 @@ GlobeRenderer::Resources::~Resources() {
         (void)layer;
         glDeleteBuffers(1, &buffer);
     }
+    for (const auto& [layer, buffers] : layerCompositeBuffers) {
+        (void)layer;
+        glDeleteBuffers(1, &buffers.elevation);
+        glDeleteBuffers(1, &buffers.validity);
+        glDeleteBuffers(1, &buffers.coverage);
+    }
     for (const auto& [map, texture] : layerColorTextures) {
         (void)map;
         glDeleteTextures(1, &texture);
@@ -185,7 +191,7 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
             uniform(program, "uEquirectangular"),
             uniform(program, "uDensityEnabled"),
             uniform(program, "uDensityOpacity"),
-            uniform(program, "uLayerIndex"),
+            uniform(program, "uLayerOpacity"),
             uniform(program, "uLayerStack")};
         glProgramUniform1i(program, uniform(program, "uColorLut"), 1);
         glProgramUniform1i(program, uniform(program, "uSelectionColorLut"), 2);
@@ -198,9 +204,8 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
     resources_.compositeProgram = linkProgram(shaderDirectory / "elevation.comp");
     compositeCountLocation_ = uniform(resources_.compositeProgram, "uVertexCount");
     compositeModeLocation_ = uniform(resources_.compositeProgram, "uBlendMode");
-    compositeOpacityLocation_ = uniform(resources_.compositeProgram, "uOpacity");
     compositeFirstLocation_ = uniform(resources_.compositeProgram, "uFirstLayer");
-    compositeLayerLocation_ = uniform(resources_.compositeProgram, "uLayerIndex");
+    compositeVisibleLocation_ = uniform(resources_.compositeProgram, "uVisible");
     glCreateVertexArrays(1, &resources_.vao);
     glCreateBuffers(1, &resources_.positionBuffer);
     glCreateBuffers(1, &resources_.elevationBuffer);
@@ -231,6 +236,8 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
     glVertexArrayAttribBinding(resources_.vao, 4, 4);
     glVertexArrayAttribFormat(resources_.vao, 5, 1, GL_FLOAT, GL_FALSE, 0);
     glVertexArrayAttribBinding(resources_.vao, 5, 5);
+    glVertexArrayAttribFormat(resources_.vao, 6, 1, GL_FLOAT, GL_FALSE, 0);
+    glVertexArrayAttribBinding(resources_.vao, 6, 6);
     glVertexAttrib1f(4, 1.0F);
     glVertexArrayVertexBuffer(resources_.vao, 0, resources_.positionBuffer, 0, sizeof(glm::vec3));
     glVertexArrayVertexBuffer(resources_.vao, 1, resources_.elevationBuffer, 0, sizeof(float));
@@ -290,6 +297,12 @@ std::uint64_t GlobeRenderer::GetTerrainBufferBytes() const {
     for (const auto& entry : resources_.layerValidityBuffers) {
         addBuffer(entry.second);
     }
+    for (const auto& [layer, buffers] : resources_.layerCompositeBuffers) {
+        (void)layer;
+        addBuffer(buffers.elevation);
+        addBuffer(buffers.validity);
+        addBuffer(buffers.coverage);
+    }
     return total;
 }
 
@@ -337,6 +350,13 @@ void GlobeRenderer::UploadMesh(std::span<const GridVertex> vertices,
         glDeleteBuffers(1, &buffer);
     }
     resources_.layerValidityBuffers.clear();
+    for (const auto& [layer, buffers] : resources_.layerCompositeBuffers) {
+        (void)layer;
+        glDeleteBuffers(1, &buffers.elevation);
+        glDeleteBuffers(1, &buffers.validity);
+        glDeleteBuffers(1, &buffers.coverage);
+    }
+    resources_.layerCompositeBuffers.clear();
     resources_.layerValidityRevisions.clear();
     // The stack's buffers were just freed; callers re-establish it with SetLayerStack.
     ClearLayerStack();
@@ -647,6 +667,13 @@ void GlobeRenderer::SetLayerStack(std::vector<GlobeRenderLayer> layers) {
                 resources_.layerValidityBuffers.erase(validity);
             }
             resources_.layerValidityRevisions.erase(buffer->first);
+            const auto composite = resources_.layerCompositeBuffers.find(buffer->first);
+            if (composite != resources_.layerCompositeBuffers.end()) {
+                glDeleteBuffers(1, &composite->second.elevation);
+                glDeleteBuffers(1, &composite->second.validity);
+                glDeleteBuffers(1, &composite->second.coverage);
+                resources_.layerCompositeBuffers.erase(composite);
+            }
             buffer = resources_.layerElevationBuffers.erase(buffer);
         }
     }
@@ -666,6 +693,21 @@ void GlobeRenderer::SetLayerStack(std::vector<GlobeRenderLayer> layers) {
                 throw std::runtime_error("Could not allocate a layer validity buffer.");
             }
             resources_.layerValidityBuffers.emplace(layer.layer, validityBuffer);
+            Resources::LayerCompositeBuffers composite;
+            glCreateBuffers(1, &composite.elevation);
+            glCreateBuffers(1, &composite.validity);
+            glCreateBuffers(1, &composite.coverage);
+            if (composite.elevation == 0 || composite.validity == 0 || composite.coverage == 0) {
+                glDeleteBuffers(1, &composite.elevation);
+                glDeleteBuffers(1, &composite.validity);
+                glDeleteBuffers(1, &composite.coverage);
+                throw std::runtime_error("Could not allocate layer composite buffers.");
+            }
+            const auto bytes = bufferSize(layer.layer->GetValues());
+            glNamedBufferData(composite.elevation, bytes, nullptr, GL_DYNAMIC_DRAW);
+            glNamedBufferData(composite.validity, bytes, nullptr, GL_DYNAMIC_DRAW);
+            glNamedBufferData(composite.coverage, bytes, nullptr, GL_DYNAMIC_DRAW);
+            resources_.layerCompositeBuffers.emplace(layer.layer, composite);
             compositeDirty_ = true;
         }
         const auto revision = resources_.layerValidityRevisions.find(layer.layer);
@@ -842,17 +884,17 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     glBindVertexArray(resources_.vao);
     bool renderedLayer = false;
     if (layerStackEnabled_) {
-        std::vector<std::tuple<const ElevationLayer*, LayerBlendMode, float>> visibleLayers;
+        std::vector<std::tuple<const ElevationLayer*, LayerBlendMode, bool>> visibleLayers;
         std::vector<const GlobeRenderLayer*> renderLayers;
         for (auto layerIt = layerStack_.rbegin(); layerIt != layerStack_.rend(); ++layerIt) {
             const auto& layer = *layerIt;
             const bool hasData = validityPreviewLayer_ == layer.layer
                 ? validityPreviewHasData_ : layer.layer->HasAnyData();
-            if (!layer.layer->IsVisible() || !hasData || layer.layer->GetOpacity() == 0.0F) {
+            if (!layer.layer->IsVisible() || !hasData) {
                 continue;
             }
             visibleLayers.emplace_back(layer.layer, layer.layer->GetBlendMode(),
-                                       layer.layer->GetOpacity());
+                                       layer.layer->GetOpacity() > 0.0F);
             renderLayers.push_back(&layer);
         }
         if (!renderLayers.empty()) {
@@ -866,8 +908,7 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, resources_.compositeValidityBuffer);
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, resources_.compositeLayerBuffer);
                 bool hasBaseLayer = false;
-                float layerIndex = 0.0F;
-                for (const auto& [layer, mode, opacity] : visibleLayers) {
+                for (const auto& [layer, mode, contributesColor] : visibleLayers) {
                     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0,
                                      resources_.layerElevationBuffers.at(layer));
                     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2,
@@ -876,10 +917,12 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
                                        !hasBaseLayer);
                     glProgramUniform1i(resources_.compositeProgram, compositeModeLocation_,
                         static_cast<GLint>(hasBaseLayer ? mode : LayerBlendMode::Overlay));
-                    glProgramUniform1f(resources_.compositeProgram, compositeOpacityLocation_,
-                                       opacity);
-                    glProgramUniform1f(resources_.compositeProgram, compositeLayerLocation_,
-                                       layerIndex++);
+                    glProgramUniform1i(resources_.compositeProgram, compositeVisibleLocation_,
+                                       contributesColor);
+                    const auto& buffers = resources_.layerCompositeBuffers.at(layer);
+                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, buffers.elevation);
+                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, buffers.validity);
+                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, buffers.coverage);
                     glDispatchCompute(static_cast<GLuint>((vertexCount_ + 255) / 256), 1, 1);
                     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
                     hasBaseLayer = true;
@@ -890,24 +933,28 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, 0);
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, 0);
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, 0);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, 0);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, 0);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, 0);
                 composedLayers_ = std::move(visibleLayers);
                 compositeDirty_ = false;
             }
             glUseProgram(program);
-            glVertexArrayVertexBuffer(resources_.vao, 1,
+            glVertexArrayVertexBuffer(resources_.vao, 6,
                                       resources_.compositeElevationBuffer, 0, sizeof(float));
-            glVertexArrayVertexBuffer(resources_.vao, 4,
-                                      resources_.compositeValidityBuffer, 0, sizeof(float));
-            glVertexArrayVertexBuffer(resources_.vao, 5,
-                                      resources_.compositeLayerBuffer, 0, sizeof(float));
             glEnableVertexArrayAttrib(resources_.vao, 4);
             glEnableVertexArrayAttrib(resources_.vao, 5);
+            glEnableVertexArrayAttrib(resources_.vao, 6);
             glProgramUniform1i(program, locations.selectionActive,
                                selectionActive_ ? 1 : 0);
             glProgramUniform1i(program, locations.layerStack, 1);
             std::size_t firstLayer = 0;
             for (std::size_t i = 0; i < renderLayers.size(); ++i) {
-                if (renderLayers[i]->layer->HasAllData()) firstLayer = i;
+                const auto* layer = renderLayers[i]->layer;
+                if (layer != validityPreviewLayer_ && layer->HasAllData() &&
+                    layer->GetOpacity() == 1.0F) {
+                    firstLayer = i;
+                }
             }
             glEnable(GL_BLEND);
             glBlendEquation(GL_FUNC_ADD);
@@ -916,11 +963,14 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
             glDepthFunc(GL_LEQUAL);
             {
                 const LatencyGpuProfileScope timing(LatencyGpuStage::Globe);
-                // The shader normalizes each layer's interpolated weight by the
-                // cumulative weight, so successive passes produce a weighted colour.
                 for (std::size_t i = firstLayer; i < renderLayers.size(); ++i) {
                     const auto& layer = *renderLayers[i];
-                    glProgramUniform1f(program, locations.layerIndex, static_cast<float>(i));
+                    if (layer.layer->GetOpacity() == 0.0F) continue;
+                    const auto& buffers = resources_.layerCompositeBuffers.at(layer.layer);
+                    glVertexArrayVertexBuffer(resources_.vao, 1, buffers.elevation, 0, sizeof(float));
+                    glVertexArrayVertexBuffer(resources_.vao, 4, buffers.validity, 0, sizeof(float));
+                    glVertexArrayVertexBuffer(resources_.vao, 5, buffers.coverage, 0, sizeof(float));
+                    glProgramUniform1f(program, locations.layerOpacity, layer.layer->GetOpacity());
                     glBindTextureUnit(1, GetLayerTexture(*layer.colorMap, false));
                     glBindTextureUnit(2, GetLayerTexture(*layer.selectionColorMap, true));
                     glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
@@ -928,7 +978,8 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
             }
             glDisable(GL_BLEND);
             glDepthFunc(GL_LESS);
-            renderedLayer = true;
+            renderedLayer = std::any_of(renderLayers.begin(), renderLayers.end(),
+                [](const GlobeRenderLayer* layer) { return layer->layer->GetOpacity() > 0.0F; });
         }
     } else {
         glProgramUniform1i(program, locations.layerStack, 0);
@@ -944,6 +995,7 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     glVertexArrayVertexBuffer(resources_.vao, 1, resources_.elevationBuffer, 0, sizeof(float));
     glDisableVertexArrayAttrib(resources_.vao, 4);
     glDisableVertexArrayAttrib(resources_.vao, 5);
+    glDisableVertexArrayAttrib(resources_.vao, 6);
     glBindVertexArray(0);
 
     if (wireframeEnabled_ && wireVertexCount_ > 0 &&

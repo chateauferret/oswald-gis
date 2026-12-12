@@ -8,7 +8,6 @@ layout(location = 4) in float aValidity;
 layout(location = 5) in float aLayerIndex;
 
 uniform mat4 uModelViewProjection;
-uniform float uLayerIndex;
 uniform bool uLayerStack;
 
 out float gSelectionWeight;
@@ -25,7 +24,7 @@ void main() {
     gObjectPosition = aPos;
     gDensity = aDensity;
     gValidity = aValidity;
-    gLayerWeight = uLayerStack && aLayerIndex == uLayerIndex ? aValidity : 0.0;
-    gCumulativeWeight = uLayerStack && aLayerIndex <= uLayerIndex ? aValidity : 0.0;
+    gLayerWeight = aValidity;
+    gCumulativeWeight = aLayerIndex;
     gl_Position = uModelViewProjection * vec4(aPos, 1.0);
 }

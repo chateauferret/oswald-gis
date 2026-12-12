@@ -6,8 +6,8 @@ layout(location = 2) in float aSelectionWeight;
 layout(location = 3) in float aDensity;
 layout(location = 4) in float aValidity;
 layout(location = 5) in float aLayerIndex;
+layout(location = 6) in float aPositionElevation;
 
-uniform float uLayerIndex;
 uniform bool uLayerStack;
 
 out float vElevation;
@@ -16,6 +16,7 @@ out float vDensity;
 out float vValidity;
 out float vLayerWeight;
 out float vCumulativeWeight;
+out float vPositionElevation;
 out vec3 vObjectPosition;
 
 void main() {
@@ -23,8 +24,9 @@ void main() {
     vSelectionWeight = aSelectionWeight;
     vDensity = aDensity;
     vValidity = aValidity;
-    vLayerWeight = uLayerStack && aLayerIndex == uLayerIndex ? aValidity : 0.0;
-    vCumulativeWeight = uLayerStack && aLayerIndex <= uLayerIndex ? aValidity : 0.0;
+    vLayerWeight = aValidity;
+    vCumulativeWeight = aLayerIndex;
+    vPositionElevation = uLayerStack ? aPositionElevation : aElevation;
     vObjectPosition = aPos;
     gl_Position = vec4(aPos, 1.0);
 }

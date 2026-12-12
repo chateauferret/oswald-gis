@@ -14,13 +14,21 @@ layout(std430, binding = 3) buffer CompositeValidity {
     float compositeValidity[];
 };
 layout(std430, binding = 4) buffer CompositeLayer {
-    float compositeLayer[];
+    float compositeCoverage[];
+};
+layout(std430, binding = 5) writeonly buffer LayerElevation {
+    float layerElevation[];
+};
+layout(std430, binding = 6) writeonly buffer LayerValidity {
+    float layerValidity[];
+};
+layout(std430, binding = 7) writeonly buffer LayerCoverage {
+    float layerCoverage[];
 };
 uniform uint uVertexCount;
 uniform int uBlendMode;
-uniform float uOpacity;
 uniform bool uFirstLayer;
-uniform float uLayerIndex;
+uniform bool uVisible;
 
 void main() {
     uint index = gl_GlobalInvocationID.x;
@@ -30,9 +38,12 @@ void main() {
     if (uFirstLayer) {
         compositeValidity[index] = 0.0;
         composite[index] = 0.0;
-        compositeLayer[index] = -1.0;
+        compositeCoverage[index] = 0.0;
     }
+    layerElevation[index] = 0.0;
+    layerValidity[index] = 0.0;
     if (sourceValidity[index] == 0u) {
+        layerCoverage[index] = compositeCoverage[index];
         return;
     }
     float upper = source[index];
@@ -47,8 +58,12 @@ void main() {
     case 4: result = min(lower, upper); break;
     case 5: result = max(lower, upper); break;
     }
-    composite[index] = clamp(mix(lower, clamp(result, -32767.0, 32767.0),
-                                 uOpacity), -32767.0, 32767.0);
+    composite[index] = clamp(result, -32767.0, 32767.0);
     compositeValidity[index] = 1.0;
-    compositeLayer[index] = uLayerIndex;
+    if (uVisible) {
+        compositeCoverage[index] = 1.0;
+        layerElevation[index] = composite[index];
+        layerValidity[index] = 1.0;
+    }
+    layerCoverage[index] = compositeCoverage[index];
 }

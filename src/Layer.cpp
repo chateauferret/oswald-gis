@@ -49,10 +49,9 @@ void validateElevationValues(std::span<const float> elevations) {
 
 }
 
-float BlendElevations(float lower, float upper, LayerBlendMode mode, float opacity) {
-    if (!std::isfinite(lower) || !std::isfinite(upper) ||
-        !std::isfinite(opacity) || opacity < 0.0F || opacity > 1.0F) {
-        throw std::invalid_argument("Blended elevations and opacity must be finite and valid.");
+float BlendElevations(float lower, float upper, LayerBlendMode mode) {
+    if (!std::isfinite(lower) || !std::isfinite(upper)) {
+        throw std::invalid_argument("Blended elevations must be finite.");
     }
     float result = upper;
     switch (mode) {
@@ -65,8 +64,7 @@ float BlendElevations(float lower, float upper, LayerBlendMode mode, float opaci
     case LayerBlendMode::Maximum: result = std::max(lower, upper); break;
     default: throw std::invalid_argument("Layer blend mode is invalid.");
     }
-    return std::clamp(std::lerp(lower, std::clamp(result, -32767.0F, 32767.0F),
-                                opacity), -32767.0F, 32767.0F);
+    return std::clamp(result, -32767.0F, 32767.0F);
 }
 
 Layer::Layer(std::string name, std::string description, LayerType type,

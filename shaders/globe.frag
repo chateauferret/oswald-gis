@@ -21,6 +21,7 @@ uniform vec3 uGraticuleColor;
 uniform vec3 uHighlightedGraticuleColor;
 uniform bool uEquirectangular;
 uniform bool uLayerStack;
+uniform float uLayerOpacity;
 
 out vec4 FragColor;
 
@@ -94,5 +95,6 @@ void main() {
         float rim = pow(1.0 - facing, 3.0);
         color = mix(color, vec3(0.24, 0.62, 0.95), rim * 0.35);
     }
-    FragColor = vec4(color, uLayerStack ? gLayerWeight / gCumulativeWeight : 1.0);
+    FragColor = vec4(color, uLayerStack
+        ? uLayerOpacity * gLayerWeight / gCumulativeWeight : 1.0);
 }

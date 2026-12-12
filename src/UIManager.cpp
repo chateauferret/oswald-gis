@@ -2785,17 +2785,26 @@ void UIManager::RenameLayer(SphericalGrid& grid, ElevationLayer& layer,
 
 void UIManager::RenderLayerDisplayControls(ElevationLayer& layer, SphericalGrid& grid,
                                            GlobeRenderer& renderer, float width) {
+    const float labelWidth = ImGui::CalcTextSize("Selected colour map").x;
+    const float controlWidth = std::max(1.0F, width - labelWidth -
+                                               ImGui::GetStyle().ItemSpacing.x);
+    const auto label = [&](const char* text) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(text);
+        ImGui::SameLine(0.0F, labelWidth - ImGui::CalcTextSize(text).x +
+                                  ImGui::GetStyle().ItemSpacing.x);
+    };
     float opacity = layer.GetOpacity() * 100.0F;
-    ImGui::TextUnformatted("Opacity");
-    ImGui::SetNextItemWidth(width);
+    label("Opacity");
+    ImGui::SetNextItemWidth(controlWidth);
     if (ImGui::SliderFloat("##Opacity", &opacity, 0.0F, 100.0F, "%.0f%%")) {
         layer.SetOpacity(std::clamp(opacity / 100.0F, 0.0F, 1.0F));
     }
 
-    ImGui::TextUnformatted("Selected colour map");
-    ImGui::SetNextItemWidth(width);
+    label("Selected colour map");
+    ImGui::SetNextItemWidth(controlWidth);
     const std::string selectedMap(layer.GetColorMap());
-    if (ImGui::BeginCombo("##SelectedColourMap", selectedMap.c_str())) {
+    if (ImGui::BeginCombo("##SelectedColourMap", nullptr, ImGuiComboFlags_CustomPreview)) {
         try {
             std::vector<std::filesystem::path> maps;
             if (!colorMapDirectory_.empty()) {
@@ -2822,6 +2831,37 @@ void UIManager::RenderLayerDisplayControls(ElevationLayer& layer, SphericalGrid&
         }
         ImGui::EndCombo();
     }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", std::string(layer.GetColorMap()).c_str());
+    }
+    if (ImGui::BeginComboPreview()) {
+        if (!colorMapDirectory_.empty()) {
+            try {
+                const auto stops = GetColorMap(std::string(layer.GetColorMap())).GetStops();
+                const ImVec2 min = ImGui::GetCursorScreenPos();
+                const ImRect preview = ImGui::GetCurrentContext()->ComboPreviewData.PreviewRect;
+                const ImVec2 max(preview.Max.x - ImGui::GetStyle().FramePadding.x,
+                                 preview.Max.y - ImGui::GetStyle().FramePadding.y);
+                const float gradientWidth = std::max(0.0F, max.x - min.x);
+                const auto color = [](const glm::vec4& stop) {
+                    return ImGui::GetColorU32(ImVec4(stop.y, stop.z, stop.w, 1.0F));
+                };
+                for (std::size_t i = 1; i < stops.size(); ++i) {
+                    const float left = min.x + gradientWidth * (stops[i - 1].x + 32767.0F) /
+                                                   65534.0F;
+                    const float right = min.x + gradientWidth * (stops[i].x + 32767.0F) /
+                                                    65534.0F;
+                    ImGui::GetWindowDrawList()->AddRectFilledMultiColor(
+                        ImVec2(left, min.y), ImVec2(right, max.y),
+                        color(stops[i - 1]), color(stops[i]), color(stops[i]),
+                        color(stops[i - 1]));
+                }
+            } catch (const std::exception& error) {
+                layerError_ = error.what();
+            }
+        }
+        ImGui::EndComboPreview();
+    }
 
     constexpr std::array names{"Replace", "Add", "Subtract", "Minimum", "Maximum",
                                "Multiply", "Custom"};
@@ -2832,8 +2872,8 @@ void UIManager::RenderLayerDisplayControls(ElevationLayer& layer, SphericalGrid&
     const auto current = std::find(modes.begin(), modes.end(), layer.GetBlendMode());
     const auto index = static_cast<std::size_t>(std::distance(modes.begin(), current));
     const float buttonWidth = ImGui::CalcTextSize("...").x + 2.0F * ImGui::GetStyle().FramePadding.x;
-    ImGui::TextUnformatted("Blend mode");
-    ImGui::SetNextItemWidth(std::max(1.0F, width - buttonWidth -
+    label("Blend mode");
+    ImGui::SetNextItemWidth(std::max(1.0F, controlWidth - buttonWidth -
                                             ImGui::GetStyle().ItemSpacing.x));
     if (ImGui::BeginCombo("##BlendMode", names.at(index))) {
         for (std::size_t i = 0; i < modes.size(); ++i) {
@@ -4109,7 +4149,8 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
             } else if (imageExport) {
                 ImGui::Checkbox("Include selection highlighting", &exportSelectionHighlight_);
                 ImGui::TextWrapped("8-bit RGB through the active layer's colourmap. "
-                                   "Selection highlighting matches the globe's colourmaps and weights. "
+                                   "Selection highlighting uses the active layer's colourmaps and weights. "
+                                   "Layer opacity is ignored. "
                                    "No graticule or globe lighting is included.");
             } else if (exportFormat_ != 3 || exportTiffSampleType_ == 0) {
                 ImGui::TextWrapped("8-bit grayscale: -32767 = black, +32767 = white "

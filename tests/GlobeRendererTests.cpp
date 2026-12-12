@@ -696,6 +696,23 @@ void testMaskedLayerColorMaps(int width, int height, const TemporaryDirectory& t
                 check(near(pixel(sampleX[i], sampleY), reference[i]),
                       "Partial coverage used the wrong layer or selection colour map.");
             }
+            top.SetVisible(false);
+            clear();
+            renderer.Draw(width, height);
+            const auto lowerAtTop = pixel(sampleX[2], sampleY);
+            top.SetVisible(true);
+            top.SetOpacity(0.5F);
+            clear();
+            renderer.Draw(width, height);
+            const auto halfTop = pixel(sampleX[2], sampleY);
+            for (std::size_t channel = 0; channel < halfTop.size(); ++channel) {
+                check(std::abs(halfTop[channel] -
+                               (lowerAtTop[channel] + reference[2][channel]) * 0.5F) <= 2,
+                      "Masked translucent layer did not blend its mapped colour.");
+            }
+            top.SetOpacity(1.0F);
+            clear();
+            renderer.Draw(width, height);
             if (!active) {
                 bool redGreenTransition = false;
                 bool greenBlueTransition = false;
@@ -890,16 +907,48 @@ void testGpu() {
     }
     topLayer.SetOpacity(0.5F);
     for (const auto& [mode, elevation] : std::array{
-             std::pair{LayerBlendMode::Overlay, 5500.0F},
-             std::pair{LayerBlendMode::Add, 6000.0F},
-             std::pair{LayerBlendMode::Subtract, -4000.0F},
+             std::pair{LayerBlendMode::Overlay, 10000.0F},
+             std::pair{LayerBlendMode::Add, 11000.0F},
+             std::pair{LayerBlendMode::Subtract, -9000.0F},
              std::pair{LayerBlendMode::Minimum, 1000.0F},
-             std::pair{LayerBlendMode::Maximum, 5500.0F},
-             std::pair{LayerBlendMode::Multiply, 16883.5F},
-             std::pair{LayerBlendMode::Custom, 5500.0F}}) {
+             std::pair{LayerBlendMode::Maximum, 10000.0F},
+             std::pair{LayerBlendMode::Multiply, 32767.0F},
+             std::pair{LayerBlendMode::Custom, 10000.0F}}) {
         topLayer.SetBlendMode(mode);
-        checkElevationPixel(elevation);
+        for (const bool equirectangular : {false, true}) {
+            renderer.SetEquirectangular(equirectangular);
+            clear();
+            renderer.Draw(width, height);
+            const auto actual = palettePixel(width, height);
+            const auto expected = glm::mix(grayscaleMap.Sample(1000), defaultMap.Sample(elevation), 0.5F);
+            for (int channel = 0; channel < 3; ++channel) {
+                check(std::abs(actual[channel] - expected[channel] * 255.0F) <= 2,
+                      "Layer opacity did not blend mapped colours.");
+            }
+        }
     }
+    renderer.SetEquirectangular(false);
+    topLayer.SetBlendMode(LayerBlendMode::Add);
+    for (const float opacity : {0.25F, 0.75F}) {
+        baseLayer.SetOpacity(0.5F);
+        topLayer.SetOpacity(opacity);
+        for (const bool equirectangular : {false, true}) {
+            renderer.SetEquirectangular(equirectangular);
+            clear();
+            renderer.Draw(width, height);
+            const auto actual = palettePixel(width, height);
+            const glm::vec3 background(corner[0] / 255.0F, corner[1] / 255.0F,
+                                       corner[2] / 255.0F);
+            const auto lower = glm::mix(background, grayscaleMap.Sample(1000), 0.5F);
+            const auto expected = glm::mix(lower, defaultMap.Sample(11000), opacity);
+            for (int channel = 0; channel < 3; ++channel) {
+                check(std::abs(actual[channel] - expected[channel] * 255.0F) <= 2,
+                      "Translucent layers did not composite mapped colours over the background.");
+            }
+        }
+    }
+    renderer.SetEquirectangular(false);
+    baseLayer.SetOpacity(1.0F);
     topLayer.SetBlendMode(LayerBlendMode::Add);
     topLayer.SetOpacity(1.0F);
     checkElevationPixel(11000);
@@ -919,12 +968,24 @@ void testGpu() {
           "A zero-opacity layer stack did not reveal the background.");
     baseLayer.SetOpacity(1.0F);
     topLayer.SetOpacity(1.0F);
+    baseLayer.SetOpacity(0.0F);
+    topLayer.SetBlendMode(LayerBlendMode::Add);
+    checkElevationPixel(11000);
+    baseLayer.SetOpacity(1.0F);
     baseLayer.SetVisible(false);
     topLayer.SetOpacity(0.5F);
     topLayer.SetBlendMode(LayerBlendMode::Custom);
     for (const bool equirectangular : {false, true}) {
         renderer.SetEquirectangular(equirectangular);
-        checkElevationPixel(5000);
+        clear();
+        renderer.Draw(width, height);
+        const auto actual = palettePixel(width, height);
+        const auto mapped = defaultMap.Sample(10000);
+        for (int channel = 0; channel < 3; ++channel) {
+            const float expected = (mapped[channel] * 255.0F + corner[channel]) * 0.5F;
+            check(std::abs(actual[channel] - expected) <= 2,
+                  "A translucent standalone layer did not blend over the background.");
+        }
     }
     renderer.SetEquirectangular(false);
     baseLayer.SetVisible(true);

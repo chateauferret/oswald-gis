@@ -91,6 +91,12 @@ private:
         GLuint densityColorTexture = 0;
         std::unordered_map<const ElevationLayer*, GLuint> layerElevationBuffers;
         std::unordered_map<const ElevationLayer*, GLuint> layerValidityBuffers;
+        struct LayerCompositeBuffers {
+            GLuint elevation = 0;
+            GLuint validity = 0;
+            GLuint coverage = 0;
+        };
+        std::unordered_map<const ElevationLayer*, LayerCompositeBuffers> layerCompositeBuffers;
         std::unordered_map<const ElevationLayer*, std::uint64_t> layerValidityRevisions;
         std::unordered_map<const ColorMap*, GLuint> layerColorTextures;
         std::unordered_map<const ColorMap*, GLuint> layerSelectionColorTextures;
@@ -113,18 +119,17 @@ private:
         GLint equirectangular;
         GLint densityEnabled;
         GLint densityOpacity;
-        GLint layerIndex;
+        GLint layerOpacity;
         GLint layerStack;
     };
     GlobeUniforms globeUniforms_{};
     GlobeUniforms mapUniforms_{};
     GLint compositeCountLocation_ = -1;
     GLint compositeModeLocation_ = -1;
-    GLint compositeOpacityLocation_ = -1;
     GLint compositeFirstLocation_ = -1;
-    GLint compositeLayerLocation_ = -1;
+    GLint compositeVisibleLocation_ = -1;
     bool compositeDirty_ = true;
-    std::vector<std::tuple<const ElevationLayer*, LayerBlendMode, float>> composedLayers_;
+    std::vector<std::tuple<const ElevationLayer*, LayerBlendMode, bool>> composedLayers_;
     GLsizei indexCount_ = 0;
     std::size_t vertexCount_ = 0;
     bool hasColorMap_ = false;

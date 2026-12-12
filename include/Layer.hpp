@@ -24,7 +24,7 @@ enum class LayerBlendMode {
     Custom
 };
 
-float BlendElevations(float lower, float upper, LayerBlendMode mode, float opacity = 1.0F);
+float BlendElevations(float lower, float upper, LayerBlendMode mode);
 
 enum class LayerDataType {
     Float32

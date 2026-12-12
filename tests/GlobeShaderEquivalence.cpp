@@ -127,6 +127,8 @@ int main() {
         ElevationLayer top("top", "default.map", "grayscale.map",
                            std::vector<float>(vertexCount, 500.0F));
         top.SetBlendMode(LayerBlendMode::Add);
+        base.SetOpacity(0.65F);
+        top.SetOpacity(0.45F);
         for (auto* renderer : {&reference, &variant}) {
             renderer->SetLayerStack({GlobeRenderLayer(top, color, selection),
                                      GlobeRenderLayer(base, color, selection)});

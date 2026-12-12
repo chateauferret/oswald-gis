@@ -209,9 +209,9 @@ void testMergeDown() {
     grid.GetElevationLayer().SetOpacity(0.5F);
     grid.GetElevationLayer().SetBlendMode(LayerBlendMode::Add);
     const auto& opacityMerged = grid.MergeDown();
-    check(opacityMerged.GetValues()[0] == 2000.0F &&
-              opacityMerged.GetValues()[2] == 1000.0F,
-          "Merge down did not apply upper opacity to valid and missing lower data.");
+    check(opacityMerged.GetValues()[0] == 3000.0F &&
+              opacityMerged.GetValues()[2] == 2000.0F,
+          "Merge down applied display opacity to layer data.");
 }
 
 void testValidityResampling() {
@@ -293,11 +293,8 @@ void testElevationComposition() {
           BlendElevations(-32767, 1, LayerBlendMode::Subtract) == -32767 &&
           BlendElevations(-32767, 2, LayerBlendMode::Multiply) == -32767,
           "Composited elevations exceeded the supported range.");
-    check(BlendElevations(1000, 200, LayerBlendMode::Overlay, 0.5F) == 600 &&
-          BlendElevations(1000, 200, LayerBlendMode::Add, 0.5F) == 1100 &&
-          BlendElevations(1000, 200, LayerBlendMode::Custom, 0.5F) == 600 &&
-          BlendElevations(1000, 200, LayerBlendMode::Multiply, 0.0F) == 1000,
-          "Opacity or Custom fallback produced the wrong elevation.");
+    check(BlendElevations(1000, 200, LayerBlendMode::Custom) == 200,
+          "Custom fallback produced the wrong elevation.");
 
     SphericalGrid grid({1000, 0.0, 104});
     const auto count = grid.GetSnapshot()->GetVertices().size();
@@ -318,14 +315,14 @@ void testElevationComposition() {
           "Composited hover preview changed stored layer data or ignored the preview.");
     grid.SetElevations(preview);
     offset.SetOpacity(0.5F);
-    check(grid.GetActiveCompositedElevation(0) == 1100.0F,
-          "Composited hover ignored opacity.");
+    check(grid.GetActiveCompositedElevation(0) == 1200.0F,
+          "Composited hover applied display opacity to the elevation.");
     offset.SetOpacity(0.0F);
-    check(grid.GetActiveCompositedElevation(0) == 1000.0F,
-          "A zero-opacity layer obscured the lower elevation.");
+    check(grid.GetActiveCompositedElevation(0) == 1200.0F,
+          "A zero-opacity layer was omitted from the data composite.");
     grid.GetLayers()[1]->SetOpacity(0.0F);
-    check(!grid.FindActiveCompositedElevation(0),
-          "Zero-opacity layers were reported as visible data.");
+    check(grid.FindActiveCompositedElevation(0) == 1200.0F,
+          "Zero-opacity layers were omitted from the data composite.");
     grid.GetLayers()[1]->SetOpacity(1.0F);
     offset.SetOpacity(1.0F);
     std::vector<std::uint8_t> validity(count, 1);

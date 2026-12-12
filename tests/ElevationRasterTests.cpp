@@ -411,6 +411,7 @@ void testImageExport() {
     grid.SetSelectionWeights(weights, true);
     auto& offset = grid.AddElevationLayer("Offset", "image.map", "selection.map");
     offset.SetBlendMode(LayerBlendMode::Add);
+    offset.SetOpacity(0.0F);
     grid.SetElevations(std::vector<float>(weights.size(), 1000.0F));
     offset.SetValidity(std::vector<std::uint8_t>(weights.size(), 1));
     grid.AddElevationLayer("Excluded", "image.map", "selection.map");

@@ -167,3 +167,89 @@ boundaries, script format, and build/test details.
       (b) a combo box for selecting the layer's primary (i.e. selected region) colour map;
       (c) a combo box the layer's blend mode: replace, add, subtract, minimum, maximum, multiply, custom. Place a "..." button next to this combo box, enabled only if "custom" is selected. Don't attach any behaviour to the button for the moment. 
 
+25. **Python automation: contracts and operations foundation**. Implement application orchestration, not a replacement for exprtk brushes. Follow [architecture section 11](./docs/oswald-gis-mvp-architecture.md#11-proposed-python-application-automation) and the [proposed Python API](./docs/oswald-gis-python-api.md). Requirements 25–31 are an ordered implementation plan, not implemented functionality. Linux is the initial development and acceptance platform; Windows deployment is deferred to [the backlog](./docs/oswald-gis-backlog.md#windows-deployment-after-linux-automation). The backlog's vector items retain their historical numbering and are not active requirements 25–26.
+
+   25.1. **Freeze the first contract**. Select the initial operations (project/layer queries, selection clear/by-value, Elevation brush fill, and one native filter). Fix API/protocol v1 names, supported Python range, strict settings schemas, full-range uint64 seed encoding, error categories, revision preconditions, writer ownership, and resource limits. Record unsupported capabilities explicitly; do not implement the entire proposed API at once.
+
+   Contract recorded in [the v1 contract and regression inventory](./docs/oswald-gis-automation-v1-contract.md). The initial native filter is Fill; this slice uses explicit active targets and CPU processing. Runtime enforcement belongs to the later service/protocol/client stages.
+
+   25.2. **Establish regression evidence**. Inventory the selected UI paths and their target-layer, selection, validity, backend, failure, renderer, and undo behavior. Add focused tests and capture existing behavior before extracting it. Audit current actions that clear history; do not silently change them or advertise transaction eligibility.
+
+   The same document inventories the existing UI paths and all ten history-clear sites. `automation_baseline_ui` adds focused backend/selection/failure/history regressions alongside existing model, script, NoData, dialog and renderer suites; no service extraction is part of this stage.
+
+   25.3. **Extract the operations service**. Move selected application logic out of private `UIManager` handlers into dedicated C++ modules. UI and automation must invoke the same validated service. Separate presentation from native preparation, commit, and renderer synchronization; do not expose unrestricted model mutations. Keep `oswald_model` and exprtk brushes independent of Python dependencies.
+
+   25.4. **Introduce identity and revisions**. Provide document-scoped stable layer IDs, immutable query descriptions, document/mesh revisions, and stale-handle checks. Renaming/reordering preserves layer identity; deletion and document replacement invalidate handles. Define ID behavior through undo/redo and whether IDs persist across project saves, including any required file-version migration.
+
+   25.5. **Acceptance gate**. Build and run focused CPU and UI/GPU tests after each extraction. Demonstrate unchanged UI behavior, atomic selected operations, correct explicit targets, and no changes to brush evaluation. Complete this gate before adding IPC.
+
+26. **Local automation protocol and execution ownership**.
+
+   26.1. **Transport abstraction**. Define framed request/reply/event interfaces independent of sockets. Implement private Unix-domain sockets on Linux first. Keep endpoint setup, process control, and filesystem permissions behind platform adapters so Windows named pipes can be added later without changing public operations.
+
+   26.2. **Handshake and authorization**. Negotiate protocol/API versions, capabilities, client identity, limits and run-scoped permissions. Use protected credential delivery, restrictive endpoint permissions, validated bounded JSON, and no pickle. Do not expose an unauthenticated network listener or log connection secrets.
+
+   26.3. **Request lifecycle**. Implement IDs, structured errors, bounded queues, progress events, and mutation deduplication/status reconciliation. Define timeout and disconnect behavior before enabling mutations. A lost reply must not cause a client to blindly repeat a committed edit.
+
+   26.4. **Writer lease and commit authority**. Initially permit one automation writer per document. Gate conflicting UI edits and lifecycle/history actions while its job runs, but retain navigation. CPU jobs prepare immutable results; commits and OpenGL work run on their owning thread. Reject stale prepared results and revoke commit authority on cancellation/disconnect.
+
+   26.5. **Acceptance gate**. Use a small protocol test client to verify incompatible versions, malformed/oversized messages, unauthorized requests, queue limits, duplicate requests, and disconnect before/during/after commit. Confirm the UI does not block waiting for a client.
+
+27. **Python client, managed runner, and first end-to-end macro**.
+
+   27.1. **Typed client**. Create a pure-Python `oswald` package with connection/session management, immutable descriptions, layer references, strict keyword settings, typed errors, and capability discovery. Default calls wait in the Python process, not the UI thread. Ship typing information and version compatibility tests.
+
+   27.2. **Runner lifecycle**. Launch a fresh Python process per macro using an explicitly selected interpreter, without shell-command construction. Supply credentials through a protected channel and capture bounded stdout/stderr/tracebacks. Initially support trusted scripts only; never execute code automatically when opening a project.
+
+   27.3. **Macro UI**. Add explicit script selection and Run/Stop controls, progress and current-operation display, and readable source/operation errors. Keep runner and tool/brush settings separate. Prevent simultaneous macro writers and report interpreter/startup failures without losing the document.
+
+   27.4. **First workflow**. Query a layer, select by raw elevation, apply the shipped Elevation brush over that selection, apply the selected native filter, and clear selection. Resolve stable brush/filter IDs and validate parameters without modifying pending UI drafts. Preserve selection feathering once, validity, full-range seeds, and native backend rules.
+
+   27.5. **Acceptance gate**. Compare UI and Python results, selection and validity, unchanged other layers, and history entries. Test script errors, invalid settings, absent layers, runner crashes, repeated runs, and preserved exprtk brush behavior.
+
+28. **Jobs, cancellation, and operation-level history**.
+
+   28.1. **Job API**. Add optional nonblocking submission with status, wait, result, cancel, and progress. Use native asynchronous preparation or chunking for expensive work; moving Python to another process alone does not make a native UI operation responsive.
+
+   28.2. **Stop and disconnect**. Revoke further submissions/commits, request native cancellation, discard uncommitted data, and terminate the managed runner after a defined grace period. Manage child-process cleanup. Establish measurable cancellation targets per algorithm; do not forcibly terminate native worker threads.
+
+   28.3. **History**. Each changed operation records one undoable command; failure leaves the operation unchanged. Earlier successful macro operations remain undoable on later failure. Redo restores recorded results without rereading scripts/files or rerunning random generation. Budget prepared results and history separately.
+
+   28.4. **Acceptance gate**. Test cancellation at preparation and commit boundaries, no late commits after revocation, active-layer changes and handle invalidation, history correctness, UI responsiveness, and resource/log limits. This is the Linux macro MVP gate, before scientific interchange expansion.
+
+29. **Precision-preserving scientific terrain interchange**.
+
+   29.1. **Freeze geography and units**. Define global equirectangular bounds, longitude-first axes, north-up orientation, pixel edges/centres, affine transforms, sampling, explicit metre/foot conversion, planet radius, CRS policy and NoData/validity. Verify known geographic sites in both views. Do not silently assign Earth/WGS 84 semantics to fictional planets.
+
+   29.2. **Immutable artifacts**. Implement a numeric Float32 interchange path distinct from existing artwork/layer export limits. Include raw/cumulative source choice, manifests, hashes, document/layer identities and revisions, and optional independent selection weights. Begin with files, not large JSON arrays or writable shared buffers.
+
+   29.3. **Validated import**. Prefer a new target layer. Validate dimensions, geography, physical units, validity, finite values, range policy, coverage, selection application and expected revisions before an atomic undoable commit. Reject unsupported reprojection/regional transforms explicitly.
+
+   29.4. **Publication and cleanup**. Define authorized paths, explicit overwrite behavior, size limits, staging, artifact retention and partial-publication reporting. Save/export stay outside document transactions and are not undone; a raster/manifest/sidecar set is not automatically an atomic filesystem batch.
+
+   29.5. **Acceptance gate**. Test fractional heights, valid zero versus NoData, unit conversion, polar/antimeridian orientation, corrupt artifacts, stale outputs, failure safety, and round-trip resampling tolerances. Confirm neither export nor failed import changes terrain or selection.
+
+30. **External QGIS/notebook clients and AI terrain workflows**.
+
+   30.1. **Explicit external connection**. Add user-approved pairing and revocable connection profiles for the same pure-Python client/protocol. Test within QGIS's interpreter and notebooks without requiring their Python ABI or packages in the editor. Preserve one-writer ownership and enforce server-side permissions.
+
+   30.2. **QGIS round trip**. Provide an example exporting numeric terrain, loading/processing it externally, and importing the result. QGIS/GDAL/PROJ handle external reprojection; validate returned geography. Respect PyQGIS GUI threading rules. Verify Earth/custom spherical/unassigned CRS policies and document spherical versus ellipsoidal measurement differences.
+
+   30.3. **AI workflow example**. Export immutable conditioning terrain/masks, run an explicitly selected external model environment, invert normalization into physical elevations, and import a validated new layer. Record available model/weight identity, input/output hashes, settings, seeds, transforms, units, device/framework versions and source revisions. Do not hold a document transaction during inference or download weights implicitly.
+
+   30.4. **Stale and regional results**. Reject stale imports rather than silently rebasing. Initially require global equirectangular exchange. Agree crop projection, bounds, seam handling, padding, masks and merge semantics before adding regional AI patches. External CUDA/OpenGL resource contention remains an explicit operational concern.
+
+   30.5. **Acceptance gate**. Demonstrate a QGIS and a notebook round trip on Linux, then a model-result import without embedding model frameworks. Reopening/redo must use stored terrain without requiring external packages or inference. Identical seeds are not a cross-device reproducibility guarantee.
+
+31. **Bounded transactions, expanded operations, and Linux release gate**.
+
+   31.1. **Transactions**. Only after operation-level history is reliable, implement bounded staging or proven rollback for an explicit eligible set. Initially prohibit nesting; reject unsupported operations before execution. Roll back on failure/disconnect, including selection, validity, identities and metadata as applicable. Command grouping alone is insufficient.
+
+   31.2. **Incremental coverage**. Expand layer operations, project metadata/lifecycle, filters and mesh jobs one at a time through the shared service, with descriptors and focused tests. Keep open/new and external file/model effects outside transactions. Address history-clearing actions explicitly before exposing them as reversible operations.
+
+   31.3. **Packaging**. Define relocatable application resources, writable user libraries/data, an optional managed Python environment, supported Python versions and pinned optional package sets. No system Python mutation or mandatory QGIS/AI dependency. Document user-environment compatibility limits and trusted-script privileges.
+
+   31.4. **Linux acceptance**. Run a clean-install workflow with no source checkout, verify protocol/client compatibility, permissions, limits, cancellation/disconnect, history, persistence, scientific interchange and selected external examples. Record performance/memory limits and known unsupported capabilities. Each independent stage requires build/test evidence; documentation must distinguish shipped and proposed features.
+
+   31.5. **Deferred work**. Address Windows only after the Linux release gate, using the backlog checklist. Bulk arrays/shared memory, persistent consoles, vector automation, hostile-code sandboxing, remote access and headless execution require separately agreed scope; they are not implicit obligations of API v1.
+

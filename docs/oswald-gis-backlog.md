@@ -58,3 +58,59 @@
    26.4. **Attribute table**. Add a sortable/filterable table linked to feature selection, using the existing typed attributes and inspector. Complete read/edit, filtering, and selection behaviour in B-17.
 
    26.5. **Vector-to-elevation rasterization**. Burn vector points, paths, or polygons into an elevation layer through an explicit undoable conversion; never mutate authoritative vectors as a side effect of display. Complete value, width, coverage, selection, blend, and target-layer semantics in B-18.
+
+## Windows deployment: after Linux automation
+
+**Deferred:** Linux is the primary development and initial acceptance environment,
+not the intended exclusive deployment platform. Address Windows once the Linux
+implementation and release gate in [requirements 25–31](../roadmap.md) are working.
+Windows support is not currently certified. Keep shared model, operations, history
+and protocol contracts platform-independent while implementing Linux first.
+
+1. **Native build and dependencies.** Establish Windows 11 x64 with Visual Studio
+   2022/MSVC, CMake 4+ and Ninja as the initial validation target. Supply pinned
+   libtiff/libpng dependencies (for example via vcpkg), consistent architecture and
+   runtime settings, and validate FetchContent dependencies. Add native Windows CI
+   for builds and focused portable CPU tests. Cross-compilation does not replace
+   native runtime validation.
+2. **Graphics and desktop behavior.** Retain GLFW/GLAD/OpenGL 4.5 Core. Require a
+   compatible GPU/vendor driver, not Microsoft's basic display driver. Report
+   context-creation failures clearly. Test Intel/AMD/NVIDIA where available, DPI
+   scaling, input, resize and suspend/resume. GPU/UI acceptance needs an appropriate
+   Windows machine; a hosted CI build alone cannot certify rendering.
+3. **Relocatable packaging.** Install executable, dependent DLLs, shaders, palettes
+   and shipped brushes without source/build absolute-path dependencies. Locate
+   resources relative to the executable, not the working directory. Use Windows
+   user-data locations for writable libraries/settings/logs/caches; package the
+   applicable Visual C++ runtime. Test a clean machine without development tools.
+4. **Filesystem correctness.** Audit Unicode/spaces, drive/UNC paths, filename case
+   collisions, long-path policy, locks and cleanup. Verify atomic replacement of
+   existing files on the selected Windows implementation/filesystem, including
+   failure when an output is open. Preserve old files on failed saves; never use
+   delete-first replacement. Check manifests/sidecars and partial-export cleanup.
+5. **Platform services.** Replace Linux `/proc` memory queries with
+   `GlobalMemoryStatusEx`/`GetProcessMemoryInfo` adapters. Review other OS-specific
+   assumptions without introducing platform dependencies into terrain algorithms.
+6. **Automation transport.** Add Windows named pipes behind the Linux transport
+   abstraction, with current-user access control and remote-client rejection.
+   Preserve identical framing, version negotiation, credentials, limits and
+   authorization. Choose/test a Python named-pipe adapter (standard-library
+   `ctypes` or an explicitly declared optional dependency); `oswald.connect()`
+   remains transport-independent. Securely store paired profiles with Windows ACLs.
+7. **Runner lifecycle.** Launch interpreters without shell construction or secrets
+   in arguments. Use protected credential delivery and Job Objects or equivalent
+   process-tree management. Revoke commit authority before stopping the runner;
+   cancel editor-side native jobs separately. Test crash/disconnect/child cleanup.
+8. **Python, QGIS and AI environments.** Support managed and explicitly selected
+   Windows environments, including QGIS's own interpreter through the pure-Python
+   client. Negotiate protocol compatibility rather than editor/Python ABI matching.
+   Scientific/AI packages and GPU inference remain optional; document Windows
+   wheel/device compatibility and test precision/CRS round trips separately.
+9. **Test parity and certification.** Port Bash/AWK profiling validators to a
+   cross-platform implementation or explicitly record gaps. Cover filesystem,
+   permissions, IPC, cancellation, undo/redo, persistence, Unicode and symlink policy,
+   UI/GPU behavior, and clean installation. Publish Windows support only after
+   native acceptance evidence, not merely because dependencies support Windows.
+
+This checklist defers implementation, not portability-conscious API design.
+It does not require a second terrain model or a separate Windows public API.

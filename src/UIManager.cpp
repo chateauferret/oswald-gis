@@ -1505,24 +1505,26 @@ void UIManager::PollEditJob(SphericalGrid& grid, GlobeRenderer& renderer) {
 void UIManager::StartClipboard(SphericalGrid& grid, ClipboardOperation operation) {
     if (!grid.HasActiveLayer()) throw std::logic_error("Clipboard capture requires an active layer.");
     const auto snapshot = grid.GetSnapshot();
-    const auto values = grid.GetElevationLayer().GetValues();
-    const auto validity = grid.GetElevationLayer().GetValidity();
+    const ElevationLayer* validityLayer = &grid.GetElevationLayer();
     const auto name = operation == ClipboardOperation::Copy ? "Copy" :
                       operation == ClipboardOperation::Cut ? "Cut" :
                       operation == ClipboardOperation::Clear ? "Clear" : "Selection capture";
     StartEditJob(grid, name,
-        [this, snapshot, operation, before = std::vector<float>(values.begin(), values.end()),
-         validity = std::vector<std::uint8_t>(validity.begin(), validity.end())]() mutable -> EditCompletion {
+        [this, snapshot, validityLayer, operation]() mutable -> EditCompletion {
+            const auto values = validityLayer->GetValues();
+            const auto validity = validityLayer->GetValidity();
+            auto before = std::vector<float>(values.begin(), values.end());
+            auto validityCopy = std::vector<std::uint8_t>(validity.begin(), validity.end());
             std::shared_ptr<EditBuffer> buffer;
             if (operation != ClipboardOperation::Clear) {
                 buffer = std::make_shared<EditBuffer>();
-                buffer->Capture(*snapshot, before, validity);
+                buffer->Capture(*snapshot, before, validityCopy);
             }
             auto sourceWeights = std::make_shared<const std::vector<float>>(selectionWeightsOf(*snapshot));
             auto after = before;
             if (operation == ClipboardOperation::Cut || operation == ClipboardOperation::Clear) {
                 for (std::size_t i = 0; i < after.size(); ++i) {
-                    if (validity[i]) after[i] *= 1.0F - std::clamp((*sourceWeights)[i], 0.0F, 1.0F);
+                    if (validityCopy[i]) after[i] *= 1.0F - std::clamp((*sourceWeights)[i], 0.0F, 1.0F);
                 }
             }
             const bool changed = before != after;
@@ -1552,15 +1554,16 @@ void UIManager::StartPasteCommit(SphericalGrid& grid, glm::dvec3 centre) {
         throw std::logic_error("Paste requires a captured buffer and an active layer.");
     }
     const auto snapshot = grid.GetSnapshot();
-    const auto values = grid.GetElevationLayer().GetValues();
-    const auto validity = grid.GetElevationLayer().GetValidity();
+    const ElevationLayer* validityLayer = &grid.GetElevationLayer();
     StartEditJob(grid, pasteAdvanced_ ? "Transform" : "Paste",
-        [this, snapshot, buffer = editBuffer_, sourceWeights = pasteSourceWeights_,
-         before = std::vector<float>(values.begin(), values.end()),
-         beforeValidity = std::vector<std::uint8_t>(validity.begin(), validity.end()),
+        [this, snapshot, validityLayer, buffer = editBuffer_, sourceWeights = pasteSourceWeights_,
          centre = pasteAdvanced_ ? pasteCentre_ : centre, scale = pasteScale_, rotation = pasteRotation_,
          flip = glm::dvec2(pasteFlipLongitude_ ? -1.0 : 1.0, pasteFlipLatitude_ ? -1.0 : 1.0),
          advanced = pasteAdvanced_, clearsSource = pasteClearsSource_]() mutable -> EditCompletion {
+            const auto values = validityLayer->GetValues();
+            const auto validity = validityLayer->GetValidity();
+            auto before = std::vector<float>(values.begin(), values.end());
+            auto beforeValidity = std::vector<std::uint8_t>(validity.begin(), validity.end());
             if (!std::isfinite(scale) || scale <= 0 || !std::isfinite(rotation)) {
                 throw std::invalid_argument("Paste scale and rotation must be finite, with a positive scale.");
             }
@@ -3970,26 +3973,27 @@ void UIManager::StartBrushStroke(SphericalGrid& grid) {
         throw std::logic_error("Cannot begin a brush stroke while another edit is active.");
     }
     const auto snapshot = grid.GetSnapshot();
-    Stroke preview;
-    for (const auto& vertex : snapshot->GetVertices()) preview.original.push_back(vertex.elevation);
-    preview.working = preview.original;
-    const auto validity = grid.GetElevationLayer().GetValidity();
-    preview.originalValidity.assign(validity.begin(), validity.end());
-    preview.workingValidity = preview.originalValidity;
+    const ElevationLayer* validityLayer = &grid.GetElevationLayer();
     auto work = std::make_shared<BrushWork>();
     brushDocument_ = grid.GetDocumentId();
     brushTarget_ = grid.GetActiveLayer().GetIdentity()->value;
     brushRevision_ = grid.GetDocumentRevision();
     brushMeshRevision_ = grid.GetMeshRevision();
     auto future = std::async(std::launch::async,
-        [snapshot, validity = preview.originalValidity, work]() mutable {
+        [snapshot, validityLayer, work]() mutable {
         Stroke state;
+        state.original.reserve(snapshot->GetVertices().size());
         for (const auto& vertex : snapshot->GetVertices()) state.original.push_back(vertex.elevation);
         state.working = state.original;
-        state.originalValidity = std::move(validity);
+        const auto& validity = validityLayer->GetValidity();
+        state.originalValidity.assign(validity.begin(), validity.end());
         state.workingValidity = state.originalValidity;
         if (state.originalValidity.size() != state.original.size()) {
             throw std::runtime_error("Brush validity count does not match the terrain.");
+        }
+        {
+            std::lock_guard lock(work->mutex);
+            work->initial = state;
         }
         for (;;) {
             BrushDab dab;
@@ -4066,7 +4070,7 @@ void UIManager::StartBrushStroke(SphericalGrid& grid) {
     brushFinishing_ = brushDiscard_ = false;
     brushBacklogError_.clear();
     brushError_.clear();
-    stroke_ = std::move(preview);
+    stroke_ = Stroke{};
     brushWork_ = std::move(work);
     brushFuture_ = std::move(future);
 }
@@ -4124,11 +4128,13 @@ void UIManager::PollBrushStroke(SphericalGrid& grid, GlobeRenderer& renderer) {
         if (!brushDiscard_) restorePreview();
         FinishBrushStroke(true);
     }
+    std::optional<Stroke> initial;
     std::unordered_map<std::size_t, float> preview;
     double milliseconds;
     std::size_t changedCount;
     {
         std::lock_guard lock(brushWork_->mutex);
+        initial = std::move(brushWork_->initial);
         preview.swap(brushWork_->preview);
         if (brushWork_->error && !brushDiscard_) {
             brushError_ = brushBacklogError_.empty() ? std::move(*brushWork_->error) : brushBacklogError_;
@@ -4137,6 +4143,7 @@ void UIManager::PollBrushStroke(SphericalGrid& grid, GlobeRenderer& renderer) {
         milliseconds = std::exchange(brushWork_->applyMilliseconds, 0);
         changedCount = std::exchange(brushWork_->changedCount, 0);
     }
+    if (initial) stroke_ = std::move(*initial);
     if (latencyProfileSink) latencyProfileSink->Add(LatencyStage::BrushApply, milliseconds);
     latencyProfileCount(LatencyCounter::BrushChanged, changedCount);
     if (!brushDiscard_ && !preview.empty()) {
@@ -4145,13 +4152,16 @@ void UIManager::PollBrushStroke(SphericalGrid& grid, GlobeRenderer& renderer) {
         std::vector<std::size_t> changed;
         bool validityChanged = false;
         for (const auto& [index, value] : preview) {
+            if (index >= stroke_->working.size() || index >= stroke_->workingValidity.size()) continue;
             stroke_->working[index] = value;
             validityChanged |= !stroke_->workingValidity[index];
             stroke_->workingValidity[index] = 1;
             changed.push_back(index);
         }
-        if (validityChanged) renderer.PreviewLayerValidity(grid.GetElevationLayer(), stroke_->workingValidity);
-        renderer.UpdateLayerElevations(grid.GetElevationLayer(), stroke_->working, changed);
+        if (!changed.empty() && stroke_->working.size() == grid.GetSnapshot()->GetVertices().size()) {
+            if (validityChanged) renderer.PreviewLayerValidity(grid.GetElevationLayer(), stroke_->workingValidity);
+            renderer.UpdateLayerElevations(grid.GetElevationLayer(), stroke_->working, changed);
+        }
     }
     if (brushFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
     bool committed = false;
@@ -4568,6 +4578,49 @@ void UIManager::SaveProject(SphericalGrid& grid) {
         projectError_ = error.what();
         projectErrorOpen_ = true;
     }
+}
+
+void UIManager::StartCpuRasterImport(SphericalGrid& grid, const std::filesystem::path& path) {
+    if (!grid.HasActiveLayer()) throw std::logic_error("Activate an elevation layer before importing.");
+    auto snapshot = grid.GetSnapshot();
+    const auto& validity = grid.GetElevationLayer().GetValidity();
+    auto beforeValidity = std::vector<std::uint8_t>(validity.begin(), validity.end());
+    auto previousRaster = raster_;
+    auto previousPath = loadedRasterPath_;
+
+    StartEditJob(grid, "Raster import",
+        [this, snapshot = std::move(snapshot), beforeValidity = std::move(beforeValidity),
+         previousRaster = std::move(previousRaster), previousPath = std::move(previousPath), path]() mutable
+        -> EditCompletion {
+            auto loaded = std::make_shared<ElevationRaster>(ElevationRaster::Load(path));
+            auto importedElevations = loaded->SampleElevations(*snapshot);
+            auto importedValidity = loaded->SampleValidity(*snapshot);
+            std::vector<float> previousElevations;
+            previousElevations.reserve(snapshot->GetVertices().size());
+            for (const auto& vertex : snapshot->GetVertices()) {
+                previousElevations.push_back(vertex.elevation);
+            }
+            if (importedElevations.size() != previousElevations.size() ||
+                importedValidity.size() != previousElevations.size()) {
+                throw std::runtime_error("Raster import returned invalid raster elevation or validity size.");
+            }
+            for (float elevation : importedElevations) {
+                if (!std::isfinite(elevation) || elevation < -32767 || elevation > 32767) {
+                    throw std::runtime_error("Raster import returned invalid elevations.");
+                }
+            }
+            return [this, previousElevations = std::move(previousElevations),
+                    importedElevations = std::move(importedElevations),
+                    beforeValidity = std::move(beforeValidity),
+                    importedValidity = std::move(importedValidity),
+                    previousRaster = std::move(previousRaster), previousPath = std::move(previousPath),
+                    loaded, path](SphericalGrid& target, GlobeRenderer& renderer) mutable {
+                undoStack_.Execute(std::make_unique<RasterImportCommand>(
+                    *this, target, renderer, std::move(previousElevations),
+                    std::move(importedElevations), std::move(beforeValidity),
+                    std::move(importedValidity), previousRaster, previousPath, loaded, path));
+            };
+        });
 }
 
 void UIManager::StartGpuRasterImport(SphericalGrid& grid, const std::filesystem::path& path) {
@@ -5774,21 +5827,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                     if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
                         StartGpuRasterImport(grid, path);
                     } else {
-                        auto loaded = std::make_shared<ElevationRaster>(ElevationRaster::Load(path));
-                        auto elevations = loaded->SampleElevations(*grid.GetSnapshot());
-                        std::vector<float> previousElevations;
-                        const auto& previousVertices = grid.GetSnapshot()->GetVertices();
-                        previousElevations.reserve(previousVertices.size());
-                        for (const auto& vertex : previousVertices) {
-                            previousElevations.push_back(vertex.elevation);
-                        }
-                        undoStack_.Execute(std::make_unique<RasterImportCommand>(
-                            *this, grid, renderer, std::move(previousElevations),
-                            std::move(elevations),
-                            std::vector<std::uint8_t>(grid.GetElevationLayer().GetValidity().begin(),
-                                                      grid.GetElevationLayer().GetValidity().end()),
-                            loaded->SampleValidity(*grid.GetSnapshot()),
-                            raster_, loadedRasterPath_, loaded, path));
+                        StartCpuRasterImport(grid, path);
                     }
                     errorMessage_.clear();
                     ImGui::CloseCurrentPopup();
@@ -6015,10 +6054,12 @@ void UIManager::RenderHoverReadout(const SphericalGrid& grid, const glm::mat4& m
                 const LatencyProfileScope timing(LatencyStage::HoverNearest);
                 return snapshot->FindNearest(normalized);
             }();
+            const bool strokePreviewReady = stroke_ &&
+                stroke_->original.size() == snapshot->GetVertices().size();
             const auto elevation = grid.FindActiveCompositedElevation(nearestIndex,
-                stroke_ ? std::span<const float>(stroke_->working) : std::span<const float>{},
-                stroke_ ? std::span<const std::uint8_t>(stroke_->workingValidity)
-                        : std::span<const std::uint8_t>{});
+                strokePreviewReady ? std::span<const float>(stroke_->working) : std::span<const float>{},
+                strokePreviewReady ? std::span<const std::uint8_t>(stroke_->workingValidity)
+                                   : std::span<const std::uint8_t>{});
             const std::string label = [&] {
                 const LatencyProfileScope timing(LatencyStage::HoverFormat);
                 return "Lat " + std::to_string(latitude) + "° / Lon " +

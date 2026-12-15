@@ -124,6 +124,7 @@ private:
         std::mutex mutex;
         std::condition_variable ready;
         std::deque<BrushDab> dabs;
+        std::optional<Stroke> initial;
         std::unordered_map<std::size_t, float> preview;
         std::optional<std::string> error;
         double applyMilliseconds = 0;
@@ -250,6 +251,7 @@ private:
     void RenderGpuProgress();
     void StartGpuSelection(SphericalGrid& grid, SelectionComputeOperation operation,
                            std::vector<glm::dvec3> polygon = {});
+    void StartCpuRasterImport(SphericalGrid& grid, const std::filesystem::path& path);
     void StartGpuRasterImport(SphericalGrid& grid, const std::filesystem::path& path);
     void StartGpuExport(SphericalGrid& grid, const std::filesystem::path& path);
     std::future<GpuCompletion> gpuFuture_;

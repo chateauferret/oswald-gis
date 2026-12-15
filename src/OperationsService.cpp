@@ -230,21 +230,33 @@ std::size_t OperationsService::SelectionPreparationBytes(std::string_view target
     return estimate.Bytes();
 }
 
+AutomationOperationCapture OperationsService::CaptureAutomation(std::string_view targetId) const {
+    if (!targetId.empty()) validateActiveTarget(grid_, targetId);
+    return {grid_.GetSnapshot(), grid_.HasActiveLayer() ? &grid_.GetElevationLayer() : nullptr,
+            grid_.GetDocumentId(), std::string(targetId), grid_.GetDocumentRevision(),
+            grid_.GetMeshRevision()};
+}
+
 SelectionOperationInput OperationsService::CaptureSelection(automation::MemoryBudget& budget,
                                                              std::string_view targetId) const {
-    if (!targetId.empty()) validateActiveTarget(grid_, targetId);
-    auto reservation = budget.Reserve(SelectionPreparationBytes(targetId));
-    auto snapshot = grid_.GetSnapshot();
+    return CaptureSelection(budget, CaptureAutomation(targetId));
+}
+
+SelectionOperationInput OperationsService::CaptureSelection(
+    automation::MemoryBudget& budget, AutomationOperationCapture capture) const {
+    auto reservation = budget.Reserve(SelectionPreparationBytes(capture.targetId));
+    if (!capture.snapshot) throw std::invalid_argument("Selection input has no snapshot.");
     std::vector<std::uint8_t> validity;
-    if (grid_.HasActiveLayer()) {
-        const auto mask = grid_.GetElevationLayer().GetValidity();
+    if (capture.activeLayer) {
+        const auto mask = capture.activeLayer->GetValidity();
         validity.assign(mask.begin(), mask.end());
-        if (validity.size() != snapshot->GetVertices().size()) {
+        if (validity.size() != capture.snapshot->GetVertices().size()) {
             throw std::invalid_argument("Active-layer validity count must match the grid.");
         }
     }
-    return {std::move(reservation), std::move(snapshot), std::move(validity), grid_.GetDocumentId(),
-            std::string(targetId), grid_.GetDocumentRevision(), grid_.GetMeshRevision()};
+    return {std::move(reservation), std::move(capture.snapshot), std::move(validity),
+            std::move(capture.documentId), std::move(capture.targetId),
+            capture.revision, capture.meshRevision};
 }
 
 PreparedSelectionOperation OperationsService::PrepareClearSelection(SelectionOperationInput input) {
@@ -343,17 +355,23 @@ std::size_t OperationsService::TerrainPreparationBytes(std::string_view targetId
 
 TerrainOperationInput OperationsService::CaptureTerrain(automation::MemoryBudget& budget,
                                                          std::string_view targetId) const {
-    if (targetId.empty()) throw std::invalid_argument("Terrain target must be explicit.");
-    validateActiveTarget(grid_, targetId);
-    auto reservation = budget.Reserve(TerrainPreparationBytes(targetId));
-    auto snapshot = grid_.GetSnapshot();
-    const auto mask = grid_.GetElevationLayer().GetValidity();
-    if (mask.size() != snapshot->GetVertices().size()) {
+    return CaptureTerrain(budget, CaptureAutomation(targetId));
+}
+
+TerrainOperationInput OperationsService::CaptureTerrain(
+    automation::MemoryBudget& budget, AutomationOperationCapture capture) const {
+    if (capture.targetId.empty()) throw std::invalid_argument("Terrain target must be explicit.");
+    auto reservation = budget.Reserve(TerrainPreparationBytes(capture.targetId));
+    if (!capture.snapshot) throw std::invalid_argument("Terrain input has no snapshot.");
+    if (!capture.activeLayer) throw std::invalid_argument("Terrain target requires an active layer.");
+    const auto mask = capture.activeLayer->GetValidity();
+    if (mask.size() != capture.snapshot->GetVertices().size()) {
         throw std::invalid_argument("Active-layer validity count must match the grid.");
     }
-    return {std::move(reservation), std::move(snapshot),
-            std::vector<std::uint8_t>(mask.begin(), mask.end()), grid_.GetDocumentId(),
-            std::string(targetId), grid_.GetDocumentRevision(), grid_.GetMeshRevision()};
+    return {std::move(reservation), std::move(capture.snapshot),
+            std::vector<std::uint8_t>(mask.begin(), mask.end()),
+            std::move(capture.documentId), std::move(capture.targetId),
+            capture.revision, capture.meshRevision};
 }
 
 PreparedTerrainOperation OperationsService::PrepareTerrainBrush(

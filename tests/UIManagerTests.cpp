@@ -193,7 +193,10 @@ public:
     }
     static void finishBrush(UIManager& ui, bool discard = false) { ui.FinishBrushStroke(discard); }
     static const std::string& brushError(const UIManager& ui) { return ui.brushError_; }
-    static float brushPreview(const UIManager& ui) { return ui.stroke_->working[0]; }
+    static float brushPreview(const UIManager& ui) {
+        if (!ui.stroke_ || ui.stroke_->working.empty()) return 0.0F;
+        return ui.stroke_->working[0];
+    }
     static std::size_t brushQueueLimit() { return UIManager::maxPendingBrushDabs; }
     static void pollBrush(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
         ui.PollBrushStroke(grid, renderer);
@@ -371,6 +374,12 @@ public:
 namespace {
 
 void check(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+void check(bool condition, const std::string& message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
@@ -5321,8 +5330,12 @@ void testBackgroundBrushes() {
         tool.barrier->release.set_value();
         release.barrier.reset();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (UIManagerTestAccess::brushPreview(ui) == 0) {
-            check(std::chrono::steady_clock::now() < deadline, "Worker preview was not published.");
+        const char* outcome = "stale preview";
+        while ((std::string_view(outcome) == "continuous" || std::string_view(outcome) == "noncontinuous" ||
+                std::string_view(outcome) == "noop" || std::string_view(outcome) == "overload") &&
+               UIManagerTestAccess::brushPreview(ui) == 0) {
+            check(std::chrono::steady_clock::now() < deadline,
+                  std::string("Worker preview was not published for ") + outcome);
             UIManagerTestAccess::pollBrush(ui, grid, renderer);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }

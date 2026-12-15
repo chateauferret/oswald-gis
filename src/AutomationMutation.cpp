@@ -171,11 +171,12 @@ std::string MutationDispatcher::Dispatch(Ownership::Session session, std::string
         progressBegin_ = progressSize_ = 0;
     }
     const bool terrain = settings.operation == NativeOperation::Elevation || settings.operation == NativeOperation::Fill;
+    const auto capture = operations_.CaptureAutomation(target);
     const auto job = std::make_shared<Job>();
-    const auto started = worker_.Start(session, lease, std::string(id), [&]() -> Worker::Preparation {
+    const auto started = worker_.Start(session, lease, std::string(id), [&, capture]() mutable -> Worker::Preparation {
         try {
-            if (terrain) job->terrain.emplace(operations_.CaptureTerrain(budget_, target));
-            else job->selection.emplace(operations_.CaptureSelection(budget_, target));
+            if (terrain) job->terrain.emplace(operations_.CaptureTerrain(budget_, std::move(capture)));
+            else job->selection.emplace(operations_.CaptureSelection(budget_, std::move(capture)));
             if (terrain || settings.operation == NativeOperation::SelectByValue ||
                 job->selection->snapshot->HasSelection()) {
                 operations_.CheckHistoryBudget(operations_.HistoryBytesUpperBound(terrain), historyLimit_);

@@ -49,6 +49,15 @@ struct PreparedSelectionOperation {
     bool recordHistory;
 };
 
+struct AutomationOperationCapture {
+    std::shared_ptr<const SphericalGridSnapshot> snapshot;
+    const ElevationLayer* activeLayer = nullptr;
+    std::string documentId;
+    std::string targetId;
+    std::uint64_t revision = 0;
+    std::uint64_t meshRevision = 0;
+};
+
 struct TerrainOperationInput {
     automation::MemoryBudget::Reservation reservation;
     std::shared_ptr<const SphericalGridSnapshot> snapshot;
@@ -88,8 +97,11 @@ public:
         std::size_t maxLayers, std::size_t maxTextBytes) const;
     // Capture and commit on the model thread; preparation uses only the captured input.
     std::size_t SelectionPreparationBytes(std::string_view targetId = {}) const;
+    AutomationOperationCapture CaptureAutomation(std::string_view targetId = {}) const;
     SelectionOperationInput CaptureSelection(automation::MemoryBudget& budget,
                                               std::string_view targetId = {}) const;
+    SelectionOperationInput CaptureSelection(automation::MemoryBudget& budget,
+                                              AutomationOperationCapture capture) const;
     static PreparedSelectionOperation PrepareClearSelection(SelectionOperationInput input);
     static PreparedSelectionOperation PrepareSelectionByValue(
         SelectionOperationInput input, double lower, double upper, double featherPercent);
@@ -98,6 +110,8 @@ public:
     std::size_t TerrainPreparationBytes(std::string_view targetId) const;
     TerrainOperationInput CaptureTerrain(automation::MemoryBudget& budget,
                                          std::string_view targetId) const;
+    TerrainOperationInput CaptureTerrain(automation::MemoryBudget& budget,
+                                         AutomationOperationCapture capture) const;
     // The caller must exclusively own the brush for preparation and account for
     // any tool-specific allocations beyond the standard brush buffers.
     static PreparedTerrainOperation PrepareTerrainBrush(

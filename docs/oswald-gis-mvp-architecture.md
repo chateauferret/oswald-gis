@@ -126,10 +126,14 @@ The software is structured strictly around a Model-View-Controller design patter
   * The engine is not thread-safe.
   * Infinite loops with literal true conditions are rejected at compile time.
 * **Elevation safety**: Brushes blend falloff in double precision and clamp the result to [-32767, 32767].
-  * Before committing a stroke, the UI restores non-finite values and clamps all values.
+  * The stroke worker clamps finite changed values and validates the final output before publication. Malformed results discard the stroke; script/ordinary dab failures leave that dab unchanged.
   * Failures when committing a stroke, or during undo or redo, are reported in the UI and the grid stays unchanged.
   * The frame loop catches per-frame exceptions, logs them, and recovers ImGui state, so a runtime error does not terminate the application.
 * **Scripted brush (`ScriptedBrushTool`)**: The runtime used by the TOML-defined Brushes menu entries and Custom. Each instance owns a name, `ScriptEngine`, compiled script, parameter definitions/values, and application settings. Brushes are one-shot unless TOML specifies `continuous=true`. Raster Stamp is a separate interactive tool.
+  * Interactive dabs and Brush / Fill selection run on a per-stroke CPU worker. The UI captures immutable terrain/selection and copies validity; every dab owns a captured tool/settings/script/parameter set, cursor position and original elapsed time. Captured scripts compile into private engines on the worker, never sharing the UI engine or bound input variables.
+  * Dabs execute in order. Continuous tools accumulate on private working terrain; one-shot tools evaluate pre-stroke terrain and retain the strongest per-site effect. A bounded mailbox merges preview values, never algorithm steps or elapsed time. UI locking only transfers messages, not per-vertex work. Preview uploads and hover values stay on the owner thread; the stored layer remains untouched until one undoable commit after release and queue drain.
+  * The queue permits 64 pending dabs plus one executing dab. Overflow warns visibly, stops accepting input and finishes accepted dabs; release is required before starting another stroke. Conflicting edits/automation are gated while the worker is active, including after mouse release. Navigation, brush controls and cursor/hover feedback remain available. A finishing stroke can be discarded: queued dabs are dropped and an executing dab is allowed to finish before cleanup. Shutdown also discards and joins. Document/mesh revisions and active-layer identity are checked before preview/commit.
+  * Capture copies, previews/GL uploads, model publication and history remain on the UI thread. Selection painting, raster stamps and paste are not part of this brush-worker path. The cursor profiler's `brush_apply` reports completed worker calculation time delivered during each sampled UI frame; it is no longer synchronous UI execution time.
   * Read-only inputs:
     * `x`, `y`, `z`: unit position, domain-warped when warping is enabled.
     * `lat`, `lon`: unwarped position in degrees.
@@ -535,6 +539,33 @@ to add to the existing selection instead of replacing it. Overlapping weights
 combine by taking their maximum, preserving feathering without accumulation.
 Shift-clicks outside the globe leave the selection unchanged.
 
+Radius-selection calculations run on a per-stroke CPU worker against an immutable
+snapshot. Each queued dab captures its center and radius/falloff/unit settings;
+the worker owns the mask and applies accepted dabs in order. As with terrain
+brushes, the queue permits 64 pending dabs plus one executing dab. Overflow warns,
+finishes accepted work, and requires mouse release before another stroke.
+Release (including release while the UI captures the mouse) drains the queue and
+commits one undoable selection change. CPU polygon classification and additive
+mask merging also run on a worker; explicit GPU polygons retain their isolated
+worker context. Empty-viewport clicks clear selection through the CPU worker too.
+
+The UI consumes an initial float-weight mask and a merged changed-vertex mailbox.
+It uploads changed contiguous selection-buffer ranges without reconstructing the
+full `GridVertex` array for each preview. Stored selection remains unchanged until
+owner-thread commit. Rendering, navigation, selection controls, rings and hover
+readouts remain available; conflicting edits and automation admission are gated
+through completion. Discard drops queued dabs and ignores the executing result
+after it finishes; shutdown discards and joins. Errors and stale document, mesh,
+revision or active-target results are reported rather than committed. Worker
+timings/counts are delivered through the mailbox to the UI profiling sink.
+Snapshot capture, preview publication/validation and OpenGL uploads, wireframe
+weight reconstruction, and final model/history updates remain UI/render-thread
+work. CPU selection menu commands, raster stamps and paste/transforms are separate
+paths. `background_selection_ui` covers preview isolation, ordered captured settings,
+replacement/additive masks, release draining, bounded queues, responsive frames and
+navigation, gating, failure/discard/staleness, no-op strokes, undo/redo and shutdown;
+renderer tests compare sparse uploads (including cached wire weights) with full uploads.
+
 `Select -> By value...` replaces selection using the current elevation range.
 The dialog accepts bounds in [-32767, 32767], labelled "Between" and "and"
 to the left of the number boxes, and a feather
@@ -623,6 +654,41 @@ Escape discards the preview and restores the previous brush and edit buffer.
 Both projections use the same spherical transform and captured selection mask;
 unselected holes remain excluded from the mask.
 
+Clipboard capture and final paste/transform calculation use CPU workers. Copy,
+cut, clear and drag capture read immutable snapshots and copied active-layer
+values/validity; weighted-center calculation, source projection, mask/holes,
+spatial-index construction and source clearing happen off-thread. Placement
+captures an immutable shared edit buffer, scale/rotation/flips/center and source
+weights; destination projection, interpolation, feathered blending, validity,
+transformed selection and no-op detection also happen on the worker. Ordinary
+no-op pastes add no history; advanced transforms retain their one-command
+terrain-plus-selection history behavior.
+
+The UI polls preparation without waiting and validates document identity,
+document/mesh revisions and active-layer identity before publishing any clipboard,
+preview state or undoable edit. Editing and automation admission remain gated
+through capture/placement completion. Navigation, rendering and hover continue;
+pointer tracking and the projected preview mesh remain UI/render work during
+interactive positioning. A mouse release during capture is recognized when
+positioning resumes, rather than leaving a drag stuck. Escape/Discard drops the
+private result after calculation finishes; cancellation/failure/staleness
+restores previous tools and the previous clipboard for selection transforms.
+Failures are shown in the project error dialog as well as the Edit/context menu.
+Application shutdown joins outstanding jobs without committing them.
+
+Edit buffers are shared as immutable data after capture. Their 256x256 preview
+pixels are sampled on a worker; GL texture creation/upload/deletion stays on the
+render thread. Preview work is bounded to one job, and superseded buffers/pixels
+are rejected, including when Escape restores a previous clipboard. Capture
+copies, picking/hit tests, pointer math, preview drawing, final model/history
+publication and render uploads remain UI-side. `background_paste_ui` covers
+thread ownership, held workers/responsive frames/navigation, admission gates,
+clipboard/preview parity, captured placement settings, release during capture,
+copy/move/transform masks, cancellation/staleness/errors, NoData/no-op,
+undo/redo, preview invalidation and shutdown. Existing `edit_buffer_drag_ui` and
+`affine_transform_ui` retain their exact terrain/selection and interaction checks
+in both viewport projections.
+
 ### 8.3 Consistent UI Controls
 
 Use the same widget type and presentation wherever the same kind of value is
@@ -695,6 +761,31 @@ Between/And elevation range. Int16 and Float32 elevation TIFFs are normalized
 from the supported elevation range. Replace, Add, Subtract, Minimum and Maximum
 use the same destination and clamping rules as noise brushes.
 
+Stamp application runs on a CPU worker with an immutable terrain/selection snapshot,
+copied validity/settings, captured center, and shared immutable source/mask images.
+Terrain extraction, candidate searches, spherical projection, sampling/blending,
+validity updates and change detection happen on the worker. The UI polls without
+waiting and publishes one undoable command only if the captured document, mesh,
+revision and active layer still match. No-op stamps add no history. While a stamp
+is pending, conflicting edits/automation and stamp controls are gated, but
+rendering, middle-button navigation, zoom, hover and the cursor preview continue.
+There is one in-flight stamp, not a click queue; dragging/holding does not repeat
+it. Discard ignores the private result after computation finishes; shutdown joins
+without committing. Failures/stale results appear in the tool panel, or the project
+error dialog if the panel was closed.
+
+Image loading/decoding and preview-pixel generation also use CPU workers. Original
+image samples remain unchanged and shared by captured jobs, so replacing a source,
+mask or settings cannot change an in-flight stamp. Only one preview calculation is
+in flight; intervening changes invalidate its result and coalesce into the next
+preview. OpenGL texture creation/upload/deletion and cursor mesh drawing stay on
+the UI/render thread. Snapshot capture, validity capture, and final model/history
+publication/uploads remain UI-thread work; paste/transforms are a separate path.
+`background_stamps_ui` covers held completion/responsiveness, gates, captured
+image/settings, cancellation/staleness/errors, no-op/NoData, undo/redo, all
+projection/mask/blend combinations, superseded preview pixels, load failures and
+shutdown. Existing stamp UI tests retain click/drag, preview and scale assertions.
+
 The selected projection may be orthographic, azimuthal equidistant, or
 equirectangular on the project's spherical planet. Scale is kilometres, miles,
 or degrees per pixel; changing units preserves the physical scale. Degrees
@@ -724,6 +815,8 @@ mask as stamping, rendered as a textured spherical mesh. For preview only,
 images larger than 512 pixels are downsampled; the application samples the
 original image. Invalid files, missing alpha, mismatched masks and invalid
 settings are reported in the tool panel.
+Failed browser loads reopen the raster browser with the error and current
+directory/selection preserved.
 Straight-alpha stamp TIFFs must be stripped 8-bit RGB/grayscale or 16-bit grayscale;
 unsupported layouts report an error rather than discarding transparent colour.
 
@@ -894,6 +987,35 @@ colour-map values, and optional selection blending on the GPU. A coarse CPU
 nearest-site seed grid initializes a GPU greedy walk over the spherical
 Delaunay 1-ring; the CPU import and export implementations remain available
 when the GPU backend is not selected.
+
+GPU value/clear/invert selection, polygon selection, raster import and raster
+export now use asynchronous preparation, like GPU filters. GLFW creates/destroys
+each hidden context window on the UI thread; the worker binds that isolated
+context, constructs/destroys its `ComputeContext`, dispatches and reads back,
+then detaches before completion. No render-context buffers or live model objects
+are shared with the worker. Selection and import capture immutable snapshots,
+copied validity, parameters and paths; exports additionally capture detached
+elevations/validity and copied colour maps. Raster loading, sampling, output
+encoding and file writes run on the export/import worker.
+
+The UI polls without waiting, gates conflicting edits and automation, and keeps
+rendering/navigation available. Selection/import completion validates the
+document revision, mesh revision and active-layer identity, then publishes one
+undoable command. Cancel discards their result once calculation finishes; it
+does not interrupt GPU dispatch. Export writes the captured data without
+changing history and is not cancellable once started. Shutdown joins outstanding
+jobs. Errors return to the value-selection/raster dialog or Project Error rather
+than being silently ignored.
+
+Context creation, model capture (including export composition), command commit
+and rendering uploads remain UI-thread work. Rendering itself, including the
+layer-compositing compute shader used by `GlobeRenderer::Draw`, remains on the
+render context; this is not a background editing operation. GPU memory telemetry
+also remains a cached rendering-device query, not compute preparation. The
+histogram compute API currently has no application caller; its GPU execution
+is exercised through the worker in `background_gpu_ui`. That test also covers
+thread/context ownership, responsive frames, edit gating, cancellation/staleness,
+selection parity, import undo/redo and byte-identical raster exports.
 
 ---
 

@@ -1151,6 +1151,44 @@ void testGpu() {
         }
     }
 
+    {
+        std::vector<float> weights(selectionVertices.size(), 0);
+        std::vector<std::size_t> changed;
+        for (std::size_t i = weights.size(); i-- > 0;) {
+            if (i % 3 != 0) changed.push_back(i);
+        }
+        changed.push_back(changed.front());
+        const auto frame = [&] {
+            clear();
+            renderer.Draw(width, height);
+            std::vector<unsigned char> rgb(static_cast<std::size_t>(width) * height * 3);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
+            return rgb;
+        };
+        for (const bool active : {true, false}) {
+            renderer.UpdateSelectionWeights(std::vector<float>(weights.size(), 0), active);
+            for (const auto i : changed) weights[i] = 0.6F;
+            renderer.UpdateSelectionWeights(weights, active, changed);
+            renderer.SetWireframeEnabled(true);
+            const auto sparse = frame();
+            renderer.UpdateSelectionWeights(weights, active);
+            check(frame() == sparse, "Sparse selection upload or cached wire weights differed from full upload.");
+            renderer.SetWireframeEnabled(false);
+        }
+        const std::array<std::size_t, 1> invalidIndex{weights.size()}, validIndex{0};
+        const auto beforeFailure = frame();
+        expectFailure([&] { renderer.UpdateSelectionWeights({}, true); });
+        expectFailure([&] { renderer.UpdateSelectionWeights(weights, true, invalidIndex); });
+        for (const float invalid : {-0.1F, 1.1F, std::numeric_limits<float>::quiet_NaN(),
+                                   std::numeric_limits<float>::infinity()}) {
+            weights[0] = invalid;
+            expectFailure([&] { renderer.UpdateSelectionWeights(weights, true, validIndex); });
+            expectFailure([&] { renderer.UpdateSelectionWeights(weights, true); });
+        }
+        check(frame() == beforeFailure, "Rejected selection uploads changed the renderer.");
+    }
+
     // Wire weights are rebuilt lazily, so selection changes made while the wireframe is
     // hidden must still appear when it is next drawn.
     renderer.SetWireframeColors(glm::vec3(1.0F, 0.0F, 0.0F), glm::vec3(0.0F, 0.0F, 1.0F));
@@ -1289,11 +1327,25 @@ void testGpu() {
 
     renderer.SetColorMap(ColorMap::Load(resources / "assets/colormaps/default.map"));
     renderer.UploadGrid(*snapshot);
+    const auto resize = [&](int requestedWidth, int requestedHeight) {
+        glfwSetWindowSize(window.get(), requestedWidth, requestedHeight);
+        // X11 resize notifications can arrive after the first event poll.
+        // Do not render/read back using dimensions cached before that notification.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (;;) {
+            glfwPollEvents();
+            int windowWidth = 0, windowHeight = 0;
+            glfwGetWindowSize(window.get(), &windowWidth, &windowHeight);
+            glfwGetFramebufferSize(window.get(), &width, &height);
+            if (windowWidth == requestedWidth && windowHeight == requestedHeight) break;
+            check(std::chrono::steady_clock::now() < deadline,
+                  "Timed out waiting for the test window resize.");
+            glfwWaitEventsTimeout(0.01);
+        }
+    };
     // A sphere's projected diameter must be equal in pixels in both aspect ratios.
     for (const auto dimensions : {std::array<int, 2>{256, 128}, std::array<int, 2>{128, 256}}) {
-        glfwSetWindowSize(window.get(), dimensions[0], dimensions[1]);
-        glfwPollEvents();
-        glfwGetFramebufferSize(window.get(), &width, &height);
+        resize(dimensions[0], dimensions[1]);
         clear();
         renderer.Draw(width, height);
         int horizontalPixels = 0;
@@ -1308,13 +1360,17 @@ void testGpu() {
                 ++verticalPixels;
             }
         }
+        if (horizontalPixels <= 0 || std::abs(horizontalPixels - verticalPixels) > 2) {
+            std::cerr << "Resize requested " << dimensions[0] << 'x' << dimensions[1]
+                      << ", framebuffer " << width << 'x' << height
+                      << ", sphere " << horizontalPixels << 'x' << verticalPixels
+                      << ", GL error " << glGetError() << '\n';
+        }
         check(horizontalPixels > 0 && std::abs(horizontalPixels - verticalPixels) <= 2,
               "Orthographic viewport distorts the sphere on resize.");
     }
 
-        glfwSetWindowSize(window.get(), 256, 128);
-        glfwPollEvents();
-        glfwGetFramebufferSize(window.get(), &width, &height);
+        resize(256, 128);
         renderer.SetGraticuleEnabled(false);
         renderer.SetEquirectangular(true);
         clear();

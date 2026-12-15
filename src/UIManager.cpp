@@ -8,6 +8,7 @@
 #include <misc/cpp/imgui_stdlib.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
+#include <GLFW/glfw3.h>
 
 #include <algorithm>
 #include <array>
@@ -27,6 +28,29 @@
 #include <vector>
 
 namespace {
+
+GLFWwindow* createComputeWindow() {
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    auto* window = glfwCreateWindow(1, 1, "Background compute", nullptr, nullptr);
+    glfwWindowHint(GLFW_VISIBLE, GLFW_TRUE);
+    if (!window) throw std::runtime_error("Could not create the background compute context.");
+    return window;
+}
+
+class ComputeContextBinding {
+public:
+    explicit ComputeContextBinding(GLFWwindow* window) : bound_(window != nullptr) {
+        if (window) {
+            glfwMakeContextCurrent(window);
+            if (glfwGetCurrentContext() != window) {
+                throw std::runtime_error("Could not bind the background compute context.");
+            }
+        }
+    }
+    ~ComputeContextBinding() { if (bound_) glfwMakeContextCurrent(nullptr); }
+private:
+    bool bound_;
+};
 
 void warnBeforeClearingHistory(bool regenerating, const UndoStack& history) {
     if (regenerating && history.Size() != 0) {
@@ -499,6 +523,19 @@ void UIManager::SetBrushScriptDirectory(std::filesystem::path directory) {
 }
 
 UIManager::~UIManager() {
+    if (editFuture_.valid()) editFuture_.wait();
+    if (editTextureFuture_.valid()) editTextureFuture_.wait();
+    if (stampFuture_.valid()) stampFuture_.wait();
+    if (stampLoadFuture_.valid()) stampLoadFuture_.wait();
+    if (stampTextureFuture_.valid()) stampTextureFuture_.wait();
+    FinishSelectionStroke(true);
+    if (selectionFuture_.valid()) selectionFuture_.wait();
+    if (gpuFuture_.valid()) gpuFuture_.wait();
+    if (gpuWindow_) glfwDestroyWindow(gpuWindow_);
+    FinishBrushStroke(true);
+    if (brushFuture_.valid()) brushFuture_.wait();
+    if (filterFuture_.valid()) filterFuture_.wait();
+    if (filterWindow_) glfwDestroyWindow(filterWindow_);
     if (gridControl_) {
         gridControl_->Cancel();
     }
@@ -1223,37 +1260,104 @@ void UIManager::RenderScriptEditor(ScriptedBrushTool& tool) {
 }
 
 void UIManager::FillSelection(SphericalGrid& grid, GlobeRenderer& renderer) {
+    (void)renderer;
     try {
         auto settings = brushTools_.GetSettings();
         settings.coverage = BrushCoverage::Selection;
-        OperationsService operations(grid, renderer, undoStack_);
-        operations.FillElevation(brushTools_.GetSelectedTool(), settings, 1.0);
-        brushError_.clear();
+        StartBrushStroke(grid);
+        QueueBrushDab(brushTools_.GetSelectedTool(), settings, {0.0, 0.0, 1.0}, 1.0);
+        FinishBrushStroke();
     } catch (const std::exception& error) {
         brushError_ = std::string("Fill selection failed: ") + error.what();
+        FinishBrushStroke(true);
     }
 }
 
-void UIManager::LoadStampImage(bool mask, const std::filesystem::path& path) {
+void UIManager::ReportStampError(std::string error) {
+    stampError_ = std::move(error);
+    if (!stampActive_) {
+        projectError_ = stampError_;
+        projectErrorOpen_ = true;
+    }
+}
+
+void UIManager::LoadStampImage(bool mask, const std::filesystem::path& path, bool fromBrowser) {
     try {
-        auto loaded = StampRaster::Load(path);
-        if (mask) {
-            stampMask_ = std::move(loaded);
-            stampMaskPath_ = path.string();
+        if (stampLoadFuture_.valid()) throw std::logic_error("A stamp image is already loading.");
+        stampLoadingPath_ = path;
+        stampLoadFuture_ = std::async(std::launch::async, [mask, path] {
+            return StampLoad{std::make_shared<const StampRaster>(StampRaster::Load(path)), path, mask};
+        });
+        stampLoadingMask_ = mask;
+        stampLoadFromBrowser_ = fromBrowser;
+        stampError_.clear();
+    } catch (const std::exception& error) {
+        if (!stampLoadFuture_.valid()) {
+            if (mask) stampMask_.reset();
+            else stampImage_.reset();
+            stampTextureDirty_ = true;
+        }
+        ReportStampError(error.what());
+    }
+}
+
+void UIManager::PollStampLoad() {
+    if (!stampLoadFuture_.valid() ||
+        stampLoadFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    try {
+        auto loaded = stampLoadFuture_.get();
+        if (loaded.mask) {
+            stampMask_ = std::move(loaded.image);
+            stampMaskPath_ = loaded.path.string();
         } else {
-            stampImage_ = std::move(loaded);
-            stampPath_ = path.string();
+            stampImage_ = std::move(loaded.image);
+            stampPath_ = loaded.path.string();
         }
         stampError_.clear();
     } catch (const std::exception& error) {
-        if (mask) stampMask_.reset();
+        if (stampLoadingMask_) stampMask_.reset();
         else stampImage_.reset();
-        stampError_ = error.what();
+        if (stampLoadFromBrowser_) {
+            stampError_ = error.what();
+            const auto directory = stampLoadingPath_.parent_path();
+            if (!directory.empty() && directory != rasterBrowser_.GetDirectory()) {
+                NavigateRasterDirectory(directory);
+            }
+            rasterDialogTarget_ = stampLoadingMask_ ? RasterDialogTarget::StampMask : RasterDialogTarget::Stamp;
+            selectedRasterPath_ = stampLoadingPath_;
+            selectedRasterIsDirectory_ = false;
+            errorMessage_ = stampError_;
+            rasterOpen_ = reopenRasterError_ = true;
+        } else {
+            ReportStampError(error.what());
+        }
     }
     stampTextureDirty_ = true;
 }
 
 void UIManager::UpdateStampTexture() {
+    if (stampTextureFuture_.valid()) {
+        if (stampTextureFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        try {
+            auto texture = stampTextureFuture_.get();
+            if (!stampTextureDirty_) {
+                glCreateTextures(GL_TEXTURE_2D, 1, &stampTexture_);
+                if (!stampTexture_) throw std::runtime_error("Cannot create stamp preview texture.");
+                glTextureStorage2D(stampTexture_, 1, GL_RGBA8, texture.width, texture.height);
+                glTextureSubImage2D(stampTexture_, 0, 0, 0, texture.width, texture.height, GL_RGBA,
+                                   GL_UNSIGNED_BYTE, texture.pixels.data());
+                glTextureParameteri(stampTexture_, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTextureParameteri(stampTexture_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTextureParameteri(stampTexture_, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTextureParameteri(stampTexture_, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                if (glGetError() != GL_NO_ERROR) throw std::runtime_error("Cannot upload stamp preview texture.");
+            }
+        } catch (const std::exception& error) {
+            if (!stampTextureDirty_) ReportStampError(error.what());
+            if (stampTexture_) glDeleteTextures(1, &stampTexture_);
+            stampTexture_ = 0;
+        }
+    }
     if (!stampTextureDirty_) return;
     stampTextureDirty_ = false;
     if (stampTexture_) {
@@ -1262,46 +1366,58 @@ void UIManager::UpdateStampTexture() {
     }
     if (!stampImage_) return;
     try {
-        const RasterStamp stamp(*stampImage_, stampMask_ ? &*stampMask_ : nullptr,
-                                stampSettings_, {0.0, -1.0, 0.0}, 6371.0);
-        const double factor = std::min(1.0, 512.0 /
-            std::max(stampImage_->Width(), stampImage_->Height()));
-        const int width = std::max(1, static_cast<int>(stampImage_->Width() * factor));
-        const int height = std::max(1, static_cast<int>(stampImage_->Height() * factor));
-        std::vector<unsigned char> pixels(static_cast<std::size_t>(width) * height * 4);
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                const double u = (x + 0.5) / width;
-                const double v = (y + 0.5) / height;
-                const auto offset = (static_cast<std::size_t>(y) * width + x) * 4;
-                const auto value = static_cast<unsigned char>(
-                    std::lround(255.0 * std::clamp(stamp.Value(u, v), 0.0F, 1.0F)));
-                pixels[offset] = pixels[offset + 1] = pixels[offset + 2] = value;
-                pixels[offset + 3] = static_cast<unsigned char>(
-                    std::lround(200.0 * std::clamp(stamp.Weight(u, v), 0.0F, 1.0F)));
-            }
-        }
-        glCreateTextures(GL_TEXTURE_2D, 1, &stampTexture_);
-        if (!stampTexture_) throw std::runtime_error("Cannot create stamp preview texture.");
-        glTextureStorage2D(stampTexture_, 1, GL_RGBA8, width, height);
-        glTextureSubImage2D(stampTexture_, 0, 0, 0, width, height, GL_RGBA,
-                            GL_UNSIGNED_BYTE, pixels.data());
-        glTextureParameteri(stampTexture_, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTextureParameteri(stampTexture_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTextureParameteri(stampTexture_, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTextureParameteri(stampTexture_, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        if (glGetError() != GL_NO_ERROR) {
-            throw std::runtime_error("Cannot upload stamp preview texture.");
-        }
-        stampError_.clear();
+        stampTextureFuture_ = std::async(std::launch::async,
+            [image = stampImage_, mask = stampMask_, settings = stampSettings_] {
+                const RasterStamp stamp(*image, mask.get(), settings, {0.0, -1.0, 0.0}, 6371.0);
+                const double factor = std::min(1.0, 512.0 / std::max(image->Width(), image->Height()));
+                const int width = std::max(1, static_cast<int>(image->Width() * factor));
+                const int height = std::max(1, static_cast<int>(image->Height() * factor));
+                std::vector<unsigned char> pixels(static_cast<std::size_t>(width) * height * 4);
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        const double u = (x + 0.5) / width;
+                        const double v = (y + 0.5) / height;
+                        const auto offset = (static_cast<std::size_t>(y) * width + x) * 4;
+                        const auto value = static_cast<unsigned char>(
+                            std::lround(255.0 * std::clamp(stamp.Value(u, v), 0.0F, 1.0F)));
+                        pixels[offset] = pixels[offset + 1] = pixels[offset + 2] = value;
+                        pixels[offset + 3] = static_cast<unsigned char>(
+                            std::lround(200.0 * std::clamp(stamp.Weight(u, v), 0.0F, 1.0F)));
+                    }
+                }
+                return StampTexture{width, height, std::move(pixels)};
+            });
     } catch (const std::exception& error) {
         if (stampTexture_) glDeleteTextures(1, &stampTexture_);
         stampTexture_ = 0;
-        stampError_ = error.what();
+        ReportStampError(error.what());
     }
 }
 
 void UIManager::UpdateEditBufferTexture() {
+    constexpr int size = 256;
+    if (editTextureFuture_.valid()) {
+        if (editTextureFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        try {
+            auto texture = editTextureFuture_.get();
+            if (!editBufferTextureDirty_ && texture.buffer == editBuffer_) {
+                glCreateTextures(GL_TEXTURE_2D, 1, &editBufferTexture_);
+                if (!editBufferTexture_) throw std::runtime_error("Cannot create edit-buffer preview texture.");
+                glTextureStorage2D(editBufferTexture_, 1, GL_RGBA8, size, size);
+                glTextureSubImage2D(editBufferTexture_, 0, 0, 0, size, size, GL_RGBA,
+                                   GL_UNSIGNED_BYTE, texture.pixels.data());
+                glTextureParameteri(editBufferTexture_, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTextureParameteri(editBufferTexture_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTextureParameteri(editBufferTexture_, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTextureParameteri(editBufferTexture_, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                if (glGetError() != GL_NO_ERROR) throw std::runtime_error("Cannot upload edit-buffer preview texture.");
+            }
+        } catch (const std::exception& error) {
+            if (editBufferTexture_) glDeleteTextures(1, &editBufferTexture_);
+            editBufferTexture_ = 0;
+            if (!editBufferTextureDirty_) ReportEditError(error.what());
+        }
+    }
     if (!editBufferTextureDirty_) return;
     editBufferTextureDirty_ = false;
     if (editBufferTexture_) {
@@ -1310,50 +1426,203 @@ void UIManager::UpdateEditBufferTexture() {
     }
     if (!editBuffer_ || editBuffer_->IsEmpty()) return;
 
-    constexpr int size = 256;
-    std::vector<unsigned char> pixels(static_cast<std::size_t>(size) * size * 4, 0);
-    for (int y = 0; y < size; ++y) {
-        for (int x = 0; x < size; ++x) {
-            const double u = (x + 0.5) / size;
-            const double v = (y + 0.5) / size;
-            const glm::dvec2 point(
-                std::lerp(editBuffer_->GetMinimumX(),
-                          editBuffer_->GetMinimumX() + editBuffer_->GetWidth(), u),
-                std::lerp(editBuffer_->GetMinimumY() + editBuffer_->GetHeight(),
-                          editBuffer_->GetMinimumY(), v));
-            const auto sample = editBuffer_->GetSample(point);
-            if (!sample || sample->weight <= 0.0F) continue;
-            const double value = std::clamp(
-                static_cast<double>(sample->weightedValue / sample->weight), -32767.0, 32767.0);
-            const auto gray = static_cast<unsigned char>(
-                std::lround((value + 32767.0) / 65534.0 * 255.0));
-            const auto offset = (static_cast<std::size_t>(y) * size + x) * 4;
-            pixels[offset] = pixels[offset + 1] = pixels[offset + 2] = gray;
-            pixels[offset + 3] = static_cast<unsigned char>(
-                std::lround(220.0 * std::clamp(sample->weight, 0.0F, 1.0F)));
-        }
-    }
-    glCreateTextures(GL_TEXTURE_2D, 1, &editBufferTexture_);
-    if (!editBufferTexture_) {
-        editBufferError_ = "Cannot create edit-buffer preview texture.";
-        return;
-    }
-    glTextureStorage2D(editBufferTexture_, 1, GL_RGBA8, size, size);
-    glTextureSubImage2D(editBufferTexture_, 0, 0, 0, size, size, GL_RGBA,
-                        GL_UNSIGNED_BYTE, pixels.data());
-    glTextureParameteri(editBufferTexture_, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTextureParameteri(editBufferTexture_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTextureParameteri(editBufferTexture_, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTextureParameteri(editBufferTexture_, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    if (glGetError() != GL_NO_ERROR) {
-        glDeleteTextures(1, &editBufferTexture_);
-        editBufferTexture_ = 0;
-        editBufferError_ = "Cannot upload edit-buffer preview texture.";
+    try {
+        editTextureFuture_ = std::async(std::launch::async, [buffer = editBuffer_] {
+            std::vector<unsigned char> pixels(static_cast<std::size_t>(size) * size * 4, 0);
+            for (int y = 0; y < size; ++y) {
+                for (int x = 0; x < size; ++x) {
+                    const double u = (x + 0.5) / size;
+                    const double v = (y + 0.5) / size;
+                    const glm::dvec2 point(
+                        std::lerp(buffer->GetMinimumX(), buffer->GetMinimumX() + buffer->GetWidth(), u),
+                        std::lerp(buffer->GetMinimumY() + buffer->GetHeight(), buffer->GetMinimumY(), v));
+                    const auto sample = buffer->GetSample(point);
+                    if (!sample || sample->weight <= 0.0F) continue;
+                    const double value = std::clamp(
+                        static_cast<double>(sample->weightedValue / sample->weight), -32767.0, 32767.0);
+                    const auto gray = static_cast<unsigned char>(
+                        std::lround((value + 32767.0) / 65534.0 * 255.0));
+                    const auto offset = (static_cast<std::size_t>(y) * size + x) * 4;
+                    pixels[offset] = pixels[offset + 1] = pixels[offset + 2] = gray;
+                    pixels[offset + 3] = static_cast<unsigned char>(
+                        std::lround(220.0 * std::clamp(sample->weight, 0.0F, 1.0F)));
+                }
+            }
+            return EditTexture{buffer, std::move(pixels)};
+        });
+    } catch (const std::exception& error) {
+        ReportEditError(error.what());
     }
 }
 
+void UIManager::ReportEditError(std::string error) {
+    editBufferError_ = std::move(error);
+    projectError_ = editBufferError_;
+    projectErrorOpen_ = true;
+}
+
+void UIManager::StartEditJob(SphericalGrid& grid, std::string name,
+                              std::function<EditCompletion()> prepare) {
+    if (editFuture_.valid() || stampFuture_.valid() || brushFuture_.valid() || selectionFuture_.valid() ||
+        filterFuture_.valid() || gpuFuture_.valid() || gridFuture_.valid() || automationEditActive_ ||
+        stroke_ || selectionStroke_ || !grid.HasActiveLayer()) {
+        throw std::logic_error("Cannot prepare clipboard/paste while another edit is active.");
+    }
+    editDocument_ = grid.GetDocumentId();
+    editTarget_ = grid.GetActiveLayer().GetIdentity()->value;
+    editRevision_ = grid.GetDocumentRevision();
+    editMeshRevision_ = grid.GetMeshRevision();
+    editJobName_ = std::move(name);
+    editFuture_ = std::async(std::launch::async, std::move(prepare));
+    editDiscard_ = false;
+    editBufferError_.clear();
+}
+
+void UIManager::PollEditJob(SphericalGrid& grid, GlobeRenderer& renderer) {
+    if (!editFuture_.valid()) return;
+    const bool matches = grid.GetDocumentId() == editDocument_ &&
+        grid.GetDocumentRevision() == editRevision_ && grid.GetMeshRevision() == editMeshRevision_ &&
+        grid.HasActiveLayer() && grid.GetActiveLayer().GetIdentity()->value == editTarget_;
+    if (!matches && !editDiscard_) {
+        editDiscard_ = true;
+        EndPaste(true, false);
+        ReportEditError(editJobName_ + " cancelled: document or active layer changed.");
+    }
+    if (editFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    try {
+        auto complete = editFuture_.get();
+        if (editDiscard_) {
+            EndPaste(true, false);
+            return;
+        }
+        complete(grid, renderer);
+    } catch (const std::exception& error) {
+        EndPaste(true, false);
+        ReportEditError(editJobName_ + " failed: " + error.what());
+    }
+}
+
+void UIManager::StartClipboard(SphericalGrid& grid, ClipboardOperation operation) {
+    if (!grid.HasActiveLayer()) throw std::logic_error("Clipboard capture requires an active layer.");
+    const auto snapshot = grid.GetSnapshot();
+    const auto values = grid.GetElevationLayer().GetValues();
+    const auto validity = grid.GetElevationLayer().GetValidity();
+    const auto name = operation == ClipboardOperation::Copy ? "Copy" :
+                      operation == ClipboardOperation::Cut ? "Cut" :
+                      operation == ClipboardOperation::Clear ? "Clear" : "Selection capture";
+    StartEditJob(grid, name,
+        [this, snapshot, operation, before = std::vector<float>(values.begin(), values.end()),
+         validity = std::vector<std::uint8_t>(validity.begin(), validity.end())]() mutable -> EditCompletion {
+            std::shared_ptr<EditBuffer> buffer;
+            if (operation != ClipboardOperation::Clear) {
+                buffer = std::make_shared<EditBuffer>();
+                buffer->Capture(*snapshot, before, validity);
+            }
+            auto sourceWeights = std::make_shared<const std::vector<float>>(selectionWeightsOf(*snapshot));
+            auto after = before;
+            if (operation == ClipboardOperation::Cut || operation == ClipboardOperation::Clear) {
+                for (std::size_t i = 0; i < after.size(); ++i) {
+                    if (validity[i]) after[i] *= 1.0F - std::clamp((*sourceWeights)[i], 0.0F, 1.0F);
+                }
+            }
+            const bool changed = before != after;
+            return [this, operation, buffer = std::move(buffer), sourceWeights = std::move(sourceWeights),
+                    before = std::move(before), after = std::move(after), changed]
+                    (SphericalGrid& target, GlobeRenderer& renderer) mutable {
+                if (changed) {
+                    undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
+                        target, renderer, std::move(before), std::move(after)));
+                }
+                if (operation == ClipboardOperation::Transform) {
+                    pastePreviousBuffer_ = std::move(editBuffer_);
+                    pasteBufferReplaced_ = true;
+                    pasteSourceWeights_ = std::move(sourceWeights);
+                    pasteCentre_ = buffer->GetCentre();
+                }
+                if (buffer) {
+                    editBuffer_ = std::move(buffer);
+                    editBufferTextureDirty_ = true;
+                }
+            };
+        });
+}
+
+void UIManager::StartPasteCommit(SphericalGrid& grid, glm::dvec3 centre) {
+    if (!editBuffer_ || editBuffer_->IsEmpty() || !grid.HasActiveLayer()) {
+        throw std::logic_error("Paste requires a captured buffer and an active layer.");
+    }
+    const auto snapshot = grid.GetSnapshot();
+    const auto values = grid.GetElevationLayer().GetValues();
+    const auto validity = grid.GetElevationLayer().GetValidity();
+    StartEditJob(grid, pasteAdvanced_ ? "Transform" : "Paste",
+        [this, snapshot, buffer = editBuffer_, sourceWeights = pasteSourceWeights_,
+         before = std::vector<float>(values.begin(), values.end()),
+         beforeValidity = std::vector<std::uint8_t>(validity.begin(), validity.end()),
+         centre = pasteAdvanced_ ? pasteCentre_ : centre, scale = pasteScale_, rotation = pasteRotation_,
+         flip = glm::dvec2(pasteFlipLongitude_ ? -1.0 : 1.0, pasteFlipLatitude_ ? -1.0 : 1.0),
+         advanced = pasteAdvanced_, clearsSource = pasteClearsSource_]() mutable -> EditCompletion {
+            if (!std::isfinite(scale) || scale <= 0 || !std::isfinite(rotation)) {
+                throw std::invalid_argument("Paste scale and rotation must be finite, with a positive scale.");
+            }
+            if ((advanced || clearsSource) && (!sourceWeights || sourceWeights->size() != before.size())) {
+                throw std::logic_error("The source selection no longer matches the grid.");
+            }
+            const StampProjectionTransform transform(StampProjection::AzimuthalEquidistant,
+                centre, snapshot->GetOptions().planetRadius, rotation);
+            auto after = before;
+            auto afterValidity = beforeValidity;
+            if (clearsSource) {
+                for (std::size_t i = 0; i < after.size(); ++i) {
+                    if (afterValidity[i]) after[i] *= 1.0F - std::clamp((*sourceWeights)[i], 0.0F, 1.0F);
+                }
+            }
+            const double sourceCentreX = buffer->GetMinimumX() + buffer->GetWidth() / 2.0;
+            const double sourceCentreY = buffer->GetMinimumY() + buffer->GetHeight() / 2.0;
+            std::vector<float> afterSelection(before.size(), 0.0F);
+            bool placedAny = false;
+            for (std::size_t i = 0; i < snapshot->GetVertices().size(); ++i) {
+                const auto position = transform.Project(glm::dvec3(snapshot->GetVertices()[i].position));
+                if (!position) continue;
+                const auto source = buffer->GetSample({
+                    (advanced ? 0.0 : sourceCentreX) + position->x / scale * flip.x,
+                    (advanced ? 0.0 : sourceCentreY) + position->y / scale * flip.y});
+                if (!source || source->weight <= 0.0F) continue;
+                const double value = source->weightedValue / source->weight;
+                const double weight = std::clamp(source->weight, 0.0F, 1.0F);
+                if (weight <= 0.0) continue;
+                placedAny = true;
+                afterSelection[i] = static_cast<float>(weight);
+                if (!afterValidity[i]) {
+                    after[i] = static_cast<float>(value);
+                    afterValidity[i] = 1;
+                    continue;
+                }
+                after[i] = static_cast<float>(std::clamp(
+                    after[i] + weight * (value - after[i]), -32767.0, 32767.0));
+            }
+            if (!placedAny) throw std::runtime_error("The paste footprint does not cover any mesh vertices.");
+            auto beforeSelection = advanced ? *sourceWeights : std::vector<float>{};
+            const bool changed = before != after || beforeValidity != afterValidity;
+            return [this, advanced, changed, beforeSelection = std::move(beforeSelection),
+                    before = std::move(before), after = std::move(after),
+                    beforeValidity = std::move(beforeValidity), afterValidity = std::move(afterValidity),
+                    afterSelection = std::move(afterSelection)](SphericalGrid& target, GlobeRenderer& renderer) mutable {
+                if (advanced) {
+                    undoStack_.Execute(std::make_unique<TransformCommand>(
+                        target, renderer, std::move(before), std::move(after), std::move(beforeSelection),
+                        std::move(afterSelection), std::move(beforeValidity), std::move(afterValidity)));
+                } else if (changed) {
+                    undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
+                        target, renderer, std::move(before), std::move(after),
+                        std::move(beforeValidity), std::move(afterValidity)));
+                }
+                EndPaste(true, true);
+            };
+        });
+}
+
 void UIManager::BeginPaste() {
-    if (!editBuffer_ || editBuffer_->IsEmpty()) return;
+    if ((!editBuffer_ || editBuffer_->IsEmpty()) && !editFuture_.valid()) return;
     pastePreviousStampActive_ = stampActive_;
     pastePreviousBrushActive_ = brushTools_.IsActive();
     pastePreviousSelectionMode_ = selectionMode_;
@@ -1371,6 +1640,7 @@ void UIManager::BeginPaste() {
 
 void UIManager::EndPaste(bool restorePreviousTools, bool keepCapturedBuffer) {
     if (!pasteActive_) return;
+    if (editFuture_.valid()) editDiscard_ = true;
     pasteActive_ = false;
     pasteDragActive_ = false;
     pastePointerDown_ = false;
@@ -1382,7 +1652,7 @@ void UIManager::EndPaste(bool restorePreviousTools, bool keepCapturedBuffer) {
     transformMode_ = TransformMode::None;
     pasteSourceSnapshot_.reset();
     pasteSourceLayer_ = nullptr;
-    pasteSourceWeights_.clear();
+    pasteSourceWeights_.reset();
     if (keepCapturedBuffer) {
         pastePreviousBuffer_.reset();
     } else if (pasteBufferReplaced_) {
@@ -1398,23 +1668,12 @@ void UIManager::EndPaste(bool restorePreviousTools, bool keepCapturedBuffer) {
 }
 
 void UIManager::BeginSelectionTransform(SphericalGrid& grid, bool copy) {
-    const auto snapshot = grid.GetSnapshot();
-    auto buffer = std::make_unique<EditBuffer>();
-    buffer->Capture(*snapshot, grid.GetElevationLayer().GetValues(),
-                    grid.GetElevationLayer().GetValidity());
-    auto sourceWeights = selectionWeightsOf(*snapshot);
-
-    pastePreviousBuffer_ = std::move(editBuffer_);
-    editBuffer_ = std::move(buffer);
-    pasteBufferReplaced_ = true;
-    editBufferTextureDirty_ = true;
-    pasteSourceWeights_ = std::move(sourceWeights);
+    StartClipboard(grid, ClipboardOperation::Transform);
     pasteClearsSource_ = !copy;
     pasteDragActive_ = true;
     BeginPaste();
     pasteAdvanced_ = transformMode_ != TransformMode::None;
-    pasteCentre_ = editBuffer_->GetCentre();
-    pasteSourceSnapshot_ = snapshot;
+    pasteSourceSnapshot_ = grid.GetSnapshot();
     pasteSourceLayer_ = &grid.GetElevationLayer();
     editBufferError_.clear();
 }
@@ -1446,7 +1705,7 @@ bool UIManager::BeginSelectionDrag(SphericalGrid& grid, const glm::mat4& modelMa
         pasteLastPointer_ = {io.MousePos.x, io.MousePos.y};
         return true;
     } catch (const std::exception& error) {
-        editBufferError_ = std::string("Drag selection failed: ") + error.what();
+        ReportEditError(std::string("Drag selection failed: ") + error.what());
         return false;
     }
 }
@@ -1473,6 +1732,7 @@ void UIManager::SetTransformCursor() const {
 }
 
 bool UIManager::HandleBrushParameterScroll(double offset, bool captureMouse) {
+    if (automationEditActive_ || editFuture_.valid() || filterFuture_.valid() || gpuFuture_.valid() || stampFuture_.valid()) return false;
     if (!brushTools_.IsActive()) return false;
     if (captureMouse && ImGui::GetCurrentContext() != nullptr) {
         const auto* hovered = ImGui::GetCurrentContext()->HoveredWindow;
@@ -1497,6 +1757,7 @@ bool UIManager::HandleBrushParameterScroll(double offset, bool captureMouse) {
 
 bool UIManager::HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown,
                                   bool captureMouse, bool altDown) {
+    if (automationEditActive_ || editFuture_.valid() || filterFuture_.valid() || gpuFuture_.valid() || stampFuture_.valid()) return false;
     const bool sizeModifier = brushTools_.IsActive() ? altDown : shiftDown;
     if (captureMouse || (!sizeModifier && !ctrlDown) ||
         (!pasteActive_ && !stampActive_ && !brushTools_.IsActive() &&
@@ -1540,6 +1801,7 @@ bool UIManager::HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown,
 }
 
 bool UIManager::HandleStampScroll(double yOffset, bool altDown, bool captureMouse) {
+    if (automationEditActive_ || editFuture_.valid() || filterFuture_.valid() || gpuFuture_.valid() || stampFuture_.valid()) return false;
     if ((!stampActive_ && !pasteActive_) || !altDown || captureMouse) return false;
     if (pasteActive_) return true;
     if (std::isfinite(yOffset) && stampSettings_.projection != StampProjection::Equirectangular) {
@@ -1572,6 +1834,7 @@ void UIManager::RenderStampPanel(const SphericalGrid& grid) {
     bool open = true;
     ImGui::SetNextWindowSize(ImVec2(500.0F, 480.0F), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Raster Stamp###BrushParameters", &open)) {
+        ImGui::BeginDisabled(stampLoadFuture_.valid());
         ImGui::SetNextItemWidth(std::max(80.0F, ImGui::GetContentRegionAvail().x - 190.0F));
         ImGui::InputText("Stamp file", &stampPath_);
         if (ImGui::IsItemDeactivatedAfterEdit()) LoadStampImage(false, stampPath_);
@@ -1639,7 +1902,10 @@ void UIManager::RenderStampPanel(const SphericalGrid& grid) {
             ImGui::TextWrapped("Click once to stamp. Middle-drag pans; Alt+wheel rotates.");
         }
         ImGui::TextWrapped("Shift+wheel changes scale; Ctrl+wheel changes falloff.");
+        ImGui::EndDisabled();
+        if (stampLoadFuture_.valid()) ImGui::TextUnformatted("Loading stamp image...");
         UpdateStampTexture();
+        if (stampTextureFuture_.valid()) ImGui::TextUnformatted("Preparing stamp preview...");
         if (!stampError_.empty()) {
             ImGui::TextColored(ImVec4(1, 0.4F, 0.4F, 1), "%s", stampError_.c_str());
         }
@@ -1650,6 +1916,8 @@ void UIManager::RenderStampPanel(const SphericalGrid& grid) {
 
 void UIManager::ProcessPasteInput(SphericalGrid& grid, GlobeRenderer& renderer,
                                   const glm::mat4& modelMatrix, float zoom) {
+    (void)renderer;
+    if (editFuture_.valid()) return;
     if (!pasteActive_) return;
     const auto& io = ImGui::GetIO();
     if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
@@ -1658,9 +1926,10 @@ void UIManager::ProcessPasteInput(SphericalGrid& grid, GlobeRenderer& renderer,
     }
     if (pasteSourceSnapshot_ &&
         (grid.GetSnapshot() != pasteSourceSnapshot_ || !grid.HasActiveLayer() ||
-         &grid.GetElevationLayer() != pasteSourceLayer_)) {
-        editBufferError_ = "Transform cancelled because the source layer or grid changed.";
+         &grid.GetElevationLayer() != pasteSourceLayer_ || grid.GetDocumentId() != editDocument_ ||
+         grid.GetDocumentRevision() != editRevision_ || grid.GetMeshRevision() != editMeshRevision_)) {
         EndPaste(true, false);
+        ReportEditError("Transform cancelled because the source layer or grid changed.");
         return;
     }
     if (!editBuffer_ || editBuffer_->IsEmpty() || !grid.HasActiveLayer()) return;
@@ -1719,7 +1988,7 @@ void UIManager::ProcessPasteInput(SphericalGrid& grid, GlobeRenderer& renderer,
     }
 
     const bool released = pastePointerDown_ &&
-                          ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+                          !ImGui::IsMouseDown(ImGuiMouseButton_Left);
     if (released && pasteAdvanced_) pastePointerDown_ = false;
     if (finishAdvanced || (released && !pasteAdvanced_)) {
         pastePointerDown_ = false;
@@ -1736,74 +2005,11 @@ void UIManager::ProcessPasteInput(SphericalGrid& grid, GlobeRenderer& renderer,
         }
 
         try {
-            const auto snapshot = grid.GetSnapshot();
-            const StampProjectionTransform transform(
-                StampProjection::AzimuthalEquidistant,
-                pasteAdvanced_ ? pasteCentre_ : *centre, radius, pasteRotation_);
-            std::vector<float> before;
-            const auto activeValues = grid.GetElevationLayer().GetValues();
-            before.assign(activeValues.begin(), activeValues.end());
-            const auto activeValidity = grid.GetElevationLayer().GetValidity();
-            std::vector<std::uint8_t> beforeValidity(activeValidity.begin(), activeValidity.end());
-            auto afterValidity = beforeValidity;
-            auto after = before;
-            if (pasteClearsSource_) {
-                if (pasteSourceWeights_.size() != after.size()) {
-                    throw std::logic_error("The source selection no longer matches the grid.");
-                }
-                for (std::size_t i = 0; i < after.size(); ++i) {
-                    if (!afterValidity[i]) continue;
-                    const float weight = std::clamp(pasteSourceWeights_[i], 0.0F, 1.0F);
-                    after[i] *= 1.0F - weight;
-                }
-            }
-            const double sourceCentreX =
-                editBuffer_->GetMinimumX() + editBuffer_->GetWidth() / 2.0;
-            const double sourceCentreY =
-                editBuffer_->GetMinimumY() + editBuffer_->GetHeight() / 2.0;
-            std::vector<float> afterSelection(before.size(), 0.0F);
-            bool placedAny = false;
-            for (std::size_t i = 0; i < snapshot->GetVertices().size(); ++i) {
-                const auto position = transform.Project(
-                    glm::dvec3(snapshot->GetVertices()[i].position));
-                if (!position) continue;
-                const auto source = editBuffer_->GetSample({
-                    (pasteAdvanced_ ? 0.0 : sourceCentreX) + position->x / pasteScale_ * flip.x,
-                    (pasteAdvanced_ ? 0.0 : sourceCentreY) + position->y / pasteScale_ * flip.y});
-                if (!source || source->weight <= 0.0F) continue;
-                const double value = source->weightedValue / source->weight;
-                const double weight = std::clamp(source->weight, 0.0F, 1.0F);
-                if (weight <= 0.0) continue;
-                placedAny = true;
-                afterSelection[i] = static_cast<float>(weight);
-                if (!afterValidity[i]) {
-                    after[i] = static_cast<float>(value);
-                    afterValidity[i] = 1;
-                    continue;
-                }
-                after[i] = static_cast<float>(std::clamp(
-                    after[i] + weight * (value - after[i]),
-                    -32767.0, 32767.0));
-            }
-            if (!placedAny) {
-                throw std::runtime_error("The paste footprint does not cover any mesh vertices.");
-            }
-            if (pasteAdvanced_) {
-                undoStack_.Execute(std::make_unique<TransformCommand>(
-                    grid, renderer, std::move(before), std::move(after),
-                    pasteSourceWeights_, std::move(afterSelection),
-                    std::move(beforeValidity), std::move(afterValidity)));
-            } else if (before != after || beforeValidity != afterValidity) {
-                undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
-                    grid, renderer, std::move(before), std::move(after),
-                    std::move(beforeValidity), std::move(afterValidity)));
-            }
-            editBufferError_.clear();
-            EndPaste(true, true);
+            StartPasteCommit(grid, *centre);
             return;
         } catch (const std::exception& error) {
-            editBufferError_ = std::string("Paste failed: ") + error.what();
             EndPaste(true, false);
+            ReportEditError(std::string("Paste failed: ") + error.what());
             return;
         }
     }
@@ -2094,6 +2300,7 @@ void UIManager::RenderSelectionPanel() {
             ImGui::TextWrapped("Click the globe to add polygon points. Hold Shift on the first point to add to the existing selection. Double-click or press Enter to finish; press Escape to cancel.");
             ImGui::Text("Points: %zu", polygonPoints_.size());
         }
+        if (!selectionError_.empty()) ImGui::TextColored(ImVec4(1, 0.4F, 0.4F, 1), "%s", selectionError_.c_str());
     }
     ImGui::End();
     if (!open) {
@@ -2116,7 +2323,6 @@ void UIManager::SetSelectionMode(SelectionMode mode) {
 void UIManager::RenderValueSelectionDialog(SphericalGrid& grid,
                                            GlobeRenderer& renderer) {
     if (valueSelectionOpen_) {
-        valueSelectionError_.clear();
         ImGui::OpenPopup("Select By Value");
         valueSelectionOpen_ = false;
     }
@@ -2143,24 +2349,13 @@ void UIManager::RenderValueSelectionDialog(SphericalGrid& grid,
                 if (selectionLowerBound_ > selectionUpperBound_) {
                     std::swap(selectionLowerBound_, selectionUpperBound_);
                 }
-                OperationsService operations(grid, renderer, undoStack_);
-                OperationsService::SelectionPreparation prepare;
                 if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-                    prepare = [this](std::shared_ptr<const SphericalGridSnapshot> snapshot,
-                                     std::vector<float> before,
-                                     double lower, double upper, double feather) {
-                        if (!computeContext_) {
-                            computeContext_ = std::make_unique<ComputeContext>();
-                        }
-                        const auto shaderDirectory =
-                            colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
-                        return computeContext_->ApplySelection(
-                            SelectionComputeOperation::ByValue, snapshot, before,
-                            lower, upper, feather, shaderDirectory);
-                    };
+                    StartGpuSelection(grid, SelectionComputeOperation::ByValue);
+                } else {
+                    OperationsService operations(grid, renderer, undoStack_);
+                    operations.SelectByValue(selectionLowerBound_, selectionUpperBound_,
+                                             selectionFeatherPercent_);
                 }
-                operations.SelectByValue(selectionLowerBound_, selectionUpperBound_,
-                                         selectionFeatherPercent_, prepare);
                 polygonPoints_.clear();
                 ImGui::CloseCurrentPopup();
             } catch (const std::exception& error) {
@@ -2175,58 +2370,288 @@ void UIManager::RenderValueSelectionDialog(SphericalGrid& grid,
     }
 }
 
+void UIManager::StartGpuOperation(SphericalGrid& grid, std::string name,
+                                  std::function<GpuCompletion(ComputeContext&)> prepare,
+                                  GpuErrorTarget errorTarget, bool writesFile) {
+    if (editFuture_.valid() || gpuFuture_.valid() || filterFuture_.valid() || brushFuture_.valid() || selectionFuture_.valid() || stampFuture_.valid() ||
+        gridFuture_.valid() || automationEditActive_ || stroke_ || selectionStroke_) {
+        throw std::logic_error("Another operation is already running.");
+    }
+    gpuDocument_ = grid.GetDocumentId();
+    gpuTarget_ = grid.HasActiveLayer() ? grid.GetActiveLayer().GetIdentity()->value : std::string{};
+    gpuRevision_ = grid.GetDocumentRevision();
+    gpuMeshRevision_ = grid.GetMeshRevision();
+    gpuName_ = std::move(name);
+    gpuErrorTarget_ = errorTarget;
+    gpuWritesFile_ = writesFile;
+    gpuDiscard_ = false;
+    gpuWindow_ = createComputeWindow();
+    try {
+        gpuFuture_ = std::async(std::launch::async,
+            [window = gpuWindow_, prepare = std::move(prepare)] {
+                ComputeContextBinding binding(window);
+                ComputeContext compute;
+                return prepare(compute);
+            });
+    } catch (...) {
+        glfwDestroyWindow(gpuWindow_);
+        gpuWindow_ = nullptr;
+        throw;
+    }
+}
+
+void UIManager::PollGpuOperation(SphericalGrid& grid, GlobeRenderer& renderer) {
+    if (!gpuFuture_.valid() ||
+        gpuFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    try {
+        auto complete = gpuFuture_.get();
+        glfwDestroyWindow(gpuWindow_);
+        gpuWindow_ = nullptr;
+        if (gpuDiscard_) return;
+        const auto target = grid.HasActiveLayer() ? grid.GetActiveLayer().GetIdentity()->value : std::string{};
+        if (!gpuWritesFile_ && (grid.GetDocumentId() != gpuDocument_ ||
+            grid.GetDocumentRevision() != gpuRevision_ || grid.GetMeshRevision() != gpuMeshRevision_ ||
+            target != gpuTarget_)) {
+            throw std::runtime_error("Document or active layer changed while GPU preparation was running.");
+        }
+        if (complete) complete(grid, renderer);
+    } catch (const std::exception& error) {
+        if (gpuWindow_) glfwDestroyWindow(gpuWindow_);
+        gpuWindow_ = nullptr;
+        if (gpuErrorTarget_ == GpuErrorTarget::ValueSelection) {
+            valueSelectionError_ = error.what();
+            valueSelectionOpen_ = true;
+        } else if (gpuErrorTarget_ == GpuErrorTarget::Raster) {
+            errorMessage_ = error.what();
+            rasterOpen_ = true;
+            reopenRasterError_ = true;
+        } else {
+            projectError_ = gpuName_ + " failed: " + error.what();
+            projectErrorOpen_ = true;
+        }
+    }
+}
+
+void UIManager::RenderGpuProgress() {
+    ImGui::Begin("GPU operation", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::Text("%s: %s", gpuName_.c_str(), gpuDiscard_ ? "discarding when finished" : "working");
+    ImGui::TextUnformatted("Editing is paused. Navigation remains available.");
+    if (gpuWritesFile_) {
+        ImGui::TextUnformatted("Writing the captured export. Please wait for completion.");
+    } else {
+        ImGui::BeginDisabled(gpuDiscard_);
+        if (ImGui::Button("Cancel operation")) gpuDiscard_ = true;
+        ImGui::EndDisabled();
+    }
+    ImGui::End();
+}
+
+void UIManager::StartGpuSelection(SphericalGrid& grid, SelectionComputeOperation operation,
+                                  std::vector<glm::dvec3> polygon) {
+    auto snapshot = grid.GetSnapshot();
+    if (polygon.empty() && operation == SelectionComputeOperation::Clear && !snapshot->HasSelection()) return;
+    std::vector<std::uint8_t> validity;
+    if (grid.HasActiveLayer()) {
+        const auto mask = grid.GetElevationLayer().GetValidity();
+        validity.assign(mask.begin(), mask.end());
+    }
+    const auto shaders = colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
+    const bool isPolygon = !polygon.empty();
+    StartGpuOperation(grid, isPolygon ? "Polygon selection" : "Selection",
+        [this, snapshot, polygon = std::move(polygon), validity = std::move(validity), operation, shaders,
+         lower = selectionLowerBound_, upper = selectionUpperBound_, feather = selectionFeatherPercent_,
+         additive = polygonAdditive_](ComputeContext& compute) -> GpuCompletion {
+            auto before = selectionWeightsOf(*snapshot);
+            auto after = polygon.empty()
+                ? compute.ApplySelection(operation, snapshot, before, lower, upper, feather, shaders)
+                : compute.ApplyPolygonSelection(snapshot, polygon, shaders);
+            if (after.size() != before.size() ||
+                std::any_of(after.begin(), after.end(), [](float weight) {
+                    return !std::isfinite(weight) || weight < 0 || weight > 1;
+                })) throw std::runtime_error("GPU returned invalid selection weights.");
+            if (polygon.empty() && operation == SelectionComputeOperation::Clear &&
+                std::any_of(after.begin(), after.end(), [](float weight) { return weight != 0; })) {
+                throw std::runtime_error("GPU clear selection returned nonzero weights.");
+            }
+            if (!polygon.empty() && additive && snapshot->HasSelection()) {
+                std::transform(after.begin(), after.end(), before.begin(), after.begin(),
+                               [](float a, float b) { return std::max(a, b); });
+            }
+            if (polygon.empty() && operation == SelectionComputeOperation::ByValue && !validity.empty()) {
+                if (validity.size() != after.size()) throw std::runtime_error("Selection validity count mismatch.");
+                for (std::size_t i = 0; i < after.size(); ++i) if (!validity[i]) after[i] = 0;
+            }
+            const bool active = !polygon.empty() || operation != SelectionComputeOperation::Clear;
+            return [this, before = std::move(before), after = std::move(after),
+                    wasActive = snapshot->HasSelection(), active](SphericalGrid& target, GlobeRenderer& renderer) mutable {
+                undoStack_.Execute(std::make_unique<SelectionCommand>(
+                    target, renderer, std::move(before), wasActive, std::move(after), active));
+            };
+        }, !isPolygon && operation == SelectionComputeOperation::ByValue
+             ? GpuErrorTarget::ValueSelection : GpuErrorTarget::Project);
+}
+
 void UIManager::ApplyTerrainFilter(const Filter& filter, SphericalGrid& grid,
                                    GlobeRenderer& renderer) {
-    if (const auto* fill = dynamic_cast<const FillFilter*>(&filter)) {
-        OperationsService operations(grid, renderer, undoStack_);
-        operations.ApplyFillFilter(*fill);
-        return;
+    (void)renderer;
+    StartFilter(filter, grid, false);
+}
+
+void UIManager::StartFilter(const Filter& filter, SphericalGrid& grid, bool preview) {
+    if (editFuture_.valid() || filterFuture_.valid() || gpuFuture_.valid() || selectionFuture_.valid() || stampFuture_.valid() ||
+        automationEditActive_ || gridFuture_.valid() || stroke_) {
+        throw std::logic_error("Another operation is already running.");
     }
-    const auto snapshot = grid.GetSnapshot();
-    std::vector<float> before;
-    before.reserve(snapshot->GetVertices().size());
-    for (const auto& vertex : snapshot->GetVertices()) {
-        before.push_back(vertex.elevation);
-    }
-    const auto validity = grid.GetElevationLayer().GetValidity();
+    if (!grid.HasActiveLayer()) throw std::logic_error("A filter requires an active layer.");
+    auto owned = filter.Clone();
+    if (!owned) throw std::logic_error("Filter did not provide an owned copy.");
+    auto snapshot = grid.GetSnapshot();
+    const auto mask = grid.GetElevationLayer().GetValidity();
+    std::vector<std::uint8_t> validity(mask.begin(), mask.end());
+    auto original = preview ? glacialPreviewBefore_ : std::optional<std::vector<float>>{};
+    if (preview && glacialPreviewSnapshot_) snapshot = glacialPreviewSnapshot_;
     const auto* noise = dynamic_cast<const AbsoluteMagnitudeNoiseFilter*>(&filter);
     const bool createsData = dynamic_cast<const FillFilter*>(&filter) != nullptr ||
                              (noise != nullptr && noise->GetAmplitudeFeet() > 0.0F);
-    std::vector<std::uint8_t> beforeValidity(validity.begin(), validity.end());
-    auto afterValidity = beforeValidity;
-    auto input = before;
-    if (createsData) {
-        for (std::size_t i = 0; i < input.size(); ++i) {
-            if (!beforeValidity[i]) input[i] = 0.0F;
-        }
+    const bool gpu = computeBackendPreference_ == ComputeBackendPreference::Gpu;
+    const auto shaderDirectory = colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
+    filterName_ = filter.GetName();
+    filterDocument_ = grid.GetDocumentId();
+    filterTarget_ = grid.GetActiveLayer().GetIdentity()->value;
+    filterRevision_ = grid.GetDocumentRevision();
+    filterMeshRevision_ = grid.GetMeshRevision();
+    filterPreview_ = preview;
+    filterDiscard_ = false;
+    if (gpu) {
+        // GLFW window creation/destruction belongs to the main thread; only the
+        // isolated context's use (including readback and destruction) is off-thread.
+        filterWindow_ = createComputeWindow();
     }
-    const auto filterValidity = createsData ? std::span<const std::uint8_t>{} : validity;
-    auto after = computeBackendPreference_ == ComputeBackendPreference::Gpu
-        ? [&] {
-              if (!computeContext_) {
-                  computeContext_ = std::make_unique<ComputeContext>();
-              }
-              const auto shaderDirectory = colorMapDirectory_.parent_path().parent_path() /
-                  "shaders/compute";
-              return computeContext_->ApplyFilter(
-                  filter, snapshot, input, shaderDirectory, filterValidity);
-          }()
-        : filter.Apply(*snapshot, input, filterValidity);
-    for (std::size_t i = 0; i < after.size(); ++i) {
-        if (!beforeValidity[i]) {
-            if (createsData && (!snapshot->HasSelection() ||
-                                snapshot->GetVertices()[i].selectionWeight > 0.0F)) {
-                afterValidity[i] = 1;
-            } else {
-                after[i] = before[i];
+    try {
+        filterFuture_ = std::async(std::launch::async,
+            [filter = std::move(owned), snapshot = std::move(snapshot), validity = std::move(validity),
+             original = std::move(original), createsData, gpu, shaderDirectory, window = filterWindow_]() mutable {
+            ComputeContextBinding binding(window);
+            FilterResult result;
+            result.snapshot = snapshot;
+            if (original) result.before = std::move(*original);
+            else {
+                result.before.reserve(snapshot->GetVertices().size());
+                for (const auto& vertex : snapshot->GetVertices()) result.before.push_back(vertex.elevation);
             }
+            result.beforeValidity = std::move(validity);
+            if (result.beforeValidity.size() != result.before.size()) {
+                throw std::runtime_error("Filter validity count does not match the terrain.");
+            }
+            result.afterValidity = result.beforeValidity;
+            auto input = result.before;
+            if (createsData) {
+                for (std::size_t i = 0; i < input.size(); ++i) {
+                    if (!result.beforeValidity[i]) input[i] = 0;
+                }
+            }
+            const auto mask = createsData ? std::span<const std::uint8_t>{}
+                                          : std::span<const std::uint8_t>(result.beforeValidity);
+            if (gpu) {
+                ComputeContext compute;
+                result.after = compute.ApplyFilter(*filter, snapshot, input, shaderDirectory, mask);
+            } else {
+                result.after = filter->Apply(*snapshot, input, mask);
+            }
+            if (result.after.size() != result.before.size()) {
+                throw std::runtime_error("Filter returned an invalid result size.");
+            }
+            for (std::size_t i = 0; i < result.after.size(); ++i) {
+                if (!result.beforeValidity[i]) {
+                    if (createsData && (!snapshot->HasSelection() ||
+                                        snapshot->GetVertices()[i].selectionWeight > 0)) {
+                        result.afterValidity[i] = 1;
+                    } else result.after[i] = result.before[i];
+                }
+                if (!std::isfinite(result.after[i]) || result.after[i] < -32767 || result.after[i] > 32767) {
+                    throw std::runtime_error("Filter returned an invalid elevation.");
+                }
+            }
+            result.changed = result.before != result.after || result.beforeValidity != result.afterValidity;
+            return result;
+        });
+    } catch (...) {
+        if (filterWindow_) glfwDestroyWindow(filterWindow_);
+        filterWindow_ = nullptr;
+        throw;
+    }
+}
+
+void UIManager::PollFilter(SphericalGrid& grid, GlobeRenderer& renderer) {
+    if (!filterFuture_.valid() ||
+        filterFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    try {
+        auto result = filterFuture_.get();
+        if (filterWindow_) glfwDestroyWindow(filterWindow_);
+        filterWindow_ = nullptr;
+        if (filterDiscard_) return;
+        if (grid.GetDocumentId() != filterDocument_ || grid.GetDocumentRevision() != filterRevision_ ||
+            grid.GetMeshRevision() != filterMeshRevision_ || !grid.HasActiveLayer() ||
+            grid.GetActiveLayer().GetIdentity()->value != filterTarget_) {
+            throw std::runtime_error("Document or active layer changed while the filter was running.");
+        }
+        if (filterPreview_) {
+            glacialPreviewBefore_ = std::move(result.before);
+            glacialPreviewAfter_ = std::move(result.after);
+            glacialPreviewSnapshot_ = std::move(result.snapshot);
+            grid.SetElevations(*glacialPreviewAfter_);
+            renderer.UpdateLayerElevations(grid.GetElevationLayer(), *glacialPreviewAfter_);
+        } else if (result.changed) {
+            undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
+                grid, renderer, std::move(result.before), std::move(result.after),
+                std::move(result.beforeValidity), std::move(result.afterValidity)));
+        }
+    } catch (const std::exception& error) {
+        if (filterWindow_) glfwDestroyWindow(filterWindow_);
+        filterWindow_ = nullptr;
+        if (filterPreview_) glacialErosionError_ = error.what();
+        else if (filterName_ == "Fill basins") {
+            fillBasinsError_ = error.what();
+            fillBasinsErrorOpen_ = true;
+        } else if (filterName_ == "Fill") {
+            fillFilterError_ = error.what();
+            fillFilterOpen_ = true;
+        } else if (filterName_ == "Incise flow") {
+            inciseFlowError_ = error.what();
+            inciseFlowOpen_ = true;
+        } else if (filterName_ == "Precipiton diffusion") {
+            precipitonError_ = error.what();
+            precipitonOpen_ = true;
+        } else if (filterName_ == "Thermal weathering") {
+            thermalWeatheringError_ = error.what();
+            thermalWeatheringOpen_ = true;
+        } else if (filterName_ == "Glacial erosion") {
+            glacialErosionError_ = error.what();
+            glacialErosionOpen_ = true;
+        } else if (filterName_ == "Cratonic directional grooving") {
+            cratonicGroovingError_ = error.what();
+            cratonicGroovingOpen_ = true;
+        } else if (filterName_ == "Cratonic scour and planation") {
+            cratonicScourError_ = error.what();
+            cratonicScourOpen_ = true;
+        } else if (filterName_ == "Absolute Magnitude Noise") {
+            absoluteMagnitudeNoiseError_ = error.what();
+            absoluteMagnitudeNoiseOpen_ = true;
+        } else {
+            projectError_ = filterName_ + " failed: " + error.what();
+            projectErrorOpen_ = true;
         }
     }
-    if (before != after || beforeValidity != afterValidity) {
-        undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
-            grid, renderer, std::move(before), std::move(after),
-            std::move(beforeValidity), std::move(afterValidity)));
-    }
+}
+
+void UIManager::RenderFilterProgress() {
+    ImGui::Begin("Filter running", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::Text("%s: %s", filterName_.c_str(), filterDiscard_ ? "discarding when finished" : "calculating");
+    ImGui::TextUnformatted("Editing is paused. Navigation remains available.");
+    ImGui::BeginDisabled(filterDiscard_);
+    if (ImGui::Button("Cancel filter")) filterDiscard_ = true;
+    ImGui::EndDisabled();
+    ImGui::End();
 }
 
 void UIManager::RenderFillFilterDialog(SphericalGrid& grid,
@@ -2487,6 +2912,12 @@ void UIManager::RenderGlacialErosionDialog(SphericalGrid& grid, GlobeRenderer& r
                                 ImGuiWindowFlags_AlwaysAutoResize)) {
         return;
     }
+    if (filterFuture_.valid()) {
+        ImGui::TextUnformatted(filterDiscard_ ? "Discarding preview when finished..." : "Calculating preview...");
+        if (!filterDiscard_ && ImGui::Button("Cancel calculation")) filterDiscard_ = true;
+        ImGui::EndPopup();
+        return;
+    }
     const auto restorePreview = [&] {
         if (glacialPreviewBefore_) {
             grid.SetElevations(*glacialPreviewBefore_);
@@ -2537,42 +2968,7 @@ void UIManager::RenderGlacialErosionDialog(SphericalGrid& grid, GlobeRenderer& r
             auto& filter = dynamic_cast<GlacialErosionFilter&>(
                 filters_.GetFilter("Glacial erosion"));
             filter.SetSettings(pendingGlacialErosionSettings_);
-            std::vector<float> before;
-            if (glacialPreviewBefore_) {
-                before = *glacialPreviewBefore_;
-            } else {
-                const auto snapshot = grid.GetSnapshot();
-                before.reserve(snapshot->GetVertices().size());
-                for (const auto& vertex : snapshot->GetVertices()) {
-                    before.push_back(vertex.elevation);
-                }
-            }
-            auto snapshot = glacialPreviewSnapshot_;
-            if (!snapshot) {
-                snapshot = std::make_shared<SphericalGridSnapshot>(
-                    *grid.GetSnapshot(), before);
-            }
-            std::vector<float> after;
-            const auto validity = grid.GetElevationLayer().GetValidity();
-            if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-                if (!computeContext_) {
-                    computeContext_ = std::make_unique<ComputeContext>();
-                }
-                const auto shaderDirectory =
-                    colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
-                after = computeContext_->ApplyFilter(filter, snapshot, before, shaderDirectory, validity);
-            } else {
-                after = filter.Apply(*snapshot, before, validity);
-            }
-            for (std::size_t i = 0; i < after.size(); ++i) {
-                if (!validity[i]) after[i] = before[i];
-            }
-            glacialPreviewBefore_ = std::move(before);
-            glacialPreviewAfter_ = std::move(after);
-            glacialPreviewSnapshot_ = std::move(snapshot);
-            grid.SetElevations(*glacialPreviewAfter_);
-            renderer.UpdateLayerElevations(
-                grid.GetElevationLayer(), *glacialPreviewAfter_);
+            StartFilter(filter, grid, true);
             glacialErosionError_.clear();
         } catch (const std::exception& error) {
             glacialErosionError_ = error.what();
@@ -2892,6 +3288,7 @@ void UIManager::RenderLayerPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
         return maps;
     };
     if (ImGui::Begin("Layers")) {
+        ImGui::BeginDisabled(automationEditActive_);
         if (layerDialogOpen_) {
             std::fill(newLayerName_.begin(), newLayerName_.end(), '\0');
             const std::string defaultName = "Elevation " +
@@ -3083,13 +3480,13 @@ void UIManager::RenderLayerPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
                 layerNameBuffer_ = layer.GetName();
                 focusLayerName_ = true;
             }
-            if (ImGui::BeginDragDropSource()) {
+            if (!automationEditActive_ && ImGui::BeginDragDropSource()) {
                 const std::string payload(layer.GetName());
                 ImGui::SetDragDropPayload("OSWALD_LAYER", payload.c_str(), payload.size() + 1);
                 ImGui::TextUnformatted(payload.c_str());
                 ImGui::EndDragDropSource();
             }
-            if (ImGui::BeginDragDropTarget()) {
+            if (!automationEditActive_ && ImGui::BeginDragDropTarget()) {
                 if (const auto* payload = ImGui::AcceptDragDropPayload("OSWALD_LAYER")) {
                     const std::string source(static_cast<const char*>(payload->Data));
                     try {
@@ -3114,7 +3511,7 @@ void UIManager::RenderLayerPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
                                                     ? ImGui::GetColorU32(ImVec4(1, 1, 1, 1))
                                                     : ImGui::GetColorU32(ImGuiCol_TextDisabled),
                                                 ImGui::GetStyle().FrameRounding, 0, 2.0F);
-            if (ImGui::IsWindowHovered() &&
+            if (!automationEditActive_ && ImGui::IsWindowHovered() &&
                 ImGui::IsMouseHoveringRect(cardMin, cardMax) &&
                 ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
                 selectedLayerNames_.clear();
@@ -3222,6 +3619,13 @@ void UIManager::RenderLayerPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
             }
             ImGui::EndPopup();
         }
+        ImGui::EndDisabled();
+    }
+
+    if (automationEditActive_) {
+        ImGui::End();
+        SyncLayerStack(grid, renderer);
+        return;
     }
 
     if (layerPropertiesOpen_) {
@@ -3431,61 +3835,91 @@ void UIManager::SyncLayerStack(SphericalGrid& grid, GlobeRenderer& renderer) {
 }
 
 void UIManager::FinishPolygonSelection(SphericalGrid& grid, GlobeRenderer& renderer) {
+    (void)renderer;
     if (polygonPoints_.size() >= 3) {
-        const auto snapshot = grid.GetSnapshot();
-        std::vector<float> after;
         if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-            if (!computeContext_) {
-                computeContext_ = std::make_unique<ComputeContext>();
-            }
-            const auto shaderDirectory =
-                colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
-            after = computeContext_->ApplyPolygonSelection(
-                snapshot, polygonPoints_, shaderDirectory);
-        } else {
-            after = SelectSphericalPolygon(*snapshot, polygonPoints_);
+            StartGpuSelection(grid, SelectionComputeOperation::ByValue, polygonPoints_);
+            SetSelectionMode(SelectionMode::None);
+            return;
         }
-        auto before = selectionWeightsOf(*snapshot);
-        if (polygonAdditive_ && snapshot->HasSelection()) {
-            std::transform(after.begin(), after.end(), before.begin(), after.begin(),
-                           [](float added, float existing) { return std::max(added, existing); });
-        }
-        undoStack_.Execute(std::make_unique<SelectionCommand>(
-            grid, renderer, std::move(before), snapshot->HasSelection(),
-            std::move(after), true));
+        StartSelectionStroke(grid, polygonAdditive_, polygonPoints_);
     }
     SetSelectionMode(SelectionMode::None);
 }
 
+void UIManager::StartStamp(SphericalGrid& grid, glm::dvec3 centre) {
+    if (editFuture_.valid() || stampFuture_.valid() || brushFuture_.valid() || selectionFuture_.valid() ||
+        filterFuture_.valid() || gpuFuture_.valid() || gridFuture_.valid() || automationEditActive_ ||
+        stroke_ || selectionStroke_ || !grid.HasActiveLayer() || !stampImage_ || stampLoadFuture_.valid()) {
+        throw std::logic_error("Cannot apply a stamp while another edit or stamp load is active.");
+    }
+    const auto snapshot = grid.GetSnapshot();
+    const auto validity = grid.GetElevationLayer().GetValidity();
+    std::vector<std::uint8_t> capturedValidity(validity.begin(), validity.end());
+    stampDocument_ = grid.GetDocumentId();
+    stampTarget_ = grid.GetActiveLayer().GetIdentity()->value;
+    stampRevision_ = grid.GetDocumentRevision();
+    stampMeshRevision_ = grid.GetMeshRevision();
+    auto future = std::async(std::launch::async,
+        [snapshot, image = stampImage_, mask = stampMask_, settings = stampSettings_, centre,
+         validity = std::move(capturedValidity)]() mutable {
+            const RasterStamp stamp(*image, mask.get(), settings, centre, snapshot->GetOptions().planetRadius);
+            Stroke result;
+            result.original.reserve(snapshot->GetVertices().size());
+            for (const auto& vertex : snapshot->GetVertices()) result.original.push_back(vertex.elevation);
+            result.working = result.original;
+            result.originalValidity = std::move(validity);
+            result.workingValidity = result.originalValidity;
+            const auto changed = stamp.Apply(*snapshot, result.working, result.originalValidity);
+            for (const auto i : changed) result.workingValidity[i] = 1;
+            result.changed = result.original != result.working ||
+                             result.originalValidity != result.workingValidity;
+            return result;
+        });
+    stampFuture_ = std::move(future);
+    stampDiscard_ = false;
+    stampAwaitRelease_ = true;
+    stampError_.clear();
+}
+
+void UIManager::PollStamp(SphericalGrid& grid, GlobeRenderer& renderer) {
+    if (!stampFuture_.valid() ||
+        stampFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    try {
+        auto result = stampFuture_.get();
+        if (stampDiscard_) return;
+        if (grid.GetDocumentId() != stampDocument_ || grid.GetDocumentRevision() != stampRevision_ ||
+            grid.GetMeshRevision() != stampMeshRevision_ || !grid.HasActiveLayer() ||
+            grid.GetActiveLayer().GetIdentity()->value != stampTarget_) {
+            throw std::runtime_error("Document or active layer changed while stamp preparation was running.");
+        }
+        if (result.changed) {
+            undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
+                grid, renderer, std::move(result.original), std::move(result.working),
+                std::move(result.originalValidity), std::move(result.workingValidity)));
+        }
+    } catch (const std::exception& error) {
+        ReportStampError(std::string("Raster stamp failed: ") + error.what());
+    }
+}
+
 void UIManager::ProcessStampInput(SphericalGrid& grid, GlobeRenderer& renderer,
                                   const glm::mat4& modelMatrix, float zoom) {
+    (void)renderer;
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) stampAwaitRelease_ = false;
     if (!stampActive_) return;
     const auto& io = ImGui::GetIO();
-    if (io.WantCaptureMouse || !grid.HasActiveLayer() || !stampImage_) return;
+    if (io.WantCaptureMouse || !grid.HasActiveLayer() || !stampImage_ || stampLoadFuture_.valid()) return;
     const auto projection = camera_ ? camera_->GetProjection() : ViewProjection::Orthographic;
     const auto mvp = brushMvp(io.DisplaySize, modelMatrix, zoom, projection);
     const auto centre = pickView(io.MousePos, io.DisplaySize, mvp, projection);
     if (!centre) return;
     try {
         const auto snapshot = grid.GetSnapshot();
-        const RasterStamp stamp(*stampImage_, stampMask_ ? &*stampMask_ : nullptr,
+        const RasterStamp stamp(*stampImage_, stampMask_.get(),
                                 stampSettings_, *centre, snapshot->GetOptions().planetRadius);
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            std::vector<float> before;
-            before.reserve(snapshot->GetVertices().size());
-            for (const auto& vertex : snapshot->GetVertices()) before.push_back(vertex.elevation);
-            auto after = before;
-            const auto validity = grid.GetElevationLayer().GetValidity();
-            std::vector<std::uint8_t> beforeValidity(validity.begin(), validity.end());
-            auto afterValidity = beforeValidity;
-            const auto changed = stamp.Apply(*snapshot, after, beforeValidity);
-            for (const auto index : changed) afterValidity[index] = 1;
-            if (before != after || beforeValidity != afterValidity) {
-                undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
-                    grid, renderer, std::move(before), std::move(after),
-                    std::move(beforeValidity), std::move(afterValidity)));
-            }
-            stampError_.clear();
+        if (!stampFuture_.valid() && !stampAwaitRelease_ && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            StartStamp(grid, *centre);
         }
         if (!stampTexture_) return;
 
@@ -3526,8 +3960,218 @@ void UIManager::ProcessStampInput(SphericalGrid& grid, GlobeRenderer& renderer,
             }
         }
     } catch (const std::exception& error) {
-        stampError_ = error.what();
+        ReportStampError(error.what());
     }
+}
+
+void UIManager::StartBrushStroke(SphericalGrid& grid) {
+    if (editFuture_.valid() || stroke_ || brushFuture_.valid() || selectionFuture_.valid() || stampFuture_.valid() || automationEditActive_ || filterFuture_.valid() || gpuFuture_.valid() ||
+        gridFuture_.valid() || !grid.HasActiveLayer()) {
+        throw std::logic_error("Cannot begin a brush stroke while another edit is active.");
+    }
+    const auto snapshot = grid.GetSnapshot();
+    Stroke preview;
+    for (const auto& vertex : snapshot->GetVertices()) preview.original.push_back(vertex.elevation);
+    preview.working = preview.original;
+    const auto validity = grid.GetElevationLayer().GetValidity();
+    preview.originalValidity.assign(validity.begin(), validity.end());
+    preview.workingValidity = preview.originalValidity;
+    auto work = std::make_shared<BrushWork>();
+    brushDocument_ = grid.GetDocumentId();
+    brushTarget_ = grid.GetActiveLayer().GetIdentity()->value;
+    brushRevision_ = grid.GetDocumentRevision();
+    brushMeshRevision_ = grid.GetMeshRevision();
+    auto future = std::async(std::launch::async,
+        [snapshot, validity = preview.originalValidity, work]() mutable {
+        Stroke state;
+        for (const auto& vertex : snapshot->GetVertices()) state.original.push_back(vertex.elevation);
+        state.working = state.original;
+        state.originalValidity = std::move(validity);
+        state.workingValidity = state.originalValidity;
+        if (state.originalValidity.size() != state.original.size()) {
+            throw std::runtime_error("Brush validity count does not match the terrain.");
+        }
+        for (;;) {
+            BrushDab dab;
+            {
+                std::unique_lock lock(work->mutex);
+                work->ready.wait(lock, [&] { return work->finish || !work->dabs.empty(); });
+                if (work->discard || (work->finish && work->dabs.empty())) break;
+                dab = std::move(work->dabs.front());
+                work->dabs.pop_front();
+            }
+            const auto start = std::chrono::steady_clock::now();
+            std::vector<std::size_t> changed;
+            std::optional<std::string> error;
+            const bool continuous = dab.tool->IsContinuous();
+            dab.settings.validity = continuous ? std::span<const std::uint8_t>(state.workingValidity)
+                                               : std::span<const std::uint8_t>(state.originalValidity);
+            dab.settings.writeNoData = true;
+            auto& values = continuous ? state.working : state.scratch;
+            if (!continuous && values.empty()) values = state.original;
+            try {
+                changed = dab.tool->Apply(*snapshot, dab.center, values, dab.settings, dab.elapsed);
+            } catch (const std::exception& failure) {
+                // BrushTool's strong exception guarantee leaves a failed dab unchanged.
+                error = failure.what();
+            }
+            if (values.size() != state.original.size()) {
+                throw std::runtime_error("Brush returned an invalid elevation count.");
+            }
+            std::vector<std::size_t> published;
+            for (const auto index : changed) {
+                if (index >= state.original.size() || !std::isfinite(values[index])) {
+                    throw std::runtime_error("Brush returned an invalid dab result.");
+                }
+                values[index] = std::clamp(values[index], -32767.0F, 32767.0F);
+                if (continuous) {
+                    published.push_back(index);
+                } else {
+                    const float baseline = state.originalValidity[index] ? state.original[index] : 0.0F;
+                    if (!state.workingValidity[index] ||
+                        std::abs(values[index] - baseline) > std::abs(state.working[index] - baseline)) {
+                        state.working[index] = values[index];
+                        published.push_back(index);
+                    }
+                    values[index] = state.original[index];
+                }
+            }
+            for (const auto index : published) state.workingValidity[index] = 1;
+            const auto milliseconds = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            std::unordered_map<std::size_t, float> pending;
+            // Move the mailbox in constant time; merge outside the lock so a
+            // large footprint never makes the UI wait for per-vertex work.
+            {
+                std::lock_guard lock(work->mutex);
+                pending.swap(work->preview);
+            }
+            for (const auto index : published) pending[index] = state.working[index];
+            {
+                std::lock_guard lock(work->mutex);
+                pending.swap(work->preview);
+                if (error) work->error = std::move(error);
+                work->applyMilliseconds += milliseconds;
+                work->changedCount += published.size();
+            }
+        }
+        for (const auto value : state.working) {
+            if (!std::isfinite(value) || value < -32767.0F || value > 32767.0F) {
+                throw std::runtime_error("Brush returned an invalid elevation.");
+            }
+        }
+        state.changed = state.original != state.working || state.originalValidity != state.workingValidity;
+        return state;
+    });
+    brushFinishing_ = brushDiscard_ = false;
+    brushBacklogError_.clear();
+    brushError_.clear();
+    stroke_ = std::move(preview);
+    brushWork_ = std::move(work);
+    brushFuture_ = std::move(future);
+}
+
+void UIManager::QueueBrushDab(const BrushTool& tool, BrushSettings settings,
+                             glm::dvec3 center, double elapsed) {
+    if (!brushWork_ || brushFinishing_) return;
+    auto owned = tool.Clone();
+    if (!owned) throw std::logic_error("Brush did not provide an owned copy.");
+    settings.validity = {};
+    {
+        std::lock_guard lock(brushWork_->mutex);
+        if (brushWork_->dabs.size() >= maxPendingBrushDabs) {
+            brushBacklogError_ = "Brush input exceeded the pending-dab limit; finishing accepted dabs. Release to start a new stroke.";
+            brushError_ = brushBacklogError_;
+            brushWork_->finish = true;
+            brushFinishing_ = brushAwaitRelease_ = true;
+        } else {
+            brushWork_->dabs.push_back({std::move(owned), settings, center, elapsed});
+        }
+    }
+    brushWork_->ready.notify_one();
+}
+
+void UIManager::FinishBrushStroke(bool discard) {
+    if (!brushWork_) return;
+    {
+        std::lock_guard lock(brushWork_->mutex);
+        brushWork_->finish = true;
+        brushWork_->discard |= discard;
+        if (discard) brushWork_->dabs.clear();
+    }
+    brushFinishing_ = true;
+    brushDiscard_ |= discard;
+    brushWork_->ready.notify_one();
+}
+
+void UIManager::PollBrushStroke(SphericalGrid& grid, GlobeRenderer& renderer) {
+    if (!brushFuture_.valid()) return;
+    const auto restorePreview = [&] {
+        renderer.ClearLayerValidityPreview();
+        if (grid.GetDocumentId() != brushDocument_ || grid.GetMeshRevision() != brushMeshRevision_) return;
+        for (const auto& layer : grid.GetLayers()) {
+            if (layer->GetIdentity()->value == brushTarget_) {
+                renderer.UpdateLayerElevations(*layer, layer->GetValues());
+                break;
+            }
+        }
+    };
+    const bool targetMatches = grid.GetDocumentId() == brushDocument_ &&
+        grid.GetDocumentRevision() == brushRevision_ && grid.GetMeshRevision() == brushMeshRevision_ &&
+        grid.HasActiveLayer() && grid.GetActiveLayer().GetIdentity()->value == brushTarget_;
+    if (!targetMatches) {
+        brushError_ = "Brush stroke discarded: document or active layer changed.";
+        if (!brushDiscard_) restorePreview();
+        FinishBrushStroke(true);
+    }
+    std::unordered_map<std::size_t, float> preview;
+    double milliseconds;
+    std::size_t changedCount;
+    {
+        std::lock_guard lock(brushWork_->mutex);
+        preview.swap(brushWork_->preview);
+        if (brushWork_->error && !brushDiscard_) {
+            brushError_ = brushBacklogError_.empty() ? std::move(*brushWork_->error) : brushBacklogError_;
+            brushWork_->error.reset();
+        }
+        milliseconds = std::exchange(brushWork_->applyMilliseconds, 0);
+        changedCount = std::exchange(brushWork_->changedCount, 0);
+    }
+    if (latencyProfileSink) latencyProfileSink->Add(LatencyStage::BrushApply, milliseconds);
+    latencyProfileCount(LatencyCounter::BrushChanged, changedCount);
+    if (!brushDiscard_ && !preview.empty()) {
+        latencyProfileSynchronize(LatencyStage::SyncPrior);
+        const LatencyProfileScope timing(LatencyStage::BrushUpload);
+        std::vector<std::size_t> changed;
+        bool validityChanged = false;
+        for (const auto& [index, value] : preview) {
+            stroke_->working[index] = value;
+            validityChanged |= !stroke_->workingValidity[index];
+            stroke_->workingValidity[index] = 1;
+            changed.push_back(index);
+        }
+        if (validityChanged) renderer.PreviewLayerValidity(grid.GetElevationLayer(), stroke_->workingValidity);
+        renderer.UpdateLayerElevations(grid.GetElevationLayer(), stroke_->working, changed);
+    }
+    if (brushFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    bool committed = false;
+    try {
+        auto result = brushFuture_.get();
+        renderer.ClearLayerValidityPreview();
+        if (!brushDiscard_ && result.changed) {
+            undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
+                grid, renderer, std::move(result.original), std::move(result.working),
+                std::move(result.originalValidity), std::move(result.workingValidity)));
+            committed = true;
+        }
+    } catch (const std::exception& error) {
+        brushError_ = std::string("Brush stroke discarded: ") + error.what();
+        brushDiscard_ = true;
+    }
+    renderer.ClearLayerValidityPreview();
+    if (!committed) restorePreview();
+    brushWork_.reset();
+    stroke_.reset();
 }
 
 void UIManager::ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
@@ -3538,38 +4182,10 @@ void UIManager::ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
     const double mapCenterLongitude = camera_ == nullptr ? 0.0 : camera_->GetMapCenterLongitude();
     const auto mvp = brushMvp(io.DisplaySize, modelMatrix, zoom, projection);
     const bool captured = io.WantCaptureMouse;
-    if (stroke_ && (ImGui::IsMouseReleased(ImGuiMouseButton_Left) || !brushTools_.IsActive())) {
-        auto before = std::move(stroke_->original);
-        auto after = std::move(stroke_->working);
-        auto beforeValidity = std::move(stroke_->originalValidity);
-        auto afterValidity = std::move(stroke_->workingValidity);
-        stroke_.reset();
-        renderer.ClearLayerValidityPreview();
-        // Tools clamp their output, but never let a bad value reach the grid's validation:
-        // restore non-finite values and clamp the rest before committing the stroke.
-        for (std::size_t index = 0; index < after.size() && index < before.size(); ++index) {
-            if (!std::isfinite(after[index])) {
-                after[index] = before[index];
-                afterValidity[index] = beforeValidity[index];
-            }
-            after[index] = std::clamp(after[index], -32767.0f, 32767.0f);
-        }
-        if (before != after || beforeValidity != afterValidity) {
-            try {
-                undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
-                    grid, renderer, std::move(before), std::move(after),
-                    std::move(beforeValidity), std::move(afterValidity)));
-            } catch (const std::exception& error) {
-                brushError_ = std::string("Brush stroke discarded: ") + error.what();
-                std::vector<float> current;
-                const auto snapshot = grid.GetSnapshot();
-                current.reserve(snapshot->GetVertices().size());
-                for (const auto& vertex : snapshot->GetVertices()) {
-                    current.push_back(vertex.elevation);
-                }
-                renderer.UpdateLayerElevations(grid.GetElevationLayer(), current);
-            }
-        }
+    PollBrushStroke(grid, renderer);
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) brushAwaitRelease_ = false;
+    if (stroke_ && (!ImGui::IsMouseDown(ImGuiMouseButton_Left) || !brushTools_.IsActive())) {
+        FinishBrushStroke();
     }
 
     std::optional<glm::dvec3> cursorCenter;
@@ -3578,80 +4194,23 @@ void UIManager::ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
             const LatencyProfileScope timing(LatencyStage::BrushPick);
             cursorCenter = pickView(io.MousePos, io.DisplaySize, mvp, projection);
         }
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && cursorCenter) {
-            Stroke stroke;
-            const auto snapshot = grid.GetSnapshot();
-            stroke.original.reserve(snapshot->GetVertices().size());
-            for (const auto& vertex : snapshot->GetVertices()) {
-                stroke.original.push_back(vertex.elevation);
+        if (!stroke_ && !brushAwaitRelease_ &&
+            ImGui::IsMouseClicked(ImGuiMouseButton_Left) && cursorCenter) {
+            try {
+                StartBrushStroke(grid);
+            } catch (const std::exception& error) {
+                brushError_ = error.what();
             }
-            stroke.working = stroke.original;
-            const auto validity = grid.GetElevationLayer().GetValidity();
-            stroke.originalValidity.assign(validity.begin(), validity.end());
-            stroke.workingValidity = stroke.originalValidity;
-            stroke_ = std::move(stroke);
         }
     }
 
-    if (stroke_ && brushTools_.IsActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+    if (stroke_ && !brushFinishing_ && brushTools_.IsActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
         !captured && cursorCenter) {
-        latencyProfileSynchronize(LatencyStage::SyncPrior);
-        const auto snapshot = grid.GetSnapshot();
-        const auto& tool = brushTools_.GetSelectedTool();
-        std::vector<std::size_t> changed;
-        // Tools leave their output untouched when Apply throws, so a failed dab is skipped.
-        const auto applyTool = [&](std::vector<float>& values) {
-            const LatencyProfileScope timing(LatencyStage::BrushApply);
-            try {
-                auto settings = brushTools_.GetSettings();
-                settings.validity = tool.IsContinuous()
-                    ? std::span<const std::uint8_t>(stroke_->workingValidity)
-                    : std::span<const std::uint8_t>(stroke_->originalValidity);
-                settings.writeNoData = true;
-                auto result = tool.Apply(*snapshot, *cursorCenter, values,
-                    settings, io.DeltaTime);
-                brushError_.clear();
-                return result;
-            } catch (const std::exception& error) {
-                brushError_ = error.what();
-                return std::vector<std::size_t>{};
-            }
-        };
-        if (tool.IsContinuous()) {
-            changed = applyTool(stroke_->working);
-        } else {
-            // Evaluate each dab against the pre-stroke terrain and keep the strongest
-            // effect per vertex, so overlapping or stationary dabs never compound.
-            if (stroke_->scratch.empty()) {
-                stroke_->scratch = stroke_->original;
-            }
-            const auto dabChanged = applyTool(stroke_->scratch);
-            for (const auto index : dabChanged) {
-                const float original = stroke_->original[index];
-                const float baseline = stroke_->originalValidity[index] ? original : 0.0F;
-                if (!stroke_->workingValidity[index] ||
-                    std::abs(stroke_->scratch[index] - baseline) >
-                    std::abs(stroke_->working[index] - baseline)) {
-                    stroke_->working[index] = stroke_->scratch[index];
-                    changed.push_back(index);
-                }
-                stroke_->scratch[index] = original;
-            }
-        }
-        latencyProfileCount(LatencyCounter::BrushChanged, changed.size());
-        if (!changed.empty()) {
-            const LatencyProfileScope timing(LatencyStage::BrushUpload);
-            bool validityChanged = false;
-            for (const auto index : changed) {
-                if (!stroke_->workingValidity[index]) {
-                    stroke_->workingValidity[index] = 1;
-                    validityChanged = true;
-                }
-            }
-            if (validityChanged) {
-                renderer.PreviewLayerValidity(grid.GetElevationLayer(), stroke_->workingValidity);
-            }
-            renderer.UpdateLayerElevations(grid.GetElevationLayer(), stroke_->working, changed);
+        try {
+            QueueBrushDab(brushTools_.GetSelectedTool(), brushTools_.GetSettings(), *cursorCenter, io.DeltaTime);
+        } catch (const std::exception& error) {
+            brushBacklogError_ = brushError_ = error.what();
+            FinishBrushStroke();
         }
     }
 
@@ -3674,6 +4233,165 @@ void UIManager::ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
     }
 }
 
+void UIManager::StartSelectionStroke(SphericalGrid& grid, bool additive,
+                                      std::vector<glm::dvec3> polygon) {
+    if (editFuture_.valid() || selectionFuture_.valid() || brushFuture_.valid() || stampFuture_.valid() || stroke_ || selectionStroke_ || gpuFuture_.valid() ||
+        filterFuture_.valid() || gridFuture_.valid() || automationEditActive_) {
+        throw std::logic_error("Cannot begin selection painting while another edit is active.");
+    }
+    const auto snapshot = grid.GetSnapshot();
+    selectionDocument_ = grid.GetDocumentId();
+    selectionTarget_ = grid.HasActiveLayer() ? grid.GetActiveLayer().GetIdentity()->value : std::string{};
+    selectionRevision_ = grid.GetDocumentRevision();
+    selectionMeshRevision_ = grid.GetMeshRevision();
+    auto work = std::make_shared<SelectionWork>();
+    const bool isPolygon = !polygon.empty();
+    auto future = std::async(std::launch::async, [snapshot, additive, work, polygon = std::move(polygon)] {
+        SelectionStroke state;
+        state.before = selectionWeightsOf(*snapshot);
+        state.wasActive = snapshot->HasSelection();
+        if (!polygon.empty()) {
+            state.working = SelectSphericalPolygon(*snapshot, polygon);
+            if (additive && state.wasActive) {
+                std::transform(state.working.begin(), state.working.end(), state.before.begin(),
+                               state.working.begin(), [](float a, float b) { return std::max(a, b); });
+            }
+            // Completed polygons retain their one-command history semantics, even for an unchanged mask.
+            state.changed = true;
+            return state;
+        }
+        state.working = additive && state.wasActive ? state.before : std::vector<float>(state.before.size(), 0);
+        {
+            auto initial = state.working;
+            std::lock_guard lock(work->mutex);
+            work->initial = std::move(initial);
+        }
+        RadiusSelectionTool tool;
+        for (;;) {
+            SelectionDab dab;
+            {
+                std::unique_lock lock(work->mutex);
+                work->ready.wait(lock, [&] { return work->finish || !work->dabs.empty(); });
+                if (work->discard || (work->finish && work->dabs.empty())) break;
+                dab = work->dabs.front();
+                work->dabs.pop_front();
+            }
+            const auto start = std::chrono::steady_clock::now();
+            const auto changed = tool.Apply(*snapshot, dab.center, state.working, dab.settings);
+            const auto milliseconds = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            std::unordered_map<std::size_t, float> pending;
+            {
+                std::lock_guard lock(work->mutex);
+                pending.swap(work->preview);
+            }
+            for (const auto i : changed) pending[i] = state.working[i];
+            {
+                std::lock_guard lock(work->mutex);
+                pending.swap(work->preview);
+                work->milliseconds += milliseconds;
+                work->changedCount += changed.size();
+            }
+        }
+        state.changed = !state.wasActive || state.before != state.working;
+        return state;
+    });
+    selectionStroke_.emplace();
+    selectionWork_ = std::move(work);
+    selectionFuture_ = std::move(future);
+    selectionFinishing_ = isPolygon;
+    selectionDiscard_ = false;
+    selectionActiveAfter_ = true;
+    selectionError_.clear();
+}
+
+void UIManager::QueueSelectionDab(glm::dvec3 center, SelectionSettings settings) {
+    if (!selectionWork_ || selectionFinishing_) return;
+    {
+        std::lock_guard lock(selectionWork_->mutex);
+        if (selectionWork_->dabs.size() >= maxPendingSelectionDabs) {
+            selectionError_ = "Selection input exceeded the pending-dab limit; finishing accepted dabs. Release to start again.";
+            selectionWork_->finish = true;
+            selectionFinishing_ = selectionAwaitRelease_ = true;
+        } else {
+            selectionWork_->dabs.push_back({center, settings});
+        }
+    }
+    selectionWork_->ready.notify_one();
+}
+
+void UIManager::FinishSelectionStroke(bool discard) {
+    if (!selectionWork_) return;
+    {
+        std::lock_guard lock(selectionWork_->mutex);
+        selectionWork_->finish = true;
+        selectionWork_->discard |= discard;
+        if (discard) selectionWork_->dabs.clear();
+    }
+    selectionFinishing_ = true;
+    selectionDiscard_ |= discard;
+    selectionWork_->ready.notify_one();
+}
+
+void UIManager::PollSelectionStroke(SphericalGrid& grid, GlobeRenderer& renderer) {
+    if (!selectionFuture_.valid()) return;
+    const auto target = grid.HasActiveLayer() ? grid.GetActiveLayer().GetIdentity()->value : std::string{};
+    if (grid.GetDocumentId() != selectionDocument_ || grid.GetDocumentRevision() != selectionRevision_ ||
+        grid.GetMeshRevision() != selectionMeshRevision_ || target != selectionTarget_) {
+        selectionError_ = "Selection stroke discarded: document or active layer changed.";
+        FinishSelectionStroke(true);
+    }
+    std::optional<std::vector<float>> initial;
+    std::unordered_map<std::size_t, float> preview;
+    double milliseconds;
+    std::size_t changedCount;
+    {
+        std::lock_guard lock(selectionWork_->mutex);
+        initial.swap(selectionWork_->initial);
+        preview.swap(selectionWork_->preview);
+        milliseconds = std::exchange(selectionWork_->milliseconds, 0);
+        changedCount = std::exchange(selectionWork_->changedCount, 0);
+    }
+    if (latencyProfileSink) latencyProfileSink->Add(LatencyStage::SelectionApply, milliseconds);
+    latencyProfileCount(LatencyCounter::SelectionChanged, changedCount);
+    if (!selectionDiscard_ && (initial || !preview.empty())) {
+        latencyProfileSynchronize(LatencyStage::SyncPrior);
+        std::vector<std::size_t> changed;
+        changed.reserve(preview.size());
+        {
+            const LatencyProfileScope timing(LatencyStage::SelectionVertices);
+            if (initial) selectionStroke_->working = std::move(*initial);
+            for (const auto& [i, weight] : preview) {
+                selectionStroke_->working[i] = weight;
+                changed.push_back(i);
+            }
+        }
+        const LatencyProfileScope timing(LatencyStage::SelectionUpload);
+        renderer.UpdateSelectionWeights(selectionStroke_->working, selectionActiveAfter_,
+            initial ? std::span<const std::size_t>{} : std::span<const std::size_t>(changed));
+    }
+    if (selectionFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    bool committed = false;
+    try {
+        auto result = selectionFuture_.get();
+        if (!selectionDiscard_ && (result.changed || result.wasActive != selectionActiveAfter_)) {
+            undoStack_.Execute(std::make_unique<SelectionCommand>(
+                grid, renderer, std::move(result.before), result.wasActive, std::move(result.working),
+                selectionActiveAfter_));
+            committed = true;
+        }
+    } catch (const std::exception& error) {
+        selectionError_ = std::string("Selection stroke discarded: ") + error.what();
+    }
+    selectionStroke_.reset();
+    selectionWork_.reset();
+    if (!committed) renderer.UpdateSelection(grid.GetSnapshot()->GetVertices(), grid.GetSnapshot()->HasSelection());
+    if (!selectionError_.empty() && selectionMode_ == SelectionMode::None) {
+        projectError_ = selectionError_;
+        projectErrorOpen_ = true;
+    }
+}
+
 void UIManager::ProcessSelectionInput(SphericalGrid& grid, GlobeRenderer& renderer,
                                       const glm::mat4& modelMatrix, float zoom) {
     auto& io = ImGui::GetIO();
@@ -3685,16 +4403,9 @@ void UIManager::ProcessSelectionInput(SphericalGrid& grid, GlobeRenderer& render
     const bool radiusMode = selectionMode_ == SelectionMode::Radius;
     const bool polygonMode = selectionMode_ == SelectionMode::Polygon;
 
-    if (selectionStroke_ && (ImGui::IsMouseReleased(ImGuiMouseButton_Left) || !radiusMode)) {
-        auto before = std::move(selectionStroke_->before);
-        auto after = std::move(selectionStroke_->working);
-        const bool wasActive = selectionStroke_->wasActive;
-        selectionStroke_.reset();
-        if (before != after || !wasActive) {
-            undoStack_.Execute(std::make_unique<SelectionCommand>(
-                grid, renderer, std::move(before), wasActive, std::move(after), true));
-        }
-    }
+    PollSelectionStroke(grid, renderer);
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) selectionAwaitRelease_ = false;
+    if (selectionStroke_ && (!ImGui::IsMouseDown(ImGuiMouseButton_Left) || !radiusMode)) FinishSelectionStroke();
 
     std::optional<glm::dvec3> cursorCenter;
     if (radiusMode || polygonMode) {
@@ -3707,14 +4418,17 @@ void UIManager::ProcessSelectionInput(SphericalGrid& grid, GlobeRenderer& render
             if (io.KeyShift) {
                 return;
             }
-            selectionStroke_.reset();
+            if (selectionFuture_.valid()) return;
             polygonPoints_.clear();
             const auto snapshot = grid.GetSnapshot();
             if (snapshot->HasSelection()) {
-                auto before = selectionWeightsOf(*snapshot);
-                std::vector<float> after(before.size(), 0.0F);
-                undoStack_.Execute(std::make_unique<SelectionCommand>(
-                    grid, renderer, std::move(before), true, std::move(after), false));
+                try {
+                    StartSelectionStroke(grid, false);
+                    selectionActiveAfter_ = false;
+                    FinishSelectionStroke();
+                } catch (const std::exception& error) {
+                    selectionError_ = error.what();
+                }
             } else {
                 renderer.UpdateSelection(snapshot->GetVertices(), false);
             }
@@ -3722,42 +4436,22 @@ void UIManager::ProcessSelectionInput(SphericalGrid& grid, GlobeRenderer& render
         }
     }
 
-    if (radiusMode && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+    if (radiusMode && !selectionStroke_ && !selectionAwaitRelease_ && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
         !captured && cursorCenter) {
-        const auto snapshot = grid.GetSnapshot();
-        SelectionStroke stroke;
-        stroke.before = selectionWeightsOf(*snapshot);
-        stroke.wasActive = snapshot->HasSelection();
-        if (io.KeyShift && stroke.wasActive) {
-            stroke.working = stroke.before;
-        } else {
-            stroke.working.assign(stroke.before.size(), 0.0F);
+        try {
+            StartSelectionStroke(grid, io.KeyShift);
+        } catch (const std::exception& error) {
+            selectionError_ = error.what();
         }
-        stroke.renderVertices = snapshot->GetVertices();
-        selectionStroke_ = std::move(stroke);
     }
 
-    if (radiusMode && selectionStroke_ && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+    if (radiusMode && selectionStroke_ && !selectionFinishing_ && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
         !captured && cursorCenter) {
-        latencyProfileSynchronize(LatencyStage::SyncPrior);
-        const auto snapshot = grid.GetSnapshot();
-        std::vector<std::size_t> changed;
-        {
-            const LatencyProfileScope timing(LatencyStage::SelectionApply);
-            changed = radiusSelectionTool_.Apply(
-                *snapshot, *cursorCenter, selectionStroke_->working, selectionSettings_);
-        }
-        latencyProfileCount(LatencyCounter::SelectionChanged, changed.size());
-        if (!changed.empty()) {
-            {
-                const LatencyProfileScope timing(LatencyStage::SelectionVertices);
-                for (std::size_t i = 0; i < selectionStroke_->working.size(); ++i) {
-                    selectionStroke_->renderVertices[i].selectionWeight =
-                        selectionStroke_->working[i];
-                }
-            }
-            const LatencyProfileScope timing(LatencyStage::SelectionUpload);
-            renderer.UpdateSelection(selectionStroke_->renderVertices, true);
+        try {
+            QueueSelectionDab(*cursorCenter, selectionSettings_);
+        } catch (const std::exception& error) {
+            selectionError_ = error.what();
+            FinishSelectionStroke(true);
         }
     }
 
@@ -3876,8 +4570,71 @@ void UIManager::SaveProject(SphericalGrid& grid) {
     }
 }
 
+void UIManager::StartGpuRasterImport(SphericalGrid& grid, const std::filesystem::path& path) {
+    if (!grid.HasActiveLayer()) throw std::logic_error("Activate an elevation layer before importing.");
+    auto snapshot = grid.GetSnapshot();
+    const auto mask = grid.GetElevationLayer().GetValidity();
+    std::vector<std::uint8_t> beforeValidity(mask.begin(), mask.end());
+    const auto shaders = colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
+    StartGpuOperation(grid, "Raster import",
+        [this, snapshot, beforeValidity = std::move(beforeValidity), previousRaster = raster_,
+         previousPath = loadedRasterPath_, path, shaders](ComputeContext& compute) -> GpuCompletion {
+            auto loaded = std::make_shared<ElevationRaster>(ElevationRaster::Load(path));
+            auto after = loaded->SampleElevations(*snapshot, compute, shaders);
+            auto afterValidity = loaded->SampleValidity(*snapshot);
+            std::vector<float> before;
+            for (const auto& vertex : snapshot->GetVertices()) before.push_back(vertex.elevation);
+            if (after.size() != before.size() || afterValidity.size() != before.size() ||
+                std::any_of(after.begin(), after.end(), [](float value) {
+                    return !std::isfinite(value) || value < -32767 || value > 32767;
+                })) throw std::runtime_error("GPU returned invalid raster elevations.");
+            return [this, before = std::move(before), after = std::move(after),
+                    beforeValidity = std::move(beforeValidity), afterValidity = std::move(afterValidity),
+                    previousRaster, previousPath, loaded, path]
+                   (SphericalGrid& target, GlobeRenderer& renderer) mutable {
+                undoStack_.Execute(std::make_unique<RasterImportCommand>(
+                    *this, target, renderer, std::move(before), std::move(after),
+                    std::move(beforeValidity), std::move(afterValidity), previousRaster,
+                    previousPath, loaded, path));
+            };
+        }, GpuErrorTarget::Raster);
+}
+
+void UIManager::StartGpuExport(SphericalGrid& grid, const std::filesystem::path& path) {
+    const bool layerOnly = projectAction_ == ProjectAction::ExportLayer;
+    const bool image = projectAction_ == ProjectAction::ExportImage;
+    auto input = ElevationRaster::CaptureExport(grid, layerOnly);
+    std::optional<ColorMap> colorMap, selectionMap;
+    if (image || (layerOnly && exportLayerColor_)) {
+        colorMap = GetColorMap(std::string(grid.GetActiveLayer().GetColorMap()));
+    }
+    if (image && exportSelectionHighlight_) {
+        selectionMap = GetColorMap(std::string(grid.GetActiveLayer().GetSelectionColorMap()));
+    }
+    const auto shaders = colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
+    StartGpuOperation(grid, "Raster export",
+        [input = std::move(input), path, shaders, colorMap = std::move(colorMap),
+         selectionMap = std::move(selectionMap), layerOnly, width = exportWidth_,
+         sampleType = !image && !layerOnly ? static_cast<ElevationRaster::TiffSampleType>(exportTiffSampleType_)
+                                          : ElevationRaster::TiffSampleType::Grayscale8,
+         bitDepth = layerOnly && !exportLayerColor_ ? static_cast<ElevationRaster::LayerBitDepth>(exportLayerBitDepth_)
+                                                   : ElevationRaster::LayerBitDepth::Grayscale8]
+        (ComputeContext& compute) mutable -> GpuCompletion {
+            ElevationRaster::ExportPrepared(path, std::move(input), width, width / 2, sampleType,
+                colorMap ? &*colorMap : nullptr, selectionMap ? &*selectionMap : nullptr,
+                &compute, shaders, layerOnly, bitDepth);
+            return {};
+        }, GpuErrorTarget::Project, true);
+}
+
 void UIManager::PerformProjectAction(SphericalGrid& grid, GlobeRenderer& renderer,
                                      const std::filesystem::path& path) {
+    if (computeBackendPreference_ == ComputeBackendPreference::Gpu &&
+        (projectAction_ == ProjectAction::Export || projectAction_ == ProjectAction::ExportImage ||
+         projectAction_ == ProjectAction::ExportLayer)) {
+        StartGpuExport(grid, path);
+        return;
+    }
     if (projectAction_ == ProjectAction::ImportScript) {
         LoadScriptIntoEditor(BrushScriptFile::Load(path));
         scriptBrowserDirectory_ = path.parent_path();
@@ -3897,53 +4654,22 @@ void UIManager::PerformProjectAction(SphericalGrid& grid, GlobeRenderer& rendere
         ProjectFile::Save(path, grid);
         projectPath_ = std::filesystem::absolute(path);
     } else if (projectAction_ == ProjectAction::Export) {
-        if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-            if (!computeContext_) {
-                computeContext_ = std::make_unique<ComputeContext>();
-            }
-            const auto shaderDirectory =
-                colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
-            ElevationRaster::Export(path, grid, exportWidth_, exportWidth_ / 2,
-                static_cast<ElevationRaster::TiffSampleType>(exportTiffSampleType_),
-                *computeContext_, shaderDirectory);
-        } else {
-            ElevationRaster::Export(path, grid, exportWidth_, exportWidth_ / 2,
-                static_cast<ElevationRaster::TiffSampleType>(exportTiffSampleType_));
-        }
+        ElevationRaster::Export(path, grid, exportWidth_, exportWidth_ / 2,
+            static_cast<ElevationRaster::TiffSampleType>(exportTiffSampleType_));
     } else if (projectAction_ == ProjectAction::ExportImage) {
         const auto& layer = grid.GetActiveLayer();
         const auto& map = GetColorMap(std::string(layer.GetColorMap()));
         const auto* selectionMap = exportSelectionHighlight_ ?
             &GetColorMap(std::string(layer.GetSelectionColorMap())) : nullptr;
-        if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-            if (!computeContext_) {
-                computeContext_ = std::make_unique<ComputeContext>();
-            }
-            const auto shaderDirectory =
-                colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
-            ElevationRaster::ExportImage(path, grid, map, selectionMap, exportWidth_,
-                exportWidth_ / 2, *computeContext_, shaderDirectory);
-        } else {
-            ElevationRaster::ExportImage(path, grid, map, selectionMap,
-                                         exportWidth_, exportWidth_ / 2);
-        }
+        ElevationRaster::ExportImage(path, grid, map, selectionMap,
+                                     exportWidth_, exportWidth_ / 2);
     } else if (projectAction_ == ProjectAction::ExportLayer) {
         const auto* map = exportLayerColor_
             ? &GetColorMap(std::string(grid.GetActiveLayer().GetColorMap())) : nullptr;
-        if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-            if (!computeContext_) computeContext_ = std::make_unique<ComputeContext>();
-            const auto shaderDirectory =
-                colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
-            ElevationRaster::ExportLayer(path, grid, map, exportWidth_, exportWidth_ / 2,
-                                         computeContext_.get(), shaderDirectory,
-                                         exportLayerColor_ ? ElevationRaster::LayerBitDepth::Grayscale8 :
-                                         static_cast<ElevationRaster::LayerBitDepth>(exportLayerBitDepth_));
-        } else {
-            ElevationRaster::ExportLayer(path, grid, map, exportWidth_, exportWidth_ / 2,
-                                         nullptr, {}, exportLayerColor_ ?
-                                         ElevationRaster::LayerBitDepth::Grayscale8 :
-                                         static_cast<ElevationRaster::LayerBitDepth>(exportLayerBitDepth_));
-        }
+        ElevationRaster::ExportLayer(path, grid, map, exportWidth_, exportWidth_ / 2,
+                                     nullptr, {}, exportLayerColor_ ?
+                                     ElevationRaster::LayerBitDepth::Grayscale8 :
+                                     static_cast<ElevationRaster::LayerBitDepth>(exportLayerBitDepth_));
     } else {
         auto loaded = ProjectFile::Load(path);
         std::vector<GlobeRenderLayer> renderLayers;
@@ -4227,73 +4953,32 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
 
 void UIManager::RenderEditActions(SphericalGrid& grid, GlobeRenderer& renderer, bool projectBusy) {
     const auto snapshot = grid.GetSnapshot();
+    projectBusy = projectBusy || editFuture_.valid();
     const bool canEditSelection = grid.HasActiveLayer() &&
                                   snapshot->HasSelection() && !projectBusy;
     ImGui::BeginDisabled(!canEditSelection);
     if (ImGui::MenuItem("Cut")) {
         EndPaste(true);
         try {
-            auto buffer = std::make_unique<EditBuffer>();
-            buffer->Capture(*snapshot, grid.GetElevationLayer().GetValues(),
-                            grid.GetElevationLayer().GetValidity());
-            std::vector<float> before;
-            before.reserve(snapshot->GetVertices().size());
-            for (const auto& vertex : snapshot->GetVertices()) {
-                before.push_back(vertex.elevation);
-            }
-            auto after = before;
-            for (std::size_t i = 0; i < after.size(); ++i) {
-                if (!grid.GetElevationLayer().HasData(i)) continue;
-                const float weight = std::clamp(
-                    snapshot->GetVertices()[i].selectionWeight, 0.0F, 1.0F);
-                after[i] *= 1.0F - weight;
-            }
-            if (before != after) {
-                undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
-                    grid, renderer, std::move(before), std::move(after)));
-            }
-            editBuffer_ = std::move(buffer);
-            editBufferTextureDirty_ = true;
-            editBufferError_.clear();
+            StartClipboard(grid, ClipboardOperation::Cut);
         } catch (const std::exception& error) {
-            editBufferError_ = std::string("Cut failed: ") + error.what();
+            ReportEditError(std::string("Cut failed: ") + error.what());
         }
     }
     if (ImGui::MenuItem("Copy")) {
         EndPaste(true);
         try {
-            auto buffer = std::make_unique<EditBuffer>();
-            buffer->Capture(*snapshot, grid.GetElevationLayer().GetValues(),
-                            grid.GetElevationLayer().GetValidity());
-            editBuffer_ = std::move(buffer);
-            editBufferTextureDirty_ = true;
-            editBufferError_.clear();
+            StartClipboard(grid, ClipboardOperation::Copy);
         } catch (const std::exception& error) {
-            editBufferError_ = std::string("Copy failed: ") + error.what();
+            ReportEditError(std::string("Copy failed: ") + error.what());
         }
     }
     if (ImGui::MenuItem("Clear")) {
         EndPaste(true);
         try {
-            std::vector<float> before;
-            before.reserve(snapshot->GetVertices().size());
-            for (const auto& vertex : snapshot->GetVertices()) {
-                before.push_back(vertex.elevation);
-            }
-            auto after = before;
-            for (std::size_t i = 0; i < after.size(); ++i) {
-                if (!grid.GetElevationLayer().HasData(i)) continue;
-                const float weight = std::clamp(
-                    snapshot->GetVertices()[i].selectionWeight, 0.0F, 1.0F);
-                after[i] *= 1.0F - weight;
-            }
-            if (before != after) {
-                undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
-                    grid, renderer, std::move(before), std::move(after)));
-            }
-            editBufferError_.clear();
+            StartClipboard(grid, ClipboardOperation::Clear);
         } catch (const std::exception& error) {
-            editBufferError_ = std::string("Clear failed: ") + error.what();
+            ReportEditError(std::string("Clear failed: ") + error.what());
         }
     }
     ImGui::EndDisabled();
@@ -4305,7 +4990,7 @@ void UIManager::RenderEditActions(SphericalGrid& grid, GlobeRenderer& renderer, 
     }
     ImGui::EndDisabled();
     if (ImGui::BeginMenu("Transform", grid.HasActiveLayer() &&
-                         snapshot->HasSelection() && !stroke_ && !selectionStroke_)) {
+                         snapshot->HasSelection() && !editFuture_.valid() && !stroke_ && !selectionStroke_)) {
         constexpr std::array names{"Move", "Rotate", "Scale"};
         constexpr std::array modes{TransformMode::Move, TransformMode::Rotate,
                                     TransformMode::Scale};
@@ -4337,7 +5022,7 @@ void UIManager::RenderEditActions(SphericalGrid& grid, GlobeRenderer& renderer, 
                 else pasteFlipLatitude_ = !pasteFlipLatitude_;
                 editBufferError_.clear();
             } catch (const std::exception& error) {
-                editBufferError_ = std::string("Flip selection failed: ") + error.what();
+                ReportEditError(std::string("Flip selection failed: ") + error.what());
             }
         };
         if (ImGui::MenuItem("Flip longitudes")) flipSelection(true);
@@ -4349,12 +5034,119 @@ void UIManager::RenderEditActions(SphericalGrid& grid, GlobeRenderer& renderer, 
     }
 }
 
+bool UIManager::TryBeginAutomationEdit() {
+    if (std::this_thread::get_id() != uiThread_) {
+        throw std::logic_error("Automation UI gate must be acquired on the UI thread.");
+    }
+    const auto* context = ImGui::GetCurrentContext();
+    if (!context || context->WithinFrameScope) {
+        throw std::logic_error("Automation UI gate must be acquired between ImGui frames.");
+    }
+    if (automationEditActive_ || editFuture_.valid() || gpuFuture_.valid() || filterFuture_.valid() || selectionFuture_.valid() || stampFuture_.valid() ||
+        gridFuture_.valid() || stroke_ || selectionStroke_ ||
+        pasteActive_ || !polygonPoints_.empty() || nameEditLayer_ || glacialPreviewBefore_ ||
+        context->ActiveId != 0 || !context->OpenPopupStack.empty() ||
+        projectDialogOpen_ || planetDialog_.IsOpen() || projectErrorOpen_ || rasterOpen_ ||
+        settingsOpen_ || layerDialogOpen_ || deleteLayerDialogOpen_ || layerPropertiesOpen_ ||
+        valueSelectionOpen_ || fillFilterOpen_ || inciseFlowOpen_ || precipitonOpen_ ||
+        thermalWeatheringOpen_ || glacialErosionOpen_ || cratonicGroovingOpen_ ||
+        cratonicScourOpen_ || absoluteMagnitudeNoiseOpen_ || optimiseGridOpen_ ||
+        legendErrorOpen_ || meshErrorOpen_ || fillBasinsErrorOpen_ || gridProgressOpen_) {
+        return false;
+    }
+    automationEditActive_ = true;
+    return true;
+}
+
+void UIManager::EndAutomationEdit() {
+    if (std::this_thread::get_id() != uiThread_) {
+        throw std::logic_error("Automation UI gate must be released on the UI thread.");
+    }
+    const auto* context = ImGui::GetCurrentContext();
+    if (!context || context->WithinFrameScope) {
+        throw std::logic_error("Automation UI gate must be released between ImGui frames.");
+    }
+    if (!automationEditActive_) throw std::logic_error("Automation UI gate is not active.");
+    automationEditActive_ = false;
+}
+
 bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                        const glm::mat4& modelMatrix, float zoom) {
-    renderer.SetWireframeEnabled(viewportWireframe_);
-    renderer.SetGraticuleEnabled(viewportGraticule_);
     renderer.SetEquirectangular(camera_ != nullptr &&
                                 camera_->GetProjection() == ViewProjection::Equirectangular);
+    PollEditJob(grid, renderer);
+    if (editTextureFuture_.valid() || editBufferTextureDirty_) UpdateEditBufferTexture();
+    if (editFuture_.valid()) {
+        ImGui::Begin("Preparing clipboard / paste", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::Text("%s: %s", editJobName_.c_str(), editDiscard_ ? "discarding when finished" : "working");
+        ImGui::TextUnformatted("Editing is paused. Navigation remains available.");
+        if (!editDiscard_ && (ImGui::Button("Discard clipboard / paste") ||
+                             ImGui::IsKeyPressed(ImGuiKey_Escape))) {
+            editDiscard_ = true;
+            EndPaste(true, false);
+        }
+        ImGui::End();
+        RenderHoverReadout(grid, modelMatrix, zoom);
+        return false;
+    }
+    PollStampLoad();
+    if (stampTextureFuture_.valid()) UpdateStampTexture();
+    PollStamp(grid, renderer);
+    if (stampFuture_.valid()) {
+        ImGui::BeginDisabled();
+        RenderStampPanel(grid);
+        ImGui::EndDisabled();
+        ProcessStampInput(grid, renderer, modelMatrix, zoom);
+        RenderHoverReadout(grid, modelMatrix, zoom);
+        ImGui::Begin("Applying raster stamp", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::TextUnformatted(stampDiscard_ ? "Discarding when calculation finishes..." :
+                                             "Preparing raster stamp. Navigation remains available.");
+        if (!stampDiscard_ && ImGui::Button("Discard raster stamp")) stampDiscard_ = true;
+        ImGui::End();
+        return false;
+    }
+    PollGpuOperation(grid, renderer);
+    if (gpuFuture_.valid()) {
+        RenderGpuProgress();
+        RenderHoverReadout(grid, modelMatrix, zoom);
+        return false;
+    }
+    if (selectionFuture_.valid()) {
+        RenderSelectionPanel();
+        ProcessSelectionInput(grid, renderer, modelMatrix, zoom);
+        RenderHoverReadout(grid, modelMatrix, zoom);
+        if (selectionFuture_.valid() && selectionFinishing_) {
+            ImGui::Begin("Finishing selection stroke", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+            ImGui::TextUnformatted(selectionDiscard_ ? "Discarding when calculation finishes..." :
+                                                    "Finishing accepted selection dabs...");
+            if (!selectionError_.empty()) ImGui::TextWrapped("%s", selectionError_.c_str());
+            if (!selectionDiscard_ && ImGui::Button("Discard selection stroke")) FinishSelectionStroke(true);
+            ImGui::End();
+        }
+        return false;
+    }
+    if (brushFuture_.valid()) {
+        RenderBrushPanel(grid, renderer);
+        ProcessBrushInput(grid, renderer, modelMatrix, zoom);
+        RenderHoverReadout(grid, modelMatrix, zoom);
+        if (brushFuture_.valid() && brushFinishing_) {
+            ImGui::Begin("Finishing brush stroke", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+            ImGui::TextUnformatted(brushDiscard_ ? "Discarding when calculation finishes..." :
+                                                "Finishing accepted dabs...");
+            if (!brushBacklogError_.empty()) ImGui::TextWrapped("%s", brushBacklogError_.c_str());
+            if (!brushDiscard_ && ImGui::Button("Discard stroke")) FinishBrushStroke(true);
+            ImGui::End();
+        }
+        return false;
+    }
+    PollFilter(grid, renderer);
+    if (filterFuture_.valid()) {
+        if (filterPreview_) RenderGlacialErosionDialog(grid, renderer);
+        else RenderFilterProgress();
+        return false;
+    }
+    renderer.SetWireframeEnabled(viewportWireframe_);
+    renderer.SetGraticuleEnabled(viewportGraticule_);
     renderer.SetDensityEnabled(densityMapEnabled_);
     renderer.SetDensityOpacity(densityMapOpacity_);
     if (!densityColorMapConfigured_ && !colorMapDirectory_.empty()) {
@@ -4385,7 +5177,8 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     };
     const auto undo = [&] { runHistory(&UndoStack::Undo, "Undo"); };
     const auto redo = [&] { runHistory(&UndoStack::Redo, "Redo"); };
-    const bool projectBusy = stroke_.has_value() || selectionStroke_.has_value() || pasteActive_;
+    const bool projectBusy = automationEditActive_ || stroke_.has_value() ||
+                             selectionStroke_.has_value() || pasteActive_;
     if (!projectBusy && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
         ImGui::GetIO().KeyCtrl && !ImGui::GetIO().WantTextInput) {
         if (ImGui::IsKeyPressed(ImGuiKey_O)) {
@@ -4404,7 +5197,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             }
         }
     }
-    if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
+    if (!automationEditActive_ && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
         !ImGui::GetIO().WantTextInput && ImGui::GetIO().KeyCtrl) {
         if (ImGui::IsKeyPressed(ImGuiKey_Z)) {
             undo();
@@ -4441,7 +5234,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     }
 
     if (ImGui::BeginMainMenuBar()) {
-        if (ImGui::BeginMenu("File")) {
+        if (ImGui::BeginMenu("File", !automationEditActive_)) {
             ImGui::BeginDisabled(projectBusy);
             if (ImGui::MenuItem("Open", "Ctrl+O")) {
                 BeginProjectDialog(ProjectAction::Open);
@@ -4479,7 +5272,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             requestExit = ImGui::MenuItem("Exit");
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Edit")) {
+        if (ImGui::BeginMenu("Edit", !automationEditActive_)) {
             ImGui::BeginDisabled(!undoStack_.CanUndo());
             if (ImGui::MenuItem("Undo", "Ctrl+Z")) {
                 undo();
@@ -4494,7 +5287,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             RenderEditActions(grid, renderer, projectBusy);
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Select")) {
+        if (ImGui::BeginMenu("Select", !automationEditActive_)) {
             if (ImGui::MenuItem("Radius Selection", nullptr,
                                 selectionMode_ == SelectionMode::Radius)) {
                 SetSelectionMode(selectionMode_ == SelectionMode::Radius
@@ -4506,57 +5299,39 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                                      ? SelectionMode::None : SelectionMode::Polygon);
             }
             if (ImGui::MenuItem("By value...")) {
+                valueSelectionError_.clear();
                 valueSelectionOpen_ = true;
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Clear Selection")) {
-                OperationsService operations(grid, renderer, undoStack_);
-                OperationsService::SelectionPreparation prepare;
                 if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-                    prepare = [this](std::shared_ptr<const SphericalGridSnapshot> snapshot,
-                                     std::vector<float> before,
-                                     double, double, double) {
-                        if (!computeContext_) {
-                            computeContext_ = std::make_unique<ComputeContext>();
-                        }
-                        const auto shaderDirectory =
-                            colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
-                        return computeContext_->ApplySelection(
-                            SelectionComputeOperation::Clear, snapshot, before,
-                            0.0, 0.0, 0.0, shaderDirectory);
-                    };
+                    StartGpuSelection(grid, SelectionComputeOperation::Clear);
+                } else {
+                    OperationsService operations(grid, renderer, undoStack_);
+                    operations.ClearSelection();
                 }
-                operations.ClearSelection(prepare);
             }
             if (ImGui::MenuItem("Invert Selection")) {
-                const auto snapshot = grid.GetSnapshot();
-                auto before = selectionWeightsOf(*snapshot);
-                std::vector<float> after;
                 if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-                    if (!computeContext_) {
-                        computeContext_ = std::make_unique<ComputeContext>();
-                    }
-                    const auto shaderDirectory =
-                        colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
-                    after = computeContext_->ApplySelection(
-                        SelectionComputeOperation::Invert, snapshot, before,
-                        0.0, 0.0, 0.0, shaderDirectory);
+                    StartGpuSelection(grid, SelectionComputeOperation::Invert);
                 } else {
-                    after = before;
+                    const auto snapshot = grid.GetSnapshot();
+                    auto before = selectionWeightsOf(*snapshot);
+                    auto after = before;
                     if (snapshot->HasSelection()) {
                         std::transform(after.begin(), after.end(), after.begin(),
                                        [](float weight) { return 1.0F - weight; });
                     } else {
                         std::fill(after.begin(), after.end(), 1.0F);
                     }
+                    undoStack_.Execute(std::make_unique<SelectionCommand>(
+                        grid, renderer, std::move(before), snapshot->HasSelection(),
+                        std::move(after), true));
                 }
-                undoStack_.Execute(std::make_unique<SelectionCommand>(
-                    grid, renderer, std::move(before), snapshot->HasSelection(),
-                    std::move(after), true));
             }
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Brushes")) {
+        if (ImGui::BeginMenu("Brushes", !automationEditActive_)) {
             for (const auto& tool : brushTools_.GetTools()) {
                 const std::string name(tool->GetName());
                 const bool selected = brushTools_.IsActive() &&
@@ -4598,7 +5373,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             }
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Filter")) {
+        if (ImGui::BeginMenu("Filter", !automationEditActive_)) {
             if (ImGui::MenuItem("Fill...")) {
                 const auto& filter = dynamic_cast<const FillFilter&>(
                     filters_.GetFilter("Fill"));
@@ -4670,7 +5445,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             }
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Mesh")) {
+        if (ImGui::BeginMenu("Mesh", !automationEditActive_)) {
             const auto snapshot = grid.GetSnapshot();
             ImGui::BeginDisabled(!snapshot->HasSelection());
             if (ImGui::MenuItem("Refine Selection")) {
@@ -4742,7 +5517,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                     renderer.SetDensityOpacity(densityMapOpacity_);
                 }
             }
-            ImGui::BeginDisabled(!grid.HasActiveLayer());
+            ImGui::BeginDisabled(automationEditActive_ || !grid.HasActiveLayer());
             if (ImGui::BeginMenu("Legend")) {
                 const auto renderColorMapChoices = [&](const char* label, bool selected) {
                     if (!ImGui::BeginMenu(label)) {
@@ -4800,7 +5575,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             ImGui::EndDisabled();
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Layer")) {
+        if (ImGui::BeginMenu("Layer", !automationEditActive_)) {
             if (ImGui::MenuItem("Properties", nullptr, false, grid.HasActiveLayer())) {
                 OpenLayerProperties(grid.GetElevationLayer());
             }
@@ -4869,8 +5644,13 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             }
             ImGui::EndMenu();
         }
+        if (automationEditActive_) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("Automation edit in progress");
+        }
         ImGui::EndMainMenuBar();
     }
+    if (editFuture_.valid() || gpuFuture_.valid()) return requestExit;
 
     RenderLayerPanel(grid, renderer);
 
@@ -4901,7 +5681,8 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     }
 
     if (rasterOpen_) {
-        NavigateRasterDirectory(rasterBrowser_.GetDirectory());
+        if (!reopenRasterError_) NavigateRasterDirectory(rasterBrowser_.GetDirectory());
+        reopenRasterError_ = false;
         ImGui::OpenPopup("Open Raster");
         rasterOpen_ = false;
     }
@@ -4985,39 +5766,32 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             try {
                 const auto path = selectedRasterPath_;
                 if (rasterDialogTarget_ != RasterDialogTarget::Global) {
-                    LoadStampImage(rasterDialogTarget_ == RasterDialogTarget::StampMask, path);
+                    LoadStampImage(rasterDialogTarget_ == RasterDialogTarget::StampMask, path, true);
                     if (!stampError_.empty()) throw std::runtime_error(stampError_);
                     errorMessage_.clear();
                     ImGui::CloseCurrentPopup();
                 } else {
-                auto loaded = std::make_shared<ElevationRaster>(ElevationRaster::Load(path));
-                std::vector<float> elevations;
-                if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-                    if (!computeContext_) {
-                        computeContext_ = std::make_unique<ComputeContext>();
+                    if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
+                        StartGpuRasterImport(grid, path);
+                    } else {
+                        auto loaded = std::make_shared<ElevationRaster>(ElevationRaster::Load(path));
+                        auto elevations = loaded->SampleElevations(*grid.GetSnapshot());
+                        std::vector<float> previousElevations;
+                        const auto& previousVertices = grid.GetSnapshot()->GetVertices();
+                        previousElevations.reserve(previousVertices.size());
+                        for (const auto& vertex : previousVertices) {
+                            previousElevations.push_back(vertex.elevation);
+                        }
+                        undoStack_.Execute(std::make_unique<RasterImportCommand>(
+                            *this, grid, renderer, std::move(previousElevations),
+                            std::move(elevations),
+                            std::vector<std::uint8_t>(grid.GetElevationLayer().GetValidity().begin(),
+                                                      grid.GetElevationLayer().GetValidity().end()),
+                            loaded->SampleValidity(*grid.GetSnapshot()),
+                            raster_, loadedRasterPath_, loaded, path));
                     }
-                    const auto shaderDirectory =
-                        colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
-                    elevations = loaded->SampleElevations(
-                        *grid.GetSnapshot(), *computeContext_, shaderDirectory);
-                } else {
-                    elevations = loaded->SampleElevations(*grid.GetSnapshot());
-                }
-                std::vector<float> previousElevations;
-                const auto& previousVertices = grid.GetSnapshot()->GetVertices();
-                previousElevations.reserve(previousVertices.size());
-                for (const auto& vertex : previousVertices) {
-                    previousElevations.push_back(vertex.elevation);
-                }
-                undoStack_.Execute(std::make_unique<RasterImportCommand>(
-                    *this, grid, renderer, std::move(previousElevations),
-                    std::move(elevations),
-                    std::vector<std::uint8_t>(grid.GetElevationLayer().GetValidity().begin(),
-                                              grid.GetElevationLayer().GetValidity().end()),
-                    loaded->SampleValidity(*grid.GetSnapshot()),
-                    raster_, loadedRasterPath_, loaded, path));
-                errorMessage_.clear();
-                ImGui::CloseCurrentPopup();
+                    errorMessage_.clear();
+                    ImGui::CloseCurrentPopup();
                 }
             } catch (const std::exception& error) {
                 errorMessage_ = error.what();
@@ -5030,6 +5804,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         }
         ImGui::EndPopup();
     }
+    if (gpuFuture_.valid()) return requestExit;
 
     if (raster_) {
         ImGui::SetNextWindowBgAlpha(0.75F);
@@ -5062,7 +5837,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         if (ImGui::Combo("Compute backend", &computeBackend, "Auto\0CPU\0GPU\0")) {
             pendingComputeBackend_ = static_cast<ComputeBackendPreference>(computeBackend);
         }
-        ImGui::TextWrapped("GPU runs the G2 filters, histograms, and value/polygon selection; brushes and radius selection always run on the CPU.");
+        ImGui::TextWrapped("GPU filters, value/polygon selection, and raster import/export run on background contexts. Brushes and radius selection use the CPU.");
         ImGui::ColorEdit3("Graticule colour", glm::value_ptr(pendingGraticuleColor_));
         ImGui::ColorEdit3("Highlighted graticule colour",
                           glm::value_ptr(pendingHighlightedGraticuleColor_));
@@ -5114,6 +5889,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     if (!gridFuture_.valid()) {
         RenderProjectDialogs(grid, renderer);
     }
+    if (gpuFuture_.valid()) return requestExit;
     if (gridFuture_.valid()) {
         RenderGridProgressDialog();
         return requestExit;
@@ -5157,10 +5933,11 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         ImGui::EndPopup();
     }
     const bool fillBasinsDialog = ImGui::IsPopupOpen("Fill Basins Error");
+    if (editFuture_.valid() || filterFuture_.valid() || gpuFuture_.valid()) return requestExit;
     RenderGridProgressDialog();
-    if (pasteActive_ && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    if (!automationEditActive_ && pasteActive_ && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
         EndPaste(true, false);
-    } else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    } else if (!automationEditActive_ && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
         transformMode_ = TransformMode::None;
     }
     if (!ImGui::IsPopupOpen("Open Raster") && !ImGui::IsPopupOpen("Settings") &&
@@ -5169,13 +5946,16 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         !glacialErosionDialog && !cratonicGroovingDialog && !cratonicScourDialog &&
         !noiseDialog && !optimiseDialog && !projectModal) {
         if (!pasteActive_) {
+            ImGui::BeginDisabled(automationEditActive_);
             RenderBrushPanel(grid, renderer);
             RenderStampPanel(grid);
             RenderSelectionPanel();
+            ImGui::EndDisabled();
         }
     }
+    if (brushFuture_.valid()) return requestExit;
     const auto& contextIo = ImGui::GetIO();
-    if (!contextIo.WantCaptureMouse && !stroke_ && !selectionStroke_ &&
+    if (!automationEditActive_ && !contextIo.WantCaptureMouse && !stroke_ && !selectionStroke_ &&
         !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
         ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
         const auto snapshot = grid.GetSnapshot();
@@ -5192,7 +5972,8 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         RenderEditActions(grid, renderer, projectBusy);
         ImGui::EndPopup();
     }
-    if (!ImGui::IsPopupOpen("Open Raster") &&
+    if (editFuture_.valid()) return requestExit;
+    if (!automationEditActive_ && !ImGui::IsPopupOpen("Open Raster") &&
         !valueSelectionDialog && !fillFilterDialog && !fillBasinsDialog &&
         !inciseFlowDialog && !precipitonDialog && !thermalWeatheringDialog &&
         !glacialErosionDialog && !cratonicGroovingDialog && !cratonicScourDialog &&
@@ -5210,6 +5991,11 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         }
     }
 
+    RenderHoverReadout(grid, modelMatrix, zoom);
+    return requestExit;
+}
+
+void UIManager::RenderHoverReadout(const SphericalGrid& grid, const glm::mat4& modelMatrix, float zoom) {
     const auto& io = ImGui::GetIO();
     if (grid.HasActiveLayer() && !io.WantCaptureMouse &&
         isInsideViewport(io.MousePos, io.DisplaySize)) {
@@ -5255,5 +6041,4 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             ImGui::End();
         }
     }
-    return requestExit;
 }

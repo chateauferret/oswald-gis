@@ -18,6 +18,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -40,6 +41,61 @@ public:
     static bool flipLongitude(const UIManager& ui) { return ui.pasteFlipLongitude_; }
     static bool flipLatitude(const UIManager& ui) { return ui.pasteFlipLatitude_; }
     static GLuint editBufferTexture(const UIManager& ui) { return ui.editBufferTexture_; }
+    static bool editBusy(const UIManager& ui) { return ui.editFuture_.valid(); }
+    static void pollEdit(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        ui.PollEditJob(grid, renderer);
+    }
+    static const std::string& editError(const UIManager& ui) { return ui.editBufferError_; }
+    static auto clipboard(const UIManager& ui) { return ui.editBuffer_; }
+    static void startClipboard(UIManager& ui, SphericalGrid& grid, int operation) {
+        ui.StartClipboard(grid, static_cast<UIManager::ClipboardOperation>(operation));
+    }
+    static void beginPaste(UIManager& ui) { ui.BeginPaste(); }
+    static void endPaste(UIManager& ui, bool keep = false) { ui.EndPaste(true, keep); }
+    static void beginTransform(UIManager& ui, SphericalGrid& grid, bool copy, bool advanced = true) {
+        ui.transformMode_ = advanced ? UIManager::TransformMode::Move : UIManager::TransformMode::None;
+        ui.BeginSelectionTransform(grid, copy);
+    }
+    static void pastePointer(UIManager& ui) { ui.pastePointerDown_ = true; }
+    static void pasteSettings(UIManager& ui, double scale, double rotation, glm::dvec3 centre,
+                              bool flipLongitude, bool flipLatitude) {
+        ui.pasteScale_ = scale;
+        ui.pasteRotation_ = rotation;
+        ui.pasteCentre_ = centre;
+        ui.pasteFlipLongitude_ = flipLongitude;
+        ui.pasteFlipLatitude_ = flipLatitude;
+    }
+    static void placePaste(UIManager& ui, SphericalGrid& grid, glm::dvec3 centre = {0, -1, 0}) {
+        ui.StartPasteCommit(grid, centre);
+    }
+    static void discardEdit(UIManager& ui) { ui.editDiscard_ = true; ui.EndPaste(true, false); }
+    static void holdEdit(UIManager& ui, std::shared_future<void> released, std::promise<void>& entered) {
+        holdFuture(ui.editFuture_, released, entered);
+    }
+    static void heldEdit(UIManager& ui, SphericalGrid& grid, std::function<void()> prepare,
+                         std::function<void()> commit) {
+        ui.StartEditJob(grid, "Held edit test", [prepare, commit]() -> UIManager::EditCompletion {
+            prepare();
+            return [commit](SphericalGrid&, GlobeRenderer&) { commit(); };
+        });
+    }
+    static void holdEditTexture(UIManager& ui, std::shared_future<void> released, std::promise<void>& entered) {
+        holdFuture(ui.editTextureFuture_, released, entered);
+    }
+    static void updateEditTexture(UIManager& ui) { ui.UpdateEditBufferTexture(); }
+    static void awaitEdit(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (ui.editFuture_.valid() || ui.editTextureFuture_.valid() || ui.editBufferTextureDirty_) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw std::runtime_error("Clipboard / paste worker did not finish.");
+            }
+            ui.PollEditJob(grid, renderer);
+            ui.UpdateEditBufferTexture();
+            if (ui.editFuture_.valid() || ui.editTextureFuture_.valid()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    }
     static bool brushActive(const UIManager& ui) { return ui.brushTools_.IsActive(); }
     static ScriptedBrushTool& scriptedBrush(UIManager& ui) {
         return dynamic_cast<ScriptedBrushTool&>(ui.brushTools_.GetSelectedTool());
@@ -57,11 +113,157 @@ public:
     }
     static void fillSelection(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
         ui.FillSelection(grid, renderer);
+        awaitBrush(ui, grid, renderer);
+    }
+    static void awaitBrush(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (ui.brushFuture_.valid()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw std::runtime_error("Background brush did not finish.");
+            }
+            ui.PollBrushStroke(grid, renderer);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    static bool brushFinishing(const UIManager& ui) { return ui.brushFuture_.valid() && ui.brushFinishing_; }
+    static bool selectionFinishing(const UIManager& ui) {
+        return ui.selectionFuture_.valid() && ui.selectionFinishing_;
+    }
+    static void startSelection(UIManager& ui, SphericalGrid& grid, bool additive = false,
+                                std::vector<glm::dvec3> polygon = {}, bool clear = false) {
+        ui.StartSelectionStroke(grid, additive, std::move(polygon));
+        ui.SetSelectionMode(UIManager::SelectionMode::Radius);
+        if (clear) {
+            ui.selectionActiveAfter_ = false;
+            ui.FinishSelectionStroke();
+        }
+    }
+    static void queueSelection(UIManager& ui, glm::dvec3 center, SelectionSettings settings) {
+        ui.QueueSelectionDab(center, settings);
+    }
+    static void finishSelection(UIManager& ui, bool discard = false) { ui.FinishSelectionStroke(discard); }
+    static void pollSelection(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        ui.PollSelectionStroke(grid, renderer);
+    }
+    static bool selectionBusy(const UIManager& ui) { return ui.selectionFuture_.valid(); }
+    static const std::string& selectionError(const UIManager& ui) { return ui.selectionError_; }
+    static const std::vector<float>& selectionPreview(const UIManager& ui) { return ui.selectionStroke_->working; }
+    static void checkSelectionQueue(UIManager& ui) {
+        ui.selectionWork_ = std::make_shared<UIManager::SelectionWork>();
+        const auto limit = UIManager::maxPendingSelectionDabs;
+        for (std::size_t i = 0; i < limit; ++i) {
+            SelectionSettings settings;
+            settings.radius = 1 + i;
+            ui.QueueSelectionDab({0, -1, 0}, settings);
+        }
+        checkQueue(ui.selectionWork_->dabs.size() == limit, "Queue rejected accepted selection dabs.");
+        ui.QueueSelectionDab({0, -1, 0}, {});
+        checkQueue(ui.selectionFinishing_ && ui.selectionAwaitRelease_ && ui.selectionWork_->finish &&
+                   ui.selectionWork_->dabs.size() == limit &&
+                   ui.selectionError_.find("pending-dab limit") != std::string::npos,
+                   "Selection queue did not stop input and warn at the bound.");
+        for (std::size_t i = 0; i < limit; ++i) {
+            checkQueue(ui.selectionWork_->dabs[i].settings.radius == 1 + i,
+                       "Selection queue lost order or captured settings.");
+        }
+        ui.QueueSelectionDab({0, -1, 0}, {});
+        checkQueue(ui.selectionWork_->dabs.size() == limit, "Finishing queue accepted more selection input.");
+        ui.FinishSelectionStroke(true);
+        checkQueue(ui.selectionWork_->discard && ui.selectionWork_->dabs.empty(),
+                   "Discard did not drop queued selection dabs.");
+        ui.selectionWork_.reset();
+    }
+    static void checkQueue(bool condition, const char* message) {
+        if (!condition) throw std::runtime_error(message);
+    }
+    static void awaitSelection(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (ui.selectionFuture_.valid()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw std::runtime_error("Background selection did not finish.");
+            }
+            ui.PollSelectionStroke(grid, renderer);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    static bool brushBusy(const UIManager& ui) { return ui.brushFuture_.valid(); }
+    static void startBrush(UIManager& ui, SphericalGrid& grid) { ui.StartBrushStroke(grid); }
+    static void queueDab(UIManager& ui, const BrushTool& tool, BrushSettings settings, double elapsed) {
+        ui.QueueBrushDab(tool, settings, {0.0, -1.0, 0.0}, elapsed);
+    }
+    static void finishBrush(UIManager& ui, bool discard = false) { ui.FinishBrushStroke(discard); }
+    static const std::string& brushError(const UIManager& ui) { return ui.brushError_; }
+    static float brushPreview(const UIManager& ui) { return ui.stroke_->working[0]; }
+    static std::size_t brushQueueLimit() { return UIManager::maxPendingBrushDabs; }
+    static void pollBrush(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        ui.PollBrushStroke(grid, renderer);
     }
     static void applyFilter(UIManager& ui, const Filter& filter, SphericalGrid& grid,
                             GlobeRenderer& renderer) {
         ui.ApplyTerrainFilter(filter, grid, renderer);
+        awaitFilter(ui, grid, renderer);
     }
+    static void awaitFilter(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (ui.filterFuture_.valid()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw std::runtime_error("Background filter did not finish.");
+            }
+            ui.PollFilter(grid, renderer);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    static void startFilter(UIManager& ui, const Filter& filter, SphericalGrid& grid,
+                            GlobeRenderer& renderer) { ui.ApplyTerrainFilter(filter, grid, renderer); }
+    static bool filterBusy(const UIManager& ui) { return ui.filterFuture_.valid(); }
+    static bool gpuBusy(const UIManager& ui) { return ui.gpuFuture_.valid(); }
+    static void gpuSelection(UIManager& ui, SphericalGrid& grid, SelectionComputeOperation operation,
+                             double lower = 0, double upper = 0, float feather = 0,
+                             std::vector<glm::dvec3> polygon = {}, bool additive = false) {
+        ui.selectionLowerBound_ = lower;
+        ui.selectionUpperBound_ = upper;
+        ui.selectionFeatherPercent_ = feather;
+        ui.polygonAdditive_ = additive;
+        ui.StartGpuSelection(grid, operation, std::move(polygon));
+    }
+    static void gpuImport(UIManager& ui, SphericalGrid& grid, const std::filesystem::path& path) {
+        ui.StartGpuRasterImport(grid, path);
+    }
+    static void gpuExport(UIManager& ui, SphericalGrid& grid, const std::filesystem::path& path,
+                          int kind, int sample = 2, bool color = false, bool selection = false) {
+        ui.projectAction_ = kind == 0 ? UIManager::ProjectAction::Export :
+                            kind == 1 ? UIManager::ProjectAction::ExportImage : UIManager::ProjectAction::ExportLayer;
+        ui.exportWidth_ = 64;
+        ui.exportTiffSampleType_ = sample;
+        ui.exportLayerBitDepth_ = sample == 1 ? 1 : 0;
+        ui.exportLayerColor_ = color;
+        ui.exportSelectionHighlight_ = selection;
+        ui.StartGpuExport(grid, path);
+    }
+    static void heldGpu(UIManager& ui, SphericalGrid& grid, std::function<void(ComputeContext&)> work,
+                         std::function<void()> commit) {
+        ui.StartGpuOperation(grid, "Held GPU test",
+            [work = std::move(work), commit = std::move(commit)](ComputeContext& compute) -> UIManager::GpuCompletion {
+                work(compute);
+                return [commit](SphericalGrid&, GlobeRenderer&) { commit(); };
+            });
+    }
+    static void discardGpu(UIManager& ui) { ui.gpuDiscard_ = true; }
+    static const std::string& gpuError(const UIManager& ui) { return ui.projectError_; }
+    static const std::string& valueError(const UIManager& ui) { return ui.valueSelectionError_; }
+    static const std::string& rasterError(const UIManager& ui) { return ui.errorMessage_; }
+    static void awaitGpu(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (ui.gpuFuture_.valid()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw std::runtime_error("Background GPU operation did not finish.");
+            }
+            ui.PollGpuOperation(grid, renderer);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    static void discardFilter(UIManager& ui) { ui.filterDiscard_ = true; }
+    static const std::string& filterError(const UIManager& ui) { return ui.projectError_; }
     static void syncLayers(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
         ui.SyncLayerStack(grid, renderer);
     }
@@ -83,13 +285,87 @@ public:
         ui.ProcessBrushInput(grid, renderer, glm::mat4(1.0F), 1.0F);
     }
     static void setStamp(UIManager& ui, StampRaster image) {
-        ui.stampImage_ = std::move(image);
+        ui.stampImage_ = std::make_shared<const StampRaster>(std::move(image));
         ui.stampActive_ = true;
+        ui.stampTextureDirty_ = true;
+    }
+    static bool stampBusy(const UIManager& ui) { return ui.stampFuture_.valid(); }
+    static bool stampAssetsBusy(const UIManager& ui) {
+        return ui.stampLoadFuture_.valid() || ui.stampTextureFuture_.valid();
+    }
+    static void setStampMask(UIManager& ui, const StampRaster& mask) {
+        ui.stampMask_ = std::make_shared<const StampRaster>(mask);
+        ui.stampTextureDirty_ = true;
+    }
+    static void closeStamp(UIManager& ui) { ui.stampActive_ = false; }
+    static void loadStamp(UIManager& ui, bool mask, const std::filesystem::path& path, bool fromBrowser = false) {
+        ui.LoadStampImage(mask, path, fromBrowser);
+    }
+    static bool stampBrowserError(const UIManager& ui) {
+        return ui.rasterOpen_ && ui.reopenRasterError_ && !ui.errorMessage_.empty();
+    }
+    static const std::filesystem::path& rasterSelection(const UIManager& ui) { return ui.selectedRasterPath_; }
+    static void updateStampTexture(UIManager& ui, bool dirty = false) {
+        ui.stampTextureDirty_ |= dirty;
+        ui.UpdateStampTexture();
+    }
+    static GLuint stampTexture(const UIManager& ui) { return ui.stampTexture_; }
+    static bool stampLoaded(const UIManager& ui) { return ui.stampImage_ != nullptr; }
+    static void startStamp(UIManager& ui, SphericalGrid& grid, glm::dvec3 centre = {0, -1, 0}) {
+        ui.StartStamp(grid, centre);
+    }
+    static void pollStamp(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        ui.PollStamp(grid, renderer);
+    }
+    static void discardStamp(UIManager& ui) { ui.stampDiscard_ = true; }
+    static const std::string& stampError(const UIManager& ui) { return ui.stampError_; }
+    static void awaitStamp(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (ui.stampFuture_.valid()) {
+            if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Background stamp did not finish.");
+            ui.PollStamp(grid, renderer);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    static void awaitStampAssets(UIManager& ui) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (stampAssetsBusy(ui) || ui.stampTextureDirty_) {
+            if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Stamp assets did not finish.");
+            ui.PollStampLoad();
+            ui.UpdateStampTexture();
+            if (stampAssetsBusy(ui)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    template <typename T>
+    static void holdFuture(std::future<T>& future, std::shared_future<void> released, std::promise<void>& entered) {
+        future = std::async(std::launch::async,
+            [prepared = std::move(future), released, &entered]() mutable {
+                entered.set_value();
+                released.wait();
+                return prepared.get();
+            });
+    }
+    static void holdStamp(UIManager& ui, std::shared_future<void> released, std::promise<void>& entered) {
+        holdFuture(ui.stampFuture_, released, entered);
+    }
+    static void holdStampAsset(UIManager& ui, bool load, std::shared_future<void> released, std::promise<void>& entered) {
+        if (load) holdFuture(ui.stampLoadFuture_, released, entered);
+        else holdFuture(ui.stampTextureFuture_, released, entered);
     }
     static void processStamp(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
         ui.ProcessStampInput(grid, renderer, glm::mat4(1.0F), 1.0F);
     }
     static UndoStack& history(UIManager& ui) { return ui.undoStack_; }
+    static void setPendingFill(UIManager& ui, bool value) { ui.fillFilterOpen_ = value; }
+    static void setPendingLayer(UIManager& ui, bool value) { ui.layerDialogOpen_ = value; }
+    static void setNameEdit(UIManager& ui, ElevationLayer* layer) { ui.nameEditLayer_ = layer; }
+    static void setStroke(UIManager& ui, bool active) {
+        if (active) ui.stroke_.emplace();
+        else ui.stroke_.reset();
+    }
+    static void setBackend(UIManager& ui, ComputeBackendPreference backend) {
+        ui.computeBackendPreference_ = backend;
+    }
 };
 
 namespace {
@@ -707,7 +983,7 @@ void testLayerDisplayControls() {
 
 void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly = false,
                 bool editBufferDragOnly = false, bool affineOnly = false,
-                bool layerExportOnly = false) {
+                bool layerExportOnly = false, bool gpuBackend = false) {
     const GlfwSession glfw;
     const auto window = createTestWindow();
     GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
@@ -715,6 +991,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     renderer.UploadGrid(*grid.GetSnapshot());
     UIManager ui(grid.GetSnapshot()->GetOptions(),
                  std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+    if (gpuBackend) UIManagerTestAccess::setBackend(ui, ComputeBackendPreference::Gpu);
     ui.SetBrushScriptDirectory(OSWALD_BRUSH_SCRIPT_DIR);
     const ImGuiSession imgui;
     const TemporaryDirectory temporary;
@@ -722,6 +999,20 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         ImGui::NewFrame();
         check(!ui.Render(grid, renderer), "Dialog unexpectedly requested application exit.");
         ImGui::Render();
+        const bool computing = UIManagerTestAccess::filterBusy(ui) || UIManagerTestAccess::gpuBusy(ui) ||
+                              UIManagerTestAccess::stampBusy(ui) || UIManagerTestAccess::stampAssetsBusy(ui);
+        UIManagerTestAccess::awaitEdit(ui, grid, renderer);
+        UIManagerTestAccess::awaitStamp(ui, grid, renderer);
+        UIManagerTestAccess::awaitStampAssets(ui);
+        UIManagerTestAccess::awaitFilter(ui, grid, renderer);
+        UIManagerTestAccess::awaitGpu(ui, grid, renderer);
+        if (UIManagerTestAccess::brushFinishing(ui)) UIManagerTestAccess::awaitBrush(ui, grid, renderer);
+        if (UIManagerTestAccess::selectionFinishing(ui)) UIManagerTestAccess::awaitSelection(ui, grid, renderer);
+        if (computing) {
+            ImGui::NewFrame();
+            check(!ui.Render(grid, renderer), "Filter completion requested application exit.");
+            ImGui::Render();
+        }
     };
     frame();
     const auto* layersPanel = ImGui::FindWindowByName("Layers");
@@ -2660,6 +2951,8 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     check(betweenInput != nullptr, "Between label did not precede the lower-bound input.");
     valueDialogButton(false);
 
+    // These filter assertions require bit-exact CPU results, not CPU/GPU numerical parity.
+    if (gpuBackend) UIManagerTestAccess::setBackend(ui, ComputeBackendPreference::Cpu);
     const auto fillDialog = [&] {
         auto* dialog = ImGui::FindWindowByName("Fill Filter");
         check(dialog != nullptr && dialog->Active, "Fill filter dialog did not open.");
@@ -3117,6 +3410,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
               "Redo did not restore the exact Glacial preview result.");
     }
     grid.GetElevationLayer().SetValidity(std::vector<std::uint8_t>(glacialMask.size(), 1));
+    if (gpuBackend) UIManagerTestAccess::setBackend(ui, ComputeBackendPreference::Gpu);
 
         std::vector<float> meshSelection(grid.GetSnapshot()->GetVertices().size(), 1.0F);
         std::vector<float> uniformTerrain(meshSelection.size(), 250.0F);
@@ -3266,7 +3560,9 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
           saved->GetSnapshot()->GetOptions().planetRadius == 3000.0 &&
           !saved->GetMetadata().savedAt.empty(),
           "UI save failed to persist metadata and the save date.");
-    grid.GetMetadata().author = "Updated author";
+    auto updatedMetadata = grid.GetMetadata();
+    updatedMetadata.author = "Updated author";
+    grid.SetMetadata(std::move(updatedMetadata));
     shortcut(ImGuiKey_S);
     check(!dialogOpen() &&
           ProjectFile::Load(temporary.path / "ui.oswald")->GetMetadata().author == "Updated author",
@@ -3837,6 +4133,7 @@ void testNoDataEditing() {
           "Stroke preview mutated the stored layer.");
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
     frame();
+    UIManagerTestAccess::awaitBrush(ui, grid, renderer);
     check(layer.HasData(target) && layer.GetValues()[target] == 0.0F,
           "A zero-valued brush stroke did not create data.");
     grid.SetActiveLayer("Elevation");
@@ -3868,6 +4165,7 @@ void testNoDataEditing() {
     stampFrame();
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
     stampFrame();
+    UIManagerTestAccess::awaitStamp(ui, grid, renderer);
     check(layer.HasData(target) && layer.GetValues()[target] == 0.0F,
           "A zero-valued stamp did not create data.");
     check(history.Undo() && !layer.HasData(target) && layer.GetValues()[target] == 500.0F,
@@ -3888,6 +4186,1739 @@ void testNoDataEditing() {
           "Redo did not find the renamed layer after a layer-stack restore.");
 }
 
+void testBackgroundGpu() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    const ImGuiSession imgui;
+    const TemporaryDirectory temporary;
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    renderer.SetColorMap(ColorMap::Load(std::filesystem::path(OSWALD_RESOURCE_DIR) /
+                                        "assets/colormaps/default.map"));
+    const auto shaders = std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders/compute";
+    for (const auto* outcome : {"commit", "discard", "stale", "revision", "target", "failure"}) {
+        SphericalGrid grid({1000, 0.0, 42});
+        renderer.UploadGrid(*grid.GetSnapshot());
+        UIManager ui(grid.GetSnapshot()->GetOptions());
+        CameraController camera;
+        ui.SetCameraController(&camera);
+        const auto owner = std::this_thread::get_id();
+        auto* context = glfwGetCurrentContext();
+        std::promise<void> entered, release;
+        auto enteredFuture = entered.get_future();
+        auto released = release.get_future().share();
+        struct Release {
+            std::promise<void>* promise;
+            ~Release() { if (promise) promise->set_value(); }
+        } guard{&release};
+        int committed = 0;
+        UIManagerTestAccess::heldGpu(ui, grid,
+            [&, released](ComputeContext& compute) {
+                check(std::this_thread::get_id() != owner && glfwGetCurrentContext() &&
+                      glfwGetCurrentContext() != context, "GPU work did not own an isolated worker context.");
+                entered.set_value();
+                released.wait();
+                if (std::string_view(outcome) == "failure") throw std::runtime_error("Expected GPU failure.");
+                const auto bins = compute.Histogram(std::vector<float>{0, 100, -100}, shaders);
+                check(std::accumulate(bins.begin(), bins.end(), 0.0F) > 0, "Worker GPU dispatch failed.");
+            },
+            [&] {
+                check(std::this_thread::get_id() == owner && glfwGetCurrentContext() == context,
+                      "GPU completion ran outside the owner context.");
+                ++committed;
+            });
+        check(enteredFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+              "GPU preparation worker did not start.");
+        if (std::string_view(outcome) == "discard") UIManagerTestAccess::discardGpu(ui);
+        if (std::string_view(outcome) == "stale") grid.AdvanceMeshRevision();
+        if (std::string_view(outcome) == "revision") grid.AdvanceDocumentRevision();
+        if (std::string_view(outcome) == "target") grid.AddElevationLayer("Other", "default.map", "grayscale.map");
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 10; ++i) {
+            ImGui::NewFrame();
+            check(!ui.Render(grid, renderer), "Background GPU operation requested exit.");
+            ImGui::Render();
+        }
+        check(std::chrono::steady_clock::now() - start < std::chrono::seconds(1) &&
+              committed == 0 && !ui.TryBeginAutomationEdit(),
+              "GPU calculation blocked frames, committed early or admitted conflicting edits.");
+        const auto zoom = camera.GetZoom();
+        RouteScroll(&ui, camera, 0, 1, false, false, false, false);
+        check(camera.GetZoom() != zoom, "GPU preparation blocked navigation.");
+        release.set_value();
+        guard.promise = nullptr;
+        UIManagerTestAccess::awaitGpu(ui, grid, renderer);
+        check(committed == (std::string_view(outcome) == "commit" ? 1 : 0) &&
+              glfwGetCurrentContext() == context, "GPU completion/discard damaged the owner context.");
+        if (std::string_view(outcome) != "commit" && std::string_view(outcome) != "discard") {
+            check(!UIManagerTestAccess::gpuError(ui).empty(), "GPU failure was not surfaced.");
+        }
+        renderer.Draw(640, 480);
+        check(glGetError() == GL_NO_ERROR, "Worker GPU context damaged rendering.");
+    }
+
+    SphericalGrid grid({1000, 0.0, 42});
+    renderer.UploadGrid(*grid.GetSnapshot());
+    UIManager ui(grid.GetSnapshot()->GetOptions(),
+                 std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+    UIManagerTestAccess::setBackend(ui, ComputeBackendPreference::Gpu);
+    auto& history = UIManagerTestAccess::history(ui);
+    const auto count = grid.GetSnapshot()->GetVertices().size();
+    std::vector<float> elevations(count, 100);
+    elevations[0] = -100;
+    grid.SetElevations(elevations);
+    auto validity = std::vector<std::uint8_t>(count, 1);
+    validity[1] = 0;
+    grid.GetElevationLayer().SetValidity(validity);
+    UIManagerTestAccess::syncLayers(ui, grid, renderer);
+    const auto verifySelection = [&](std::vector<float> expected, bool active) {
+        UIManagerTestAccess::awaitGpu(ui, grid, renderer);
+        check(grid.GetSnapshot()->HasSelection() == active, "GPU selection active state changed.");
+        std::vector<float> actual;
+        for (const auto& vertex : grid.GetSnapshot()->GetVertices()) actual.push_back(vertex.selectionWeight);
+        check(actual.size() == expected.size(), "GPU selection result size changed.");
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            check(std::abs(actual[i] - expected[i]) < 0.0001F, "GPU selection weights differ from CPU.");
+        }
+    };
+    auto expected = SelectByValue(*grid.GetSnapshot(), -200, 200, 100);
+    expected[1] = 0;
+    UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::ByValue, -200, 200, 100);
+    verifySelection(expected, true);
+    check(history.Undo() && !grid.GetSnapshot()->HasSelection() && history.Redo(),
+          "Asynchronous GPU selection undo/redo failed.");
+    for (auto& weight : expected) weight = 1 - weight;
+    UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::Invert);
+    verifySelection(expected, true);
+    UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::Clear);
+    verifySelection(std::vector<float>(count, 0), false);
+    const auto noOpHistory = history.Size();
+    UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::Clear);
+    check(!UIManagerTestAccess::gpuBusy(ui) && history.Size() == noOpHistory,
+          "No-op GPU clear created work/history.");
+    UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::Invert);
+    verifySelection(std::vector<float>(count, 1), true);
+    const std::vector<glm::dvec3> polygon{
+        glm::normalize(glm::dvec3(-1, -2, -1)), glm::normalize(glm::dvec3(1, -2, -1)),
+        glm::normalize(glm::dvec3(0, -2, 1))};
+    expected = SelectSphericalPolygon(*grid.GetSnapshot(), polygon);
+    UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::ByValue, 0, 0, 0, polygon);
+    verifySelection(expected, true);
+    grid.SetSelectionWeights(std::vector<float>(count, 0.25F));
+    for (auto& weight : expected) weight = std::max(weight, 0.25F);
+    UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::ByValue, 0, 0, 0, polygon, true);
+    verifySelection(expected, true);
+    grid.DeactivateActiveLayer();
+    UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::Clear);
+    verifySelection(std::vector<float>(count, 0), false);
+    UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::Invert);
+    verifySelection(std::vector<float>(count, 1), true);
+    grid.SetActiveLayer("Elevation");
+    UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::ByValue, 200, -200);
+    UIManagerTestAccess::awaitGpu(ui, grid, renderer);
+    check(!UIManagerTestAccess::valueError(ui).empty(), "Invalid GPU selection error was hidden.");
+
+    const auto importPath = temporary.path / "images" / "white raster##1.PPM";
+    const auto beforeImport = grid.GetSnapshot();
+    const auto beforeValidity = grid.GetElevationLayer().GetValidity();
+    const std::vector<std::uint8_t> savedValidity(beforeValidity.begin(), beforeValidity.end());
+    UIManagerTestAccess::gpuImport(ui, grid, importPath);
+    UIManagerTestAccess::awaitGpu(ui, grid, renderer);
+    const auto loaded = ElevationRaster::Load(importPath);
+    const auto imported = loaded.SampleElevations(*beforeImport);
+    check(grid.GetElevationLayer().GetValues()[0] == imported[0] &&
+          history.Undo() && grid.GetSnapshot()->GetVertices()[0].elevation == -100 &&
+          grid.GetElevationLayer().GetValidity()[1] == savedValidity[1] &&
+          history.Redo() && grid.GetElevationLayer().GetValues()[0] == imported[0],
+          "GPU raster import values/validity/undo/redo changed.");
+    const auto importHistory = history.Size();
+    UIManagerTestAccess::gpuImport(ui, grid, temporary.path / "missing.png");
+    UIManagerTestAccess::awaitGpu(ui, grid, renderer);
+    check(!UIManagerTestAccess::rasterError(ui).empty() && history.Size() == importHistory,
+          "GPU raster failure changed history or hid its error.");
+
+    grid.SetElevations(std::vector<float>(count, 100.0F));
+    auto& exportLayer = grid.AddElevationLayer("Export top", "default.map", "grayscale.map");
+    grid.SetElevations(std::vector<float>(count, 1234.75F));
+    exportLayer.SetBlendMode(LayerBlendMode::Add);
+    for (std::size_t i = 0; i < validity.size(); ++i) validity[i] = i % 3 != 0;
+    exportLayer.SetValidity(validity);
+    grid.SetSelectionWeights(std::vector<float>(count, 0.25F));
+    const auto exportSnapshot = grid.GetSnapshot();
+    const auto exportHistory = history.Size();
+    const auto maps = std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps";
+    const auto map = ColorMap::Load(maps / grid.GetActiveLayer().GetColorMap());
+    const auto selectionMap = ColorMap::Load(maps / grid.GetActiveLayer().GetSelectionColorMap());
+    const auto identical = [](const std::filesystem::path& a, const std::filesystem::path& b) {
+        std::ifstream left(a, std::ios::binary), right(b, std::ios::binary);
+        return left && right && std::string(std::istreambuf_iterator<char>(left), {}) ==
+                                   std::string(std::istreambuf_iterator<char>(right), {});
+    };
+    for (int type = 0; type < 3; ++type) {
+        const auto actual = temporary.path / ("gpu-" + std::to_string(type) + ".tif");
+        const auto reference = temporary.path / ("cpu-" + std::to_string(type) + ".tif");
+        UIManagerTestAccess::gpuExport(ui, grid, actual, 0, type);
+        UIManagerTestAccess::awaitGpu(ui, grid, renderer);
+        ElevationRaster::Export(reference, grid, 64, 32, static_cast<ElevationRaster::TiffSampleType>(type));
+        check(identical(actual, reference), "Worker GPU TIFF export differs from CPU reference.");
+        for (const auto& output : ElevationRaster::ExportPaths(actual)) {
+            check(std::filesystem::exists(output), "GPU TIFF sidecars missing.");
+        }
+    }
+    for (bool selection : {false, true}) {
+        const auto actual = temporary.path / (selection ? "gpu-selected.png" : "gpu-image.png");
+        const auto reference = temporary.path / "cpu-image.png";
+        UIManagerTestAccess::gpuExport(ui, grid, actual, 1, 2, false, selection);
+        UIManagerTestAccess::awaitGpu(ui, grid, renderer);
+        ElevationRaster::ExportImage(reference, grid, map, selection ? &selectionMap : nullptr, 64, 32);
+        check(identical(actual, reference), "Worker GPU image export lost colourmaps/selection.");
+    }
+    for (int type = 0; type < 3; ++type) {
+        const bool color = type == 2;
+        const auto actual = temporary.path / ("gpu-layer-" + std::to_string(type) + ".png");
+        const auto reference = temporary.path / "cpu-layer.png";
+        UIManagerTestAccess::gpuExport(ui, grid, actual, 2, type, color);
+        UIManagerTestAccess::awaitGpu(ui, grid, renderer);
+        ElevationRaster::ExportLayer(reference, grid, color ? &map : nullptr, 64, 32, nullptr, {},
+            type == 1 ? ElevationRaster::LayerBitDepth::Grayscale16 : ElevationRaster::LayerBitDepth::Grayscale8);
+        check(identical(actual, reference), "Worker GPU layer export lost depth/colour/validity.");
+    }
+    UIManagerTestAccess::gpuExport(ui, grid, temporary.path / "bad.xyz", 0);
+    UIManagerTestAccess::awaitGpu(ui, grid, renderer);
+    check(UIManagerTestAccess::gpuError(ui).find("Export supports") != std::string::npos &&
+          grid.GetSnapshot() == exportSnapshot && history.Size() == exportHistory,
+          "GPU export failure or successful export changed model/history or hid its error.");
+    const auto frozen = temporary.path / "captured-layer.png";
+    const auto reference = temporary.path / "captured-reference.png";
+    ElevationRaster::ExportLayer(reference, grid, nullptr, 64, 32);
+    UIManagerTestAccess::gpuExport(ui, grid, frozen, 2, 0);
+    grid.SetElevations(std::vector<float>(count, -3000.0F));
+    UIManagerTestAccess::awaitGpu(ui, grid, renderer);
+    check(identical(frozen, reference) && grid.GetElevationLayer().GetValues()[0] == -3000.0F &&
+          history.Size() == exportHistory, "Export read a live model or published stale captured data.");
+}
+
+void testBackgroundPaste() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    const ImGuiSession imgui;
+    const auto maps = std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps";
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    const auto select = [](SphericalGrid& grid) {
+        std::vector<float> weights;
+        for (const auto& vertex : grid.GetSnapshot()->GetVertices()) {
+            weights.push_back(vertex.position.y < -0.75F ? (vertex.position.x > 0 ? 1.0F : 0.4F) : 0);
+        }
+        grid.SetSelectionWeights(weights);
+        grid.SetElevations(std::vector<float>(weights.size(), 1200));
+    };
+    const auto frame = [&](UIManager& ui, SphericalGrid& grid) {
+        ImGui::NewFrame();
+        check(!ui.Render(grid, renderer), "Background paste requested exit.");
+        ImGui::Render();
+    };
+    struct Release {
+        std::promise<void>* promise;
+        ~Release() { if (promise) promise->set_value(); }
+    };
+    for (const std::string_view mode : {"complete", "discard", "mesh", "revision", "document", "target",
+                                       "deactivate", "failure"}) {
+        SphericalGrid grid({1000, 0.0, 42});
+        select(grid);
+        renderer.UploadGrid(*grid.GetSnapshot());
+        UIManager ui(grid.GetSnapshot()->GetOptions(), maps);
+        CameraController camera;
+        ui.SetCameraController(&camera);
+        const auto owner = std::this_thread::get_id();
+        std::promise<void> entered, released;
+        const auto releaseFuture = released.get_future().share();
+        int committed = 0;
+        UIManagerTestAccess::heldEdit(ui, grid, [&, releaseFuture] {
+            check(std::this_thread::get_id() != owner, "Paste preparation ran on the UI thread.");
+            entered.set_value();
+            releaseFuture.wait();
+            if (mode == "failure") throw std::runtime_error("Expected paste preparation failure.");
+        }, [&] {
+            check(std::this_thread::get_id() == owner, "Paste commit did not run on the owner thread.");
+            ++committed;
+        });
+        Release release{&released};
+        check(entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+              "Paste worker did not start.");
+        if (mode == "discard") UIManagerTestAccess::discardEdit(ui);
+        if (mode == "mesh") grid.AdvanceMeshRevision();
+        if (mode == "revision") grid.AdvanceDocumentRevision();
+        if (mode == "target") grid.AddElevationLayer("Other", "default.map", "grayscale.map");
+        if (mode == "deactivate") grid.DeactivateActiveLayer();
+        if (mode == "document") {
+            SphericalGrid replacement(grid.GetSnapshot()->GetOptions());
+            ProjectFile::Install(grid, replacement);
+            renderer.UploadGrid(*grid.GetSnapshot());
+        }
+        const auto before = grid.GetSnapshot();
+        const auto revision = grid.GetDocumentRevision();
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 10; ++i) frame(ui, grid);
+        check(std::chrono::steady_clock::now() - start < std::chrono::seconds(1) &&
+              committed == 0 && UIManagerTestAccess::editBusy(ui) && !ui.TryBeginAutomationEdit() &&
+              grid.GetSnapshot() == before && grid.GetDocumentRevision() == revision &&
+              ui.GetUndoStack().Size() == 0, "Held paste blocked frames or published state/admitted editing.");
+        const auto zoom = camera.GetZoom();
+        RouteScroll(&ui, camera, 0, 1, false, false, false, false);
+        check(camera.GetZoom() != zoom, "Paste worker blocked navigation.");
+        bool rejectedBrush = false, rejectedFilter = false, rejectedStamp = false,
+             rejectedSelection = false, rejectedGpu = false, rejectedClipboard = false;
+        try { UIManagerTestAccess::startBrush(ui, grid); } catch (const std::logic_error&) { rejectedBrush = true; }
+        try { UIManagerTestAccess::startFilter(ui, FillFilter{}, grid, renderer); }
+        catch (const std::logic_error&) { rejectedFilter = true; }
+        try { UIManagerTestAccess::startStamp(ui, grid); } catch (const std::logic_error&) { rejectedStamp = true; }
+        try { UIManagerTestAccess::startSelection(ui, grid); } catch (const std::logic_error&) { rejectedSelection = true; }
+        try { UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::Invert); }
+        catch (const std::logic_error&) { rejectedGpu = true; }
+        try { UIManagerTestAccess::startClipboard(ui, grid, 0); }
+        catch (const std::logic_error&) { rejectedClipboard = true; }
+        check(rejectedBrush && rejectedFilter && rejectedStamp && rejectedSelection && rejectedGpu && rejectedClipboard,
+              "Pending paste did not gate other editors.");
+        released.set_value();
+        release.promise = nullptr;
+        UIManagerTestAccess::awaitEdit(ui, grid, renderer);
+        check(committed == (mode == "complete" ? 1 : 0) && grid.GetSnapshot() == before &&
+              grid.GetDocumentRevision() == revision && ui.GetUndoStack().Size() == 0,
+              "Cancelled/stale/failed paste published its completion.");
+        if (mode != "complete" && mode != "discard") {
+            check(!UIManagerTestAccess::editError(ui).empty() && !UIManagerTestAccess::gpuError(ui).empty(),
+                  "Paste worker rejection did not report an error.");
+        } else {
+            check(ui.TryBeginAutomationEdit(), "Paste worker did not release its edit gate.");
+            ui.EndAutomationEdit();
+        }
+    }
+    for (int operation = 0; operation < 3; ++operation) {
+        SphericalGrid grid({1000, 0.0, 42});
+        select(grid);
+        auto& layer = grid.GetElevationLayer();
+        std::vector<std::uint8_t> validity(layer.GetValueCount(), 1);
+        for (std::size_t i = 0; i < validity.size(); ++i) validity[i] = i % 3 != 0;
+        layer.SetValidity(validity);
+        renderer.UploadGrid(*grid.GetSnapshot());
+        UIManager ui(grid.GetSnapshot()->GetOptions(), maps);
+        const auto before = grid.GetSnapshot();
+        const auto original = std::vector<float>(layer.GetValues().begin(), layer.GetValues().end());
+        auto expected = original;
+        if (operation != 0) {
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                if (validity[i]) expected[i] *= 1 - before->GetVertices()[i].selectionWeight;
+            }
+        }
+        UIManagerTestAccess::startClipboard(ui, grid, operation);
+        check(grid.GetSnapshot() == before && !UIManagerTestAccess::clipboard(ui),
+              "Clipboard preparation published before owner-thread polling.");
+        UIManagerTestAccess::awaitEdit(ui, grid, renderer);
+        check(std::ranges::equal(layer.GetValues(), expected) &&
+              std::ranges::equal(layer.GetValidity(), validity) &&
+              ui.GetUndoStack().Size() == (operation == 0 ? 0 : 1),
+              "Copy/Cut/Clear changed feathering, validity, or history semantics.");
+        if (operation != 2) {
+            EditBuffer reference;
+            reference.Capture(*before, original, validity);
+            const auto buffer = UIManagerTestAccess::clipboard(ui);
+            check(buffer && buffer->GetCentre() == reference.GetCentre() &&
+                  buffer->GetWidth() == reference.GetWidth() && buffer->GetHeight() == reference.GetHeight(),
+                  "Worker capture changed clipboard bounds or center.");
+            std::vector<unsigned char> pixels(256 * 256 * 4);
+            glGetTextureImage(UIManagerTestAccess::editBufferTexture(ui), 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                              pixels.size(), pixels.data());
+            for (int y = 0; y < 256; ++y) {
+                for (int x = 0; x < 256; ++x) {
+                    const auto sample = reference.GetSample({
+                        std::lerp(reference.GetMinimumX(), reference.GetMinimumX() + reference.GetWidth(), (x + .5) / 256),
+                        std::lerp(reference.GetMinimumY() + reference.GetHeight(), reference.GetMinimumY(), (y + .5) / 256)});
+                    const auto offset = static_cast<std::size_t>(y * 256 + x) * 4;
+                    if (!sample || sample->weight <= 0) {
+                        check(pixels[offset] == 0 && pixels[offset + 3] == 0, "Worker preview filled a clipboard hole.");
+                    } else {
+                        const auto value = std::clamp(static_cast<double>(sample->weightedValue / sample->weight),
+                                                       -32767.0, 32767.0);
+                        check(pixels[offset] == std::lround((value + 32767) / 65534 * 255) &&
+                              pixels[offset + 3] == std::lround(220 * std::clamp(sample->weight, 0.0F, 1.0F)),
+                              "Worker preview pixels differed from the captured clipboard.");
+                    }
+                }
+            }
+        }
+        if (operation != 0) {
+            auto& history = UIManagerTestAccess::history(ui);
+            check(history.Undo() && std::ranges::equal(layer.GetValues(), original) &&
+                  history.Redo() && std::ranges::equal(layer.GetValues(), expected),
+                  "Worker Cut/Clear undo/redo failed.");
+        }
+    }
+    for (const std::string_view mode : {"place", "discard", "stale", "failure", "release", "advanced-release",
+                                       "capture-discard", "capture-failure", "capture-stale", "texture-stale",
+                                       "transform", "transform-copy", "transform-discard", "transform-stale"}) {
+        SphericalGrid grid({1000, 0.0, 42});
+        select(grid);
+        renderer.UploadGrid(*grid.GetSnapshot());
+        UIManager ui(grid.GetSnapshot()->GetOptions(), maps);
+        UIManagerTestAccess::startClipboard(ui, grid, 0);
+        UIManagerTestAccess::awaitEdit(ui, grid, renderer);
+        const auto originalBuffer = UIManagerTestAccess::clipboard(ui);
+        const auto before = grid.GetSnapshot();
+        if (mode == "texture-stale") {
+            grid.SetElevations(std::vector<float>(grid.GetElevationLayer().GetValueCount(), -32000));
+            UIManagerTestAccess::beginTransform(ui, grid, false);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (UIManagerTestAccess::editBusy(ui)) {
+                check(std::chrono::steady_clock::now() < deadline, "Transform capture did not complete.");
+                UIManagerTestAccess::pollEdit(ui, grid, renderer);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            UIManagerTestAccess::updateEditTexture(ui);
+            std::promise<void> entered, released;
+            UIManagerTestAccess::holdEditTexture(ui, released.get_future().share(), entered);
+            Release release{&released};
+            check(entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+                  "Clipboard preview worker did not start.");
+            UIManagerTestAccess::endPaste(ui);
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 5; ++i) frame(ui, grid);
+            check(std::chrono::steady_clock::now() - start < std::chrono::seconds(1) &&
+                  UIManagerTestAccess::editBufferTexture(ui) == 0,
+                  "Clipboard preview worker blocked frames or published a superseded texture.");
+            released.set_value();
+            release.promise = nullptr;
+            UIManagerTestAccess::awaitEdit(ui, grid, renderer);
+            check(UIManagerTestAccess::clipboard(ui) == originalBuffer &&
+                  UIManagerTestAccess::editBufferTexture(ui) != 0,
+                  "Cancelled transform lost the original clipboard or failed to rebuild its preview.");
+            std::vector<unsigned char> pixels(256 * 256 * 4);
+            glGetTextureImage(UIManagerTestAccess::editBufferTexture(ui), 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                              pixels.size(), pixels.data());
+            bool visible = false;
+            for (std::size_t i = 0; i < pixels.size(); i += 4) {
+                if (pixels[i + 3] == 0) continue;
+                check(pixels[i] > 120, "Restored clipboard texture published superseded terrain pixels.");
+                visible = true;
+            }
+            check(visible, "Restored clipboard preview contained no visible pixels.");
+            continue;
+        }
+        if (mode == "capture-failure") {
+            grid.SetSelectionWeights(std::vector<float>(grid.GetElevationLayer().GetValueCount(), 0), true);
+        }
+        const bool capture = mode == "release" || mode == "advanced-release" ||
+                             mode == "capture-discard" || mode == "capture-failure" || mode == "capture-stale";
+        const bool advanced = mode.starts_with("transform");
+        const auto destination = glm::normalize(glm::dvec3{0.3, -1, 0});
+        if (capture) {
+            UIManagerTestAccess::beginTransform(ui, grid, false, mode == "advanced-release");
+            UIManagerTestAccess::pastePointer(ui);
+        } else if (advanced) {
+            UIManagerTestAccess::beginTransform(ui, grid, mode == "transform-copy");
+            UIManagerTestAccess::awaitEdit(ui, grid, renderer);
+            UIManagerTestAccess::pasteSettings(ui, 1.3, 30, destination, true, false);
+            UIManagerTestAccess::placePaste(ui, grid);
+        } else {
+            UIManagerTestAccess::beginPaste(ui);
+            UIManagerTestAccess::pasteSettings(ui, mode == "failure" ? -1 : 1, 0, {0, -1, 0}, false, false);
+            UIManagerTestAccess::placePaste(ui, grid, destination);
+        }
+        std::promise<void> entered, released;
+        UIManagerTestAccess::holdEdit(ui, released.get_future().share(), entered);
+        Release release{&released};
+        check(entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+              "Captured paste worker did not start.");
+        if (mode == "discard" || mode == "capture-discard" || mode == "transform-discard") {
+            UIManagerTestAccess::discardEdit(ui);
+        }
+        if (mode == "stale" || mode == "transform-stale" || mode == "capture-stale") grid.AdvanceDocumentRevision();
+        ImGui::GetIO().AddMousePosEvent(850, 400);
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        for (int i = 0; i < 5; ++i) frame(ui, grid);
+        UIManagerTestAccess::pasteSettings(ui, 0.01, 123, {1, 0, 0}, true, true);
+        released.set_value();
+        release.promise = nullptr;
+        UIManagerTestAccess::awaitEdit(ui, grid, renderer);
+        if (mode == "place" || mode == "transform" || mode == "transform-copy") {
+            check(ui.GetUndoStack().Size() == 1 && !UIManagerTestAccess::pasteActive(ui),
+                  "Paste placement lost its captured settings or did not finish as one edit.");
+            auto expected = std::vector<float>(before->GetVertices().size(), 1200);
+            std::vector<float> expectedSelection(expected.size(), 0);
+            const StampProjectionTransform transform(StampProjection::AzimuthalEquidistant,
+                destination, before->GetOptions().planetRadius, advanced ? 30 : 0);
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                if (advanced && mode != "transform-copy") {
+                    expected[i] *= 1.0F - before->GetVertices()[i].selectionWeight;
+                }
+                const auto point = transform.Project(glm::dvec3(before->GetVertices()[i].position));
+                if (!point) continue;
+                const auto sample = originalBuffer->GetSample({
+                    advanced ? -point->x / 1.3 :
+                        originalBuffer->GetMinimumX() + originalBuffer->GetWidth() / 2 + point->x,
+                    advanced ? point->y / 1.3 :
+                        originalBuffer->GetMinimumY() + originalBuffer->GetHeight() / 2 + point->y});
+                if (!sample || sample->weight <= 0) continue;
+                const double value = sample->weightedValue / sample->weight;
+                const double weight = std::clamp(sample->weight, 0.0F, 1.0F);
+                expectedSelection[i] = static_cast<float>(weight);
+                expected[i] = static_cast<float>(std::clamp(expected[i] + weight * (value - expected[i]),
+                                                           -32767.0, 32767.0));
+            }
+            check(std::ranges::equal(grid.GetElevationLayer().GetValues(), expected),
+                  "Paste worker changed captured position/scale/rotation/flip or sampling results.");
+            const auto matchesSelection = [&](bool original) {
+                const auto& vertices = grid.GetSnapshot()->GetVertices();
+                for (std::size_t i = 0; i < vertices.size(); ++i) {
+                    const auto weight = original ? before->GetVertices()[i].selectionWeight : expectedSelection[i];
+                    if (vertices[i].selectionWeight != weight) return false;
+                }
+                return true;
+            };
+            if (advanced) check(matchesSelection(false), "Advanced worker paste did not transform the selection mask.");
+            auto& history = UIManagerTestAccess::history(ui);
+            check(history.Undo() && std::ranges::all_of(grid.GetElevationLayer().GetValues(),
+                      [](float value) { return value == 1200; }) && matchesSelection(true) &&
+                  history.Redo() && std::ranges::equal(grid.GetElevationLayer().GetValues(), expected),
+                  "Background paste undo/redo failed.");
+            if (advanced) check(matchesSelection(false), "Advanced paste redo did not restore transformed selection.");
+        } else if (mode == "release" || mode == "advanced-release") {
+            UIManagerTestAccess::pasteSettings(ui, 1, 0, originalBuffer->GetCentre(), false, false);
+            frame(ui, grid);
+            UIManagerTestAccess::awaitEdit(ui, grid, renderer);
+            if (mode == "release") {
+                check(!UIManagerTestAccess::pasteActive(ui), "Release during selection capture left paste stuck.");
+            } else {
+                check(UIManagerTestAccess::pasteActive(ui) && grid.GetSnapshot() == before,
+                      "Advanced transform committed on a release during capture.");
+                UIManagerTestAccess::endPaste(ui);
+            }
+        } else {
+            check(ui.GetUndoStack().Size() == 0 && !UIManagerTestAccess::pasteActive(ui) &&
+                  UIManagerTestAccess::clipboard(ui) == originalBuffer,
+                  "Discarded, stale or failed capture/paste changed history or lost the old clipboard.");
+        }
+    }
+    for (const std::string_view mode : {"noop", "nodata", "footprint-failure"}) {
+        SphericalGrid grid({1000, 0.0, 42});
+        select(grid);
+        const auto count = grid.GetElevationLayer().GetValueCount();
+        grid.SetElevations(std::vector<float>(count, 0));
+        renderer.UploadGrid(*grid.GetSnapshot());
+        UIManager ui(grid.GetSnapshot()->GetOptions(), maps);
+        UIManagerTestAccess::startClipboard(ui, grid, 0);
+        UIManagerTestAccess::awaitEdit(ui, grid, renderer);
+        if (mode == "nodata") grid.GetElevationLayer().SetValidity(std::vector<std::uint8_t>(count, 0));
+        UIManagerTestAccess::beginPaste(ui);
+        if (mode == "footprint-failure") {
+            UIManagerTestAccess::pasteSettings(ui, 1e-12, 0, {0, 1, 0}, false, false);
+        }
+        UIManagerTestAccess::placePaste(ui, grid, {0, -1, 0});
+        UIManagerTestAccess::awaitEdit(ui, grid, renderer);
+        check(ui.GetUndoStack().Size() == (mode == "nodata" ? 1 : 0) &&
+              std::ranges::all_of(grid.GetElevationLayer().GetValues(), [](float v) { return v == 0; }) &&
+              !UIManagerTestAccess::pasteActive(ui),
+              "Zero/no-op/failed-footprint paste changed history or terrain semantics.");
+        if (mode == "nodata") {
+            check(grid.GetElevationLayer().HasAnyData() && UIManagerTestAccess::history(ui).Undo() &&
+                  !grid.GetElevationLayer().HasAnyData() && UIManagerTestAccess::history(ui).Redo() &&
+                  grid.GetElevationLayer().HasAnyData(), "Zero paste did not commit/undo/redo created validity.");
+        } else if (mode == "footprint-failure") {
+            check(!UIManagerTestAccess::editError(ui).empty(), "Empty paste footprint failed silently.");
+        }
+    }
+    for (int operation = 0; operation < 3; ++operation) {
+        SphericalGrid grid({1000, 0.0, 42});
+        select(grid);
+        const auto before = grid.GetSnapshot();
+        {
+            UIManager ui(grid.GetSnapshot()->GetOptions(), maps);
+            if (operation == 0) {
+                UIManagerTestAccess::startClipboard(ui, grid, 1);
+            } else {
+                UIManagerTestAccess::startClipboard(ui, grid, 0);
+                UIManagerTestAccess::awaitEdit(ui, grid, renderer);
+                if (operation == 1) {
+                    UIManagerTestAccess::beginPaste(ui);
+                    UIManagerTestAccess::placePaste(ui, grid);
+                } else {
+                    UIManagerTestAccess::beginTransform(ui, grid, false);
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (UIManagerTestAccess::editBusy(ui)) {
+                        check(std::chrono::steady_clock::now() < deadline, "Shutdown fixture capture did not complete.");
+                        UIManagerTestAccess::pollEdit(ui, grid, renderer);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    UIManagerTestAccess::updateEditTexture(ui);
+                }
+            }
+        }
+        check(grid.GetSnapshot() == before, "Shutdown committed pending clipboard work.");
+    }
+}
+
+void testBackgroundStamps() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    const ImGuiSession imgui;
+    const TemporaryDirectory temporary;
+    const auto imagePath = temporary.path / "alpha.tga";
+    {
+        std::ofstream output(imagePath, std::ios::binary);
+        const std::array<unsigned char, 18> header{
+            0,0,2,0,0,0,0,0,0,0,0,0,2,0,2,0,32,0x28};
+        const std::array<unsigned char, 16> pixels{
+            255,255,255,128, 128,128,128,255, 0,0,0,64, 64,64,64,192};
+        output.write(reinterpret_cast<const char*>(header.data()), header.size());
+        output.write(reinterpret_cast<const char*>(pixels.data()), pixels.size());
+        check(static_cast<bool>(output), "Cannot create stamp worker fixture.");
+    }
+    const auto image = StampRaster::Load(imagePath);
+    const auto maps = std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps";
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    struct Release {
+        std::promise<void>* promise;
+        ~Release() { if (promise) promise->set_value(); }
+    };
+    for (const std::string_view mode : {"apply", "discard", "noop", "failure", "mesh", "revision",
+                                       "document", "target", "deactivate", "closed-failure", "nodata",
+                                       "zero-nodata"}) {
+        SphericalGrid grid({1000, 0.0, 42});
+        grid.AddElevationLayer("Stamp target", "default.map", "grayscale.map");
+        const auto count = grid.GetSnapshot()->GetVertices().size();
+        const std::vector<float> original(count, 50.0F);
+        grid.SetElevations(original);
+        const bool noData = mode == "nodata" || mode == "zero-nodata";
+        const std::vector<std::uint8_t> originalValidity(count, noData ? 0 : 1);
+        grid.GetElevationLayer().SetValidity(originalValidity);
+        grid.SetSelectionWeights(std::vector<float>(count, 0.5F), mode != "noop");
+        renderer.UploadGrid(*grid.GetSnapshot());
+        UIManager ui(grid.GetSnapshot()->GetOptions(), maps);
+        CameraController camera;
+        ui.SetCameraController(&camera);
+        UIManagerTestAccess::setStamp(ui, image);
+        auto& settings = UIManagerTestAccess::stamp(ui);
+        settings.kilometresPerPixel = 3000;
+        settings.mask = StampMask::Alpha;
+        settings.rangeBetween = -100;
+        settings.rangeAnd = 200;
+        if (mode == "noop") settings.rangeBetween = settings.rangeAnd = 50;
+        if (mode == "zero-nodata") settings.rangeBetween = settings.rangeAnd = 0;
+        const auto before = grid.GetSnapshot();
+        auto expected = original;
+        auto expectedValidity = originalValidity;
+        const RasterStamp reference(image, nullptr, settings, {0, -1, 0}, before->GetOptions().planetRadius);
+        for (const auto i : reference.Apply(*before, expected, originalValidity)) expectedValidity[i] = 1;
+        if (mode == "failure" || mode == "closed-failure") settings.kilometresPerPixel = -1;
+        UIManagerTestAccess::startStamp(ui, grid);
+        std::promise<void> entered, released;
+        UIManagerTestAccess::holdStamp(ui, released.get_future().share(), entered);
+        Release release{&released};
+        check(entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+              "Held stamp preparation did not start.");
+        if (mode == "closed-failure") UIManagerTestAccess::closeStamp(ui);
+        if (mode == "discard") UIManagerTestAccess::discardStamp(ui);
+        if (mode == "mesh") grid.AdvanceMeshRevision();
+        if (mode == "revision") grid.AdvanceDocumentRevision();
+        if (mode == "target") grid.SetActiveLayer("Elevation");
+        if (mode == "deactivate") grid.DeactivateActiveLayer();
+        if (mode == "document") {
+            SphericalGrid replacement(before->GetOptions());
+            ProjectFile::Install(grid, replacement);
+            renderer.UploadGrid(*grid.GetSnapshot());
+        }
+        const auto beforeCompletion = grid.GetSnapshot();
+        const auto revision = grid.GetDocumentRevision();
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 10; ++i) {
+            ImGui::NewFrame();
+            check(!ui.Render(grid, renderer), "Background stamp requested exit.");
+            ImGui::Render();
+        }
+        auto& history = UIManagerTestAccess::history(ui);
+        check(std::chrono::steady_clock::now() - start < std::chrono::seconds(1) &&
+              UIManagerTestAccess::stampBusy(ui) && grid.GetSnapshot() == beforeCompletion &&
+              grid.GetDocumentRevision() == revision && history.Size() == 0 && !ui.TryBeginAutomationEdit(),
+              "Pending stamp blocked frames, mutated model/history or released the automation gate.");
+        const auto zoom = camera.GetZoom();
+        RouteScroll(&ui, camera, 0, 1, false, false, false, false);
+        check(camera.GetZoom() != zoom, "Background stamp blocked navigation.");
+        check(!ui.HandleStampScroll(1, true, false) && !ui.HandleBrushScroll(1, true, false, false),
+              "Pending stamp allowed shortcuts to change its disabled controls.");
+        bool brushRejected = false, filterRejected = false, selectionRejected = false, gpuRejected = false;
+        try { UIManagerTestAccess::startBrush(ui, grid); } catch (const std::logic_error&) { brushRejected = true; }
+        try { UIManagerTestAccess::startFilter(ui, FillFilter{}, grid, renderer); }
+        catch (const std::logic_error&) { filterRejected = true; }
+        try { UIManagerTestAccess::startSelection(ui, grid); }
+        catch (const std::logic_error&) { selectionRejected = true; }
+        try { UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::Invert); }
+        catch (const std::logic_error&) { gpuRejected = true; }
+        check(brushRejected && filterRejected && selectionRejected && gpuRejected,
+              "Stamp preparation did not gate other editors.");
+        settings.rangeAnd = -30000;
+        settings.mask = StampMask::Image;
+        UIManagerTestAccess::setStamp(ui, StampRaster::Load(
+            temporary.path / "images" / "white raster##1.PPM"));
+        if (mode == "closed-failure") UIManagerTestAccess::closeStamp(ui);
+        released.set_value();
+        release.promise = nullptr;
+        UIManagerTestAccess::awaitStamp(ui, grid, renderer);
+        const bool success = mode == "apply" || noData;
+        if (success) {
+            check(history.Size() == 1 && std::ranges::equal(grid.GetElevationLayer().GetValues(), expected) &&
+                  std::ranges::equal(grid.GetElevationLayer().GetValidity(), expectedValidity),
+                  "Stamp worker did not preserve captured image/settings, selection or NoData behavior.");
+            check(history.Undo() && std::ranges::equal(grid.GetElevationLayer().GetValues(), original) &&
+                  std::ranges::equal(grid.GetElevationLayer().GetValidity(), originalValidity) &&
+                  history.Redo() && std::ranges::equal(grid.GetElevationLayer().GetValues(), expected) &&
+                  std::ranges::equal(grid.GetElevationLayer().GetValidity(), expectedValidity),
+                  "Background stamp undo/redo did not restore values and validity.");
+        } else {
+            check(grid.GetSnapshot() == beforeCompletion && history.Size() == 0 &&
+                  grid.GetDocumentRevision() == revision, "Rejected or no-op stamp changed model/history.");
+            if (mode != "discard" && mode != "noop") {
+                check(!UIManagerTestAccess::stampError(ui).empty(), "Stamp worker failure or stale result hid its error.");
+            }
+        }
+        if (mode == "closed-failure") {
+            check(UIManagerTestAccess::gpuError(ui).find("Raster stamp failed") != std::string::npos,
+                  "Closing the stamp panel hid its worker failure.");
+        } else {
+            check(ui.TryBeginAutomationEdit(), "Stamp completion did not release its edit gate.");
+            ui.EndAutomationEdit();
+        }
+    }
+    for (const auto projection : {StampProjection::Orthographic, StampProjection::AzimuthalEquidistant,
+                                  StampProjection::Equirectangular}) {
+        for (const auto operation : {NoiseSettings::Operation::Replace, NoiseSettings::Operation::Add,
+                                     NoiseSettings::Operation::Subtract, NoiseSettings::Operation::Minimum,
+                                     NoiseSettings::Operation::Maximum}) {
+            for (const auto mask : {StampMask::None, StampMask::Alpha, StampMask::Image, StampMask::Falloff}) {
+                SphericalGrid grid({1000, 0.0, 42});
+                const auto count = grid.GetSnapshot()->GetVertices().size();
+                grid.SetElevations(std::vector<float>(count, 75));
+                grid.SetSelectionWeights(std::vector<float>(count, 0.3F));
+                renderer.UploadGrid(*grid.GetSnapshot());
+                UIManager ui(grid.GetSnapshot()->GetOptions(), maps);
+                UIManagerTestAccess::setStamp(ui, image);
+                UIManagerTestAccess::setStampMask(ui, image);
+                auto& settings = UIManagerTestAccess::stamp(ui);
+                settings.projection = projection;
+                settings.operation = operation;
+                settings.mask = mask;
+                settings.kilometresPerPixel = 4000;
+                settings.clockwiseDegrees = 37;
+                settings.rangeBetween = 500;
+                settings.rangeAnd = -100;
+                const auto before = grid.GetSnapshot();
+                const glm::dvec3 centre{0, -1, 0};
+                auto expected = std::vector<float>(count, 75);
+                const RasterStamp reference(image, &image, settings, centre, before->GetOptions().planetRadius);
+                reference.Apply(*before, expected, grid.GetElevationLayer().GetValidity());
+                UIManagerTestAccess::startStamp(ui, grid, centre);
+                settings.kilometresPerPixel = 1;
+                UIManagerTestAccess::awaitStamp(ui, grid, renderer);
+                check(std::ranges::equal(grid.GetElevationLayer().GetValues(), expected) &&
+                      UIManagerTestAccess::stampError(ui).empty(),
+                      "Worker stamp changed projection, mask, blend, rotation, range or selection semantics.");
+            }
+        }
+    }
+    {
+        SphericalGrid grid({1000, 0.0, 42});
+        UIManager ui(grid.GetSnapshot()->GetOptions(), maps);
+        UIManagerTestAccess::setStamp(ui, image);
+        UIManagerTestAccess::loadStamp(ui, false, imagePath);
+        std::promise<void> entered, released;
+        UIManagerTestAccess::holdStampAsset(ui, true, released.get_future().share(), entered);
+        Release release{&released};
+        check(entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+              "Stamp asset worker did not start.");
+        for (int i = 0; i < 5; ++i) {
+            ImGui::NewFrame();
+            ui.Render(grid, renderer);
+            ImGui::Render();
+        }
+        check(UIManagerTestAccess::stampAssetsBusy(ui), "Stamp image load blocked rendering.");
+        released.set_value();
+        release.promise = nullptr;
+        UIManagerTestAccess::awaitStampAssets(ui);
+        check(UIManagerTestAccess::stampLoaded(ui) && UIManagerTestAccess::stampTexture(ui) != 0 &&
+              UIManagerTestAccess::stampError(ui).empty(), "Worker stamp load/preview did not publish.");
+        auto& settings = UIManagerTestAccess::stamp(ui);
+        settings.mask = StampMask::Alpha;
+        UIManagerTestAccess::updateStampTexture(ui, true);
+        std::promise<void> textureEntered, textureReleased;
+        UIManagerTestAccess::holdStampAsset(ui, false, textureReleased.get_future().share(), textureEntered);
+        Release textureRelease{&textureReleased};
+        check(textureEntered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+              "Stamp texture preparation did not start.");
+        settings.mask = StampMask::Image;
+        UIManagerTestAccess::setStampMask(ui, image);
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 5; ++i) {
+            ImGui::NewFrame();
+            ui.Render(grid, renderer);
+            ImGui::Render();
+        }
+        check(std::chrono::steady_clock::now() - start < std::chrono::seconds(1) &&
+              UIManagerTestAccess::stampAssetsBusy(ui) && UIManagerTestAccess::stampTexture(ui) == 0,
+              "Pending preview pixels blocked frames or published a superseded texture.");
+        textureReleased.set_value();
+        textureRelease.promise = nullptr;
+        UIManagerTestAccess::awaitStampAssets(ui);
+        std::array<unsigned char, 16> pixels;
+        glGetTextureImage(UIManagerTestAccess::stampTexture(ui), 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                          pixels.size(), pixels.data());
+        const RasterStamp reference(image, &image, settings, {0, -1, 0}, 6371);
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 2; ++x) {
+                const double u = (x + 0.5) / 2, v = (y + 0.5) / 2;
+                const auto offset = static_cast<std::size_t>(y * 2 + x) * 4;
+                check(pixels[offset] == std::lround(255 * reference.Value(u, v)) &&
+                      pixels[offset + 1] == pixels[offset] && pixels[offset + 2] == pixels[offset] &&
+                      pixels[offset + 3] == std::lround(200 * reference.Weight(u, v)),
+                      "Worker preview pixels differed from the current stamp or published superseded mask settings.");
+            }
+        }
+        UIManagerTestAccess::loadStamp(ui, false, temporary.path / "missing.png");
+        UIManagerTestAccess::awaitStampAssets(ui);
+        check(!UIManagerTestAccess::stampLoaded(ui) && UIManagerTestAccess::stampTexture(ui) == 0 &&
+              !UIManagerTestAccess::stampError(ui).empty(), "Image load failure hid its error or retained an invalid preview.");
+        UIManagerTestAccess::loadStamp(ui, false, imagePath);
+        UIManagerTestAccess::awaitStampAssets(ui);
+        check(UIManagerTestAccess::stampLoaded(ui) && UIManagerTestAccess::stampTexture(ui) != 0 &&
+              UIManagerTestAccess::stampError(ui).empty(), "Stamp asset worker did not recover from a failed load.");
+        UIManagerTestAccess::loadStamp(ui, true, temporary.path / "missing-mask.png", true);
+        UIManagerTestAccess::awaitStampAssets(ui);
+        check(UIManagerTestAccess::stampBrowserError(ui) && !UIManagerTestAccess::stampError(ui).empty(),
+              "Failed browser stamp load did not reopen its error dialog.");
+        ImGui::NewFrame();
+        ui.Render(grid, renderer);
+        check(ImGui::IsPopupOpen("Open Raster") &&
+              UIManagerTestAccess::rasterSelection(ui) == temporary.path / "missing-mask.png" &&
+              !UIManagerTestAccess::rasterError(ui).empty(),
+              "Stamp load error did not preserve the raster browser selection and visible error.");
+        ImGui::Render();
+    }
+    {
+        SphericalGrid grid({1000, 0.0, 42});
+        const auto before = grid.GetSnapshot();
+        {
+            UIManager ui(grid.GetSnapshot()->GetOptions(), maps);
+            UIManagerTestAccess::setStamp(ui, image);
+            UIManagerTestAccess::startStamp(ui, grid);
+            UIManagerTestAccess::loadStamp(ui, false, imagePath);
+            UIManagerTestAccess::updateStampTexture(ui, true);
+        }
+        check(grid.GetSnapshot() == before, "Shutdown published a pending stamp.");
+    }
+}
+
+void testBackgroundSelection() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    const ImGuiSession imgui;
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    const auto maps = std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps";
+    renderer.SetColorMap(ColorMap::Load(maps / "default.map"));
+    renderer.SetSelectionColorMap(ColorMap::Load(maps / "grayscale.map"));
+    renderer.SetGraticuleEnabled(false);
+    const auto selectionFrame = [&] {
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        renderer.Draw(200, 200);
+        std::vector<unsigned char> pixels(200 * 200 * 3);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, 200, 200, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        return pixels;
+    };
+    for (const std::string_view mode : {"replace", "additive", "inactive", "noop", "discard", "failure", "drain",
+                                       "mesh", "revision", "document", "target", "no-layer", "polygon",
+                                       "polygon-additive", "polygon-additive-noop", "clear", "clear-zero"}) {
+        SphericalGrid grid({1000, 0.0, 42});
+        grid.AddElevationLayer("Other", "default.map", "grayscale.map");
+        grid.SetActiveLayer("Elevation");
+        const auto count = grid.GetSnapshot()->GetVertices().size();
+        const bool active = mode != "inactive";
+        const std::vector<float> original(count, mode == "noop" || mode == "polygon-additive-noop" ? 1.0F :
+                                               mode == "clear-zero" || !active ? 0.0F : 0.25F);
+        grid.SetSelectionWeights(original, active);
+        if (mode == "no-layer") grid.DeactivateActiveLayer();
+        renderer.UploadGrid(*grid.GetSnapshot());
+        auto originalFrame = selectionFrame();
+        UIManager ui(grid.GetSnapshot()->GetOptions(),
+                     std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+        CameraController camera;
+        ui.SetCameraController(&camera);
+        auto& history = UIManagerTestAccess::history(ui);
+        const auto before = grid.GetSnapshot();
+        const bool additive = mode == "additive" || mode == "noop" || mode.starts_with("polygon-additive");
+        const std::vector<glm::dvec3> polygon = mode.starts_with("polygon")
+            ? std::vector<glm::dvec3>{{-0.3, -1, -0.3}, {0.3, -1, -0.3}, {0, -1, 0.3}}
+            : std::vector<glm::dvec3>{};
+        const bool clearing = mode.starts_with("clear");
+        UIManagerTestAccess::startSelection(ui, grid, additive, polygon, clearing);
+        if (polygon.empty() && !clearing) {
+            ImGui::GetIO().AddMousePosEvent(-10, -10);
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 10; ++i) {
+                ImGui::NewFrame();
+                check(!ui.Render(grid, renderer), "Background selection requested exit.");
+                ImGui::Render();
+            }
+            check(std::chrono::steady_clock::now() - start < std::chrono::seconds(1) &&
+                  UIManagerTestAccess::selectionBusy(ui) && !UIManagerTestAccess::selectionFinishing(ui),
+                  "Selection worker blocked frames or finished before release.");
+            const auto zoom = camera.GetZoom();
+            RouteScroll(&ui, camera, 0, 1, false, false, false, false);
+            check(camera.GetZoom() != zoom, "Selection worker blocked navigation.");
+        }
+        check(grid.GetSnapshot() == before && history.Size() == 0 && !ui.TryBeginAutomationEdit(),
+              "Unfinished selection changed the model/history or released the automation gate.");
+        bool rejectedBrush = false, rejectedFilter = false, rejectedGpu = false;
+        try { UIManagerTestAccess::startBrush(ui, grid); } catch (const std::logic_error&) { rejectedBrush = true; }
+        try { UIManagerTestAccess::startFilter(ui, FillFilter{}, grid, renderer); }
+        catch (const std::logic_error&) { rejectedFilter = true; }
+        try { UIManagerTestAccess::gpuSelection(ui, grid, SelectionComputeOperation::Invert); }
+        catch (const std::logic_error&) { rejectedGpu = true; }
+        check(rejectedBrush && rejectedFilter && rejectedGpu, "Selection worker did not gate other editors.");
+        auto expected = additive && active ? original : std::vector<float>(count, 0);
+        if (!polygon.empty()) {
+            expected = SelectSphericalPolygon(*before, polygon);
+            if (additive) {
+                for (std::size_t i = 0; i < count; ++i) expected[i] = std::max(expected[i], original[i]);
+            }
+        } else if (!clearing) {
+            RadiusSelectionTool tool;
+            SelectionSettings settings;
+            settings.radius = 3500;
+            settings.falloffPercent = 80;
+            for (const glm::dvec3 center : {glm::dvec3{0, -1, 0}, glm::dvec3{0.3, -1, 0.2},
+                                            glm::dvec3{-0.2, -1, -0.1}}) {
+                UIManagerTestAccess::queueSelection(ui, center, settings);
+                tool.Apply(*before, center, expected, settings);
+                settings.radius *= 0.7;
+                settings.falloffPercent *= 0.5;
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (mode != "drain" && UIManagerTestAccess::selectionPreview(ui) != expected) {
+                check(std::chrono::steady_clock::now() < deadline, "Selection previews lost worker output.");
+                UIManagerTestAccess::pollSelection(ui, grid, renderer);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            check(grid.GetSnapshot() == before && history.Size() == 0,
+                  "Selection preview changed stored selection or history.");
+            if (mode == "failure") {
+                settings.radius = -1;
+                UIManagerTestAccess::queueSelection(ui, {0, -1, 0}, settings);
+            }
+        }
+        if (mode == "mesh") grid.AdvanceMeshRevision();
+        if (mode == "revision") grid.AdvanceDocumentRevision();
+        if (mode == "document") {
+            SphericalGrid replacement(before->GetOptions());
+            ProjectFile::Install(grid, replacement);
+            renderer.UploadGrid(*grid.GetSnapshot());
+            originalFrame = selectionFrame();
+        }
+        if (mode == "target") grid.SetActiveLayer("Other");
+        const auto beforeCompletion = grid.GetSnapshot();
+        UIManagerTestAccess::finishSelection(ui, mode == "discard");
+        UIManagerTestAccess::awaitSelection(ui, grid, renderer);
+        const bool stale = mode == "mesh" || mode == "revision" || mode == "document" || mode == "target";
+        if (mode == "discard" || mode == "failure" || mode == "noop" || stale) {
+            check(grid.GetSnapshot() == beforeCompletion && history.Size() == 0,
+                  "Discarded, failed, stale or no-op selection changed model/history.");
+            check(selectionFrame() == originalFrame, "Rejected or no-op selection did not restore its render preview.");
+            if (mode == "failure" || stale) {
+                check(!UIManagerTestAccess::selectionError(ui).empty(), "Rejected selection hid its error.");
+            }
+        } else {
+            const auto matches = [&](const std::vector<float>& values, bool selected) {
+                if (grid.GetSnapshot()->HasSelection() != selected) return false;
+                const auto& vertices = grid.GetSnapshot()->GetVertices();
+                for (std::size_t i = 0; i < count; ++i) if (vertices[i].selectionWeight != values[i]) return false;
+                return true;
+            };
+            check(history.Size() == 1 && matches(expected, !clearing),
+                  "Selection changed results, captured settings, or one-command commit.");
+            check(history.Undo() && matches(original, active) && history.Redo() && matches(expected, !clearing),
+                  "Background selection undo/redo did not restore weights and active state.");
+        }
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        ImGui::NewFrame();
+        ImGui::Render();
+        UIManagerTestAccess::startSelection(ui, grid);
+        UIManagerTestAccess::finishSelection(ui, true);
+        UIManagerTestAccess::awaitSelection(ui, grid, renderer);
+        check(ui.TryBeginAutomationEdit(), "Selection completion did not release the automation gate.");
+        ui.EndAutomationEdit();
+    }
+    {
+        SphericalGrid grid({1000, 0.0, 42});
+        renderer.UploadGrid(*grid.GetSnapshot());
+        UIManager ui(grid.GetSnapshot()->GetOptions());
+        UIManagerTestAccess::checkSelectionQueue(ui);
+    }
+    {
+        SphericalGrid grid({1000, 0.0, 42});
+        renderer.UploadGrid(*grid.GetSnapshot());
+        const auto before = grid.GetSnapshot();
+        {
+            UIManager ui(grid.GetSnapshot()->GetOptions());
+            UIManagerTestAccess::startSelection(ui, grid);
+            SelectionSettings settings;
+            settings.radius = 20000;
+            for (int i = 0; i < 64; ++i) UIManagerTestAccess::queueSelection(ui, {0, -1, 0}, settings);
+        }
+        check(grid.GetSnapshot() == before, "Selection shutdown committed pending input.");
+    }
+}
+
+void testBackgroundBrushes() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    const ImGuiSession imgui;
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    struct Barrier {
+        std::promise<void> entered, release;
+        std::shared_future<void> released = release.get_future().share();
+        std::vector<double> elapsed;
+    };
+    class HeldBrush final : public BrushTool {
+    public:
+        std::shared_ptr<Barrier> barrier;
+        std::thread::id owner;
+        bool continuous = true, fail = false, invalid = false;
+        float value = 1;
+        std::unique_ptr<BrushTool> Clone() const override { return std::make_unique<HeldBrush>(*this); }
+        std::string_view GetName() const override { return "Held brush"; }
+        bool IsContinuous() const override { return continuous; }
+        std::vector<std::size_t> Apply(const SphericalGridSnapshot&, glm::dvec3,
+                                      std::vector<float>& values, const BrushSettings&,
+                                      double elapsed) const override {
+            check(std::this_thread::get_id() != owner, "Dab ran on the UI thread.");
+            if (barrier->elapsed.empty()) {
+                barrier->entered.set_value();
+                barrier->released.wait();
+            }
+            barrier->elapsed.push_back(elapsed);
+            if (fail) throw std::runtime_error("Expected dab failure.");
+            if (invalid) return {values.size()};
+            values[0] = values[0] * 2 + value * static_cast<float>(elapsed);
+            return {0};
+        }
+    };
+    struct Release {
+        std::shared_ptr<Barrier> barrier;
+        ~Release() { if (barrier) barrier->release.set_value(); }
+    };
+    for (const auto* outcome : {"continuous", "noncontinuous", "noop", "discard", "stale", "failure",
+                                "invalid", "overload"}) {
+        SphericalGrid grid({1000, 0.0, 42});
+        renderer.UploadGrid(*grid.GetSnapshot());
+        UIManager ui(grid.GetSnapshot()->GetOptions(),
+                     std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+        CameraController camera;
+        ui.SetCameraController(&camera);
+        auto& history = UIManagerTestAccess::history(ui);
+        const auto before = grid.GetSnapshot();
+        HeldBrush tool;
+        tool.barrier = std::make_shared<Barrier>();
+        tool.owner = std::this_thread::get_id();
+        tool.continuous = std::string_view(outcome) != "noncontinuous" &&
+                          std::string_view(outcome) != "overload";
+        const auto barrier = tool.barrier;
+        UIManagerTestAccess::startBrush(ui, grid);
+        Release release{barrier};
+        UIManagerTestAccess::queueDab(ui, tool, {}, 0.1);
+        check(barrier->entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+              "Dab worker did not start.");
+        if (std::string_view(outcome) == "overload") {
+            for (std::size_t i = 0; i <= UIManagerTestAccess::brushQueueLimit(); ++i) {
+                UIManagerTestAccess::queueDab(ui, tool, {}, 0.1);
+            }
+            check(UIManagerTestAccess::brushFinishing(ui) &&
+                  UIManagerTestAccess::brushError(ui).find("pending-dab limit") != std::string::npos,
+                  "Overloaded stroke did not finish with a visible warning.");
+        } else {
+            tool.value = std::string_view(outcome) == "noop" ? -1 : 2;
+            tool.fail = std::string_view(outcome) == "failure";
+            tool.invalid = std::string_view(outcome) == "invalid";
+            UIManagerTestAccess::queueDab(ui, tool, {}, 0.2);
+            tool.value = 3;
+            tool.fail = tool.invalid = false;
+            if (std::string_view(outcome) != "noop") UIManagerTestAccess::queueDab(ui, tool, {}, 0.3);
+        }
+        tool.value = 99;
+        UIManagerTestAccess::finishBrush(ui, std::string_view(outcome) == "discard");
+        if (std::string_view(outcome) == "stale") grid.AdvanceMeshRevision();
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 10; ++i) {
+            ImGui::NewFrame();
+            check(!ui.Render(grid, renderer), "Background brush requested exit.");
+            ImGui::Render();
+        }
+        check(std::chrono::steady_clock::now() - start < std::chrono::seconds(1),
+              "UI frames waited for a dab worker.");
+        check(grid.GetSnapshot() == before && history.Size() == 0 &&
+              !ui.TryBeginAutomationEdit() && UIManagerTestAccess::brushBusy(ui),
+              "Unfinished stroke mutated the model/history or released the edit gate.");
+        const auto zoom = camera.GetZoom();
+        RouteScroll(&ui, camera, 0, 1, false, false, false, false);
+        check(camera.GetZoom() != zoom, "Background stroke blocked navigation.");
+        barrier->release.set_value();
+        release.barrier.reset();
+        UIManagerTestAccess::awaitBrush(ui, grid, renderer);
+        const std::string_view mode(outcome);
+        if (mode == "discard" || mode == "stale" || mode == "invalid" || mode == "noop") {
+            check(grid.GetSnapshot() == before && history.Size() == 0,
+                  "Discarded or invalid stroke changed the model/history.");
+            if (mode == "stale" || mode == "invalid") check(!UIManagerTestAccess::brushError(ui).empty(),
+                                         "Rejected stroke did not surface an error.");
+        } else {
+            const auto expected = mode == "overload" ? 0.1F : mode == "noncontinuous" ? 0.9F :
+                                  mode == "failure" ? 1.1F : 2.1F;
+            check(std::abs(grid.GetElevationLayer().GetValues()[0] - expected) < 0.0001F &&
+                  history.Size() == 1, "Dab ordering/settings/elapsed time or stroke history was lost.");
+            if (mode == "overload") {
+                check(barrier->elapsed.size() == UIManagerTestAccess::brushQueueLimit() + 1 &&
+                      !UIManagerTestAccess::brushError(ui).empty(),
+                      "Queue overflow dropped accepted dabs or lost its warning.");
+            } else {
+                check(barrier->elapsed == std::vector<double>{0.1, 0.2, 0.3},
+                      "Dab elapsed times were not preserved.");
+                if (mode == "failure") {
+                    check(UIManagerTestAccess::brushError(ui).find("Expected dab failure") != std::string::npos,
+                          "A later successful dab hid an unobserved worker failure.");
+                }
+            }
+            check(history.Undo() && grid.GetElevationLayer().GetValues()[0] == 0 &&
+                  history.Redo() && std::abs(grid.GetElevationLayer().GetValues()[0] - expected) < 0.0001F,
+                  "Background stroke undo/redo failed.");
+        }
+        UIManagerTestAccess::startBrush(ui, grid);
+        UIManagerTestAccess::finishBrush(ui);
+        UIManagerTestAccess::awaitBrush(ui, grid, renderer);
+        check(!UIManagerTestAccess::brushBusy(ui), "Stroke worker did not recover.");
+    }
+    {
+        SphericalGrid grid({1000, 0.0, 42});
+        grid.AddElevationLayer("Other", "default.map", "grayscale.map");
+        grid.SetActiveLayer("Elevation");
+        renderer.UploadGrid(*grid.GetSnapshot());
+        UIManager ui(grid.GetSnapshot()->GetOptions(),
+                     std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+        UIManagerTestAccess::syncLayers(ui, grid, renderer);
+        HeldBrush tool;
+        tool.barrier = std::make_shared<Barrier>();
+        tool.owner = std::this_thread::get_id();
+        UIManagerTestAccess::startBrush(ui, grid);
+        Release release{tool.barrier};
+        UIManagerTestAccess::queueDab(ui, tool, {}, 1);
+        check(tool.barrier->entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+              "Preview worker did not start.");
+        tool.barrier->release.set_value();
+        release.barrier.reset();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (UIManagerTestAccess::brushPreview(ui) == 0) {
+            check(std::chrono::steady_clock::now() < deadline, "Worker preview was not published.");
+            UIManagerTestAccess::pollBrush(ui, grid, renderer);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(grid.GetElevationLayer().GetValues()[0] == 0, "Preview modified the stored layer.");
+        grid.SetActiveLayer("Other");
+        UIManagerTestAccess::pollBrush(ui, grid, renderer);
+        UIManagerTestAccess::awaitBrush(ui, grid, renderer);
+        for (const auto& layer : grid.GetLayers()) {
+            check(layer->GetValues()[0] == 0, "Stale preview committed to the old or new target.");
+        }
+        renderer.Draw(640, 480);
+        check(glGetError() == GL_NO_ERROR && UIManagerTestAccess::history(ui).Size() == 0 &&
+              !UIManagerTestAccess::brushError(ui).empty(), "Stale preview cleanup failed.");
+    }
+    {
+        SphericalGrid grid({1000, 0.0, 42});
+        renderer.UploadGrid(*grid.GetSnapshot());
+        auto ui = std::make_unique<UIManager>(grid.GetSnapshot()->GetOptions());
+        HeldBrush tool;
+        tool.barrier = std::make_shared<Barrier>();
+        tool.owner = std::this_thread::get_id();
+        UIManagerTestAccess::startBrush(*ui, grid);
+        Release release{tool.barrier};
+        UIManagerTestAccess::queueDab(*ui, tool, {}, 1);
+        check(tool.barrier->entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+              "Shutdown worker did not start.");
+        std::jthread unblock([barrier = tool.barrier] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            barrier->release.set_value();
+        });
+        release.barrier.reset();
+        ui.reset();
+        check(tool.barrier->elapsed == std::vector<double>{1} && grid.GetElevationLayer().GetValues()[0] == 0,
+              "Shutdown did not join/discard the outstanding dab.");
+    }
+}
+
+void testBackgroundFilters() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    const ImGuiSession imgui;
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    SphericalGrid grid({1000, 0.0, 43});
+    renderer.UploadGrid(*grid.GetSnapshot());
+    UIManager ui(grid.GetSnapshot()->GetOptions(),
+                 std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+    CameraController camera;
+    ui.SetCameraController(&camera);
+    auto& history = UIManagerTestAccess::history(ui);
+    struct Barrier {
+        std::promise<void> entered, release;
+        std::shared_future<void> released = release.get_future().share();
+    };
+    class HeldFilter final : public Filter {
+    public:
+        std::shared_ptr<Barrier> barrier;
+        std::thread::id uiThread;
+        bool fail = false;
+        bool invalidSize = false, invalidValue = false;
+        float value = 42;
+        std::unique_ptr<Filter> Clone() const override { return std::make_unique<HeldFilter>(*this); }
+        std::string_view GetName() const override { return "Held test filter"; }
+        std::vector<float> Apply(const SphericalGridSnapshot&, std::span<const float> input,
+                                std::span<const std::uint8_t>) const override {
+            check(std::this_thread::get_id() != uiThread, "Filter calculated on the UI thread.");
+            barrier->entered.set_value();
+            barrier->released.wait();
+            if (fail) throw std::runtime_error("Expected filter failure.");
+            if (invalidSize) return {};
+            if (invalidValue) return std::vector<float>(input.size(), std::numeric_limits<float>::quiet_NaN());
+            return std::vector<float>(input.size(), value);
+        }
+    };
+    // Always release the worker before UIManager's joining destructor, even on assertion failure.
+    struct Release {
+        std::shared_ptr<Barrier> barrier;
+        ~Release() { if (barrier) barrier->release.set_value(); }
+    };
+    for (const auto* outcome : {"commit", "cancel", "stale", "failure", "invalid size", "invalid value"}) {
+        auto barrier = std::make_shared<Barrier>();
+        HeldFilter filter;
+        filter.barrier = barrier;
+        filter.uiThread = std::this_thread::get_id();
+        filter.fail = std::string_view(outcome) == "failure";
+        filter.invalidSize = std::string_view(outcome) == "invalid size";
+        filter.invalidValue = std::string_view(outcome) == "invalid value";
+        const auto before = grid.GetSnapshot();
+        const auto historySize = history.Size();
+        UIManagerTestAccess::startFilter(ui, filter, grid, renderer);
+        Release release{barrier};
+        if (barrier->entered.get_future().wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            UIManagerTestAccess::awaitFilter(ui, grid, renderer);
+            throw std::runtime_error(std::string("Filter worker did not start (") + outcome + "): " +
+                                     UIManagerTestAccess::filterError(ui));
+        }
+        filter.value = 99;
+        check(UIManagerTestAccess::filterBusy(ui) && grid.GetSnapshot() == before &&
+              history.Size() == historySize && !ui.TryBeginAutomationEdit(),
+              "Unfinished filter changed the model or admitted automation.");
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 10; ++i) {
+            ImGui::NewFrame();
+            check(!ui.Render(grid, renderer), "Background filter requested exit.");
+            ImGui::Render();
+        }
+        check(std::chrono::steady_clock::now() - start < std::chrono::seconds(1),
+              "UI frames waited for a filter worker.");
+        const auto zoom = camera.GetZoom();
+        RouteScroll(&ui, camera, 0, 1, false, false, false, false);
+        check(camera.GetZoom() != zoom, "Filter blocked camera navigation.");
+        if (std::string_view(outcome) == "cancel") UIManagerTestAccess::discardFilter(ui);
+        check(UIManagerTestAccess::filterBusy(ui), "Cancellation released the gate before calculation stopped.");
+        if (std::string_view(outcome) == "stale") grid.AdvanceMeshRevision();
+        barrier->release.set_value();
+        release.barrier.reset();
+        UIManagerTestAccess::awaitFilter(ui, grid, renderer);
+        if (std::string_view(outcome) == "commit") {
+            check(grid.GetElevationLayer().GetValues()[0] == 42 && history.Size() == historySize + 1,
+                  "Worker did not use cloned settings or create exactly one edit.");
+            check(history.Undo() && grid.GetElevationLayer().GetValues()[0] == 0 &&
+                  history.Redo() && grid.GetElevationLayer().GetValues()[0] == 42,
+                  "Background filter undo/redo failed.");
+        } else {
+            check(history.Size() == historySize && grid.GetElevationLayer().GetValues()[0] == 42,
+                  "Discarded/failed/stale worker changed data or history.");
+            if (std::string_view(outcome) == "failure") {
+                check(UIManagerTestAccess::filterError(ui).find("Expected filter failure") != std::string::npos,
+                      "Background filter error was not surfaced.");
+            } else if (filter.invalidSize || filter.invalidValue) {
+                check(UIManagerTestAccess::filterError(ui).find(
+                          filter.invalidSize ? "invalid result size" : "invalid elevation") != std::string::npos,
+                      "Invalid worker output was not rejected explicitly.");
+            }
+        }
+    }
+    UIManagerTestAccess::setBackend(ui, ComputeBackendPreference::Gpu);
+    auto* context = glfwGetCurrentContext();
+    FillFilter fill;
+    fill.SetSettings({FillOperation::Replace, 75});
+    UIManagerTestAccess::applyFilter(ui, fill, grid, renderer);
+    check(glfwGetCurrentContext() == context && grid.GetElevationLayer().GetValues()[0] == 75,
+          "GPU filter changed the UI context binding or produced incorrect output.");
+    UIManagerTestAccess::syncLayers(ui, grid, renderer);
+    renderer.Draw(640, 480);
+    check(glGetError() == GL_NO_ERROR, "Worker context damaged UI rendering state.");
+}
+
+void testAutomationUiGate() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    const ImGuiSession imgui;
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    SphericalGrid grid({1000, 0.0, 43});
+    renderer.UploadGrid(*grid.GetSnapshot());
+    UIManager ui(grid.GetSnapshot()->GetOptions(),
+                 std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+    CameraController camera;
+    ui.SetCameraController(&camera);
+    auto& history = UIManagerTestAccess::history(ui);
+    class TestCommand final : public UndoableCommand {
+    public:
+        explicit TestCommand(int& value) : value_(value) {}
+        void redo() override { value_ = 1; }
+        void undo() override { value_ = 0; }
+    private:
+        int& value_;
+    };
+    int value = 0;
+    history.Execute(std::make_unique<TestCommand>(value));
+    auto& io = ImGui::GetIO();
+    auto frame = [&] {
+        ImGui::NewFrame();
+        check(!ui.Render(grid, renderer), "UI requested exit during gate test.");
+        ImGui::Render();
+    };
+    frame();
+    UIManagerTestAccess::setPendingFill(ui, true);
+    check(!ui.TryBeginAutomationEdit(), "Gate admitted a pending filter dialog.");
+    UIManagerTestAccess::setPendingFill(ui, false);
+    UIManagerTestAccess::setPendingLayer(ui, true);
+    check(!ui.TryBeginAutomationEdit(), "Gate admitted a pending layer dialog.");
+    UIManagerTestAccess::setPendingLayer(ui, false);
+    UIManagerTestAccess::setNameEdit(ui, &grid.GetElevationLayer());
+    check(!ui.TryBeginAutomationEdit(), "Gate admitted an unfinished layer name edit.");
+    UIManagerTestAccess::setNameEdit(ui, nullptr);
+    UIManagerTestAccess::setStroke(ui, true);
+    check(!ui.TryBeginAutomationEdit(), "Gate admitted an active brush stroke.");
+    UIManagerTestAccess::setStroke(ui, false);
+    frame();
+
+    auto* panel = ImGui::FindWindowByName("Layers");
+    check(panel != nullptr, "Layers panel missing.");
+    const auto buttonId = panel->GetID("New layer");
+    ImVec2 button(-1, -1);
+    for (float y = panel->InnerRect.Min.y + 2; y < panel->InnerRect.Max.y && button.x < 0; y += 3) {
+        for (float x = panel->InnerRect.Min.x + 2; x < panel->InnerRect.Max.x; x += 3) {
+            io.AddMousePosEvent(x, y);
+            frame();
+            if (ImGui::GetCurrentContext()->HoveredId == buttonId) {
+                button = ImVec2(x, y);
+                break;
+            }
+        }
+    }
+    check(button.x >= 0, "Could not locate new layer button.");
+    io.AddMousePosEvent(-1, -1);
+    frame();
+    UIManagerTestAccess::setBrushActive(ui, true);
+    check(ui.TryBeginAutomationEdit() && ui.IsAutomationEditActive(),
+          "Gate could not be acquired.");
+    check(!ui.TryBeginAutomationEdit(), "Gate allowed two simultaneous owners.");
+    check(!ui.IsBrushActive() && !ui.HandleBrushScroll(1, true, false, false) &&
+          !ui.HandleStampScroll(1, true, false),
+          "Edit tools intercepted navigation while gated.");
+    const auto zoomBefore = camera.GetZoom();
+    RouteScroll(&ui, camera, 0, 1, false, false, false, false);
+    check(camera.GetZoom() != zoomBefore, "Camera zoom was blocked during an automation edit.");
+    io.AddMousePosEvent(button.x, button.y);
+    frame();
+    const auto disabledColor = ImGui::GetColorU32(ImGuiCol_Button,
+                                                   ImGui::GetStyle().DisabledAlpha);
+    check(std::ranges::any_of(panel->DrawList->VtxBuffer,
+                              [&](const ImDrawVert& vertex) { return vertex.col == disabledColor; }),
+          "Layer controls were not drawn with the disabled style.");
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    frame();
+    check(grid.GetLayers().size() == 1 && ImGui::GetCurrentContext()->OpenPopupStack.empty(),
+          "Disabled layer control opened a dialog or changed layers.");
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    frame();
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    frame();
+    io.AddKeyEvent(ImGuiKey_O, true);
+    frame();
+    io.AddKeyEvent(ImGuiKey_O, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    frame();
+    check(value == 1 && history.CanUndo() && ImGui::GetCurrentContext()->OpenPopupStack.empty(),
+          "A gated history or project shortcut ran.");
+    ui.EndAutomationEdit();
+    check(!ui.IsAutomationEditActive(), "Gate did not release.");
+    check(ui.IsBrushActive(), "Gate did not restore the previously selected editing tool.");
+    UIManagerTestAccess::setBrushActive(ui, false);
+    io.AddMousePosEvent(button.x, button.y);
+    frame();
+    frame();
+    check(ImGui::GetCurrentContext()->HoveredId == buttonId,
+          "Layer control was not re-enabled.");
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    frame();
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    frame();
+    check(value == 0 && history.CanRedo(), "Undo did not resume after gate release.");
+}
+
+void testOperationsService() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    const ImGuiSession imgui;
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    SphericalGrid grid({1000, 0.0, 43});
+    renderer.UploadGrid(*grid.GetSnapshot());
+    UIManager ui(grid.GetSnapshot()->GetOptions(),
+                 std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+    const auto count = grid.GetSnapshot()->GetVertices().size();
+    auto& lower = grid.GetElevationLayer();
+    const auto lowerId = lower.GetIdentity()->value;
+    auto& target = grid.AddElevationLayer("Target", "default.map", "grayscale.map");
+    const auto targetId = target.GetIdentity()->value;
+    grid.SetElevations(std::vector<float>(count, 10.0F));
+    target.SetValidity(std::vector<std::uint8_t>(count, 1));
+    UIManagerTestAccess::syncLayers(ui, grid, renderer);
+    auto& history = UIManagerTestAccess::history(ui);
+    OperationsService service(grid, renderer, history);
+    FillFilter filter;
+    filter.SetSettings({FillOperation::Replace, 100.0F});
+
+    const auto queryRevision = grid.GetDocumentRevision();
+    const auto project = service.DescribeProject();
+    const auto descriptions = service.DescribeLayers();
+    check(project.documentId == grid.GetDocumentId() &&
+              project.activeLayerId == targetId && project.revision == queryRevision &&
+              descriptions.size() == 2 && descriptions[0].id == targetId &&
+              descriptions[0].validityCount == count &&
+              grid.GetDocumentRevision() == queryRevision,
+          "Project/layer queries changed state or returned incorrect descriptions.");
+    const auto expectRejected = [&](auto action) {
+        const auto revision = grid.GetDocumentRevision();
+        const auto snapshot = grid.GetSnapshot();
+        const auto historySize = history.Size();
+        bool rejected = false;
+        try { action(); } catch (const std::exception&) { rejected = true; }
+        check(rejected && grid.GetDocumentRevision() == revision &&
+                  grid.GetSnapshot() == snapshot && history.Size() == historySize,
+              "Invalid operation changed the document or history.");
+    };
+    expectRejected([&] { service.ApplyFillFilter(filter, lowerId); });
+    expectRejected([&] { service.ApplyFillFilter(filter, "foreign"); });
+    expectRejected([&] { service.SelectByValue(2, 1, 0, {}, targetId); });
+    expectRejected([&] {
+        service.SelectByValue(0, 20, 0, [](auto, auto, double, double, double) {
+            return std::vector<float>{1.0F};
+        }, targetId);
+    });
+    expectRejected([&] {
+        service.ApplyFillFilter(filter, targetId, [](const auto&, auto, auto) {
+            return std::vector<float>{1.0F};
+        });
+    });
+    const auto preparationBytes = service.SelectionPreparationBytes(targetId);
+    check(preparationBytes > grid.GetSnapshot()->RetainedBytesUpperBound(),
+          "Preparation estimate did not include the retained snapshot.");
+    automation::MemoryBudget tooSmall(preparationBytes - 1);
+    expectRejected([&] { (void)service.CaptureSelection(tooSmall, targetId); });
+    check(tooSmall.Reserved() == 0, "Failed capture retained preparation budget.");
+    automation::MemoryBudget preparationBudget(preparationBytes);
+    auto selectionInput = service.CaptureSelection(preparationBudget, targetId);
+    check(preparationBudget.Reserved() == preparationBytes,
+          "Capture did not reserve the estimated preparation memory.");
+    expectRejected([&] { (void)service.CaptureSelection(preparationBudget, targetId); });
+    auto selectionFuture = std::async(std::launch::async,
+        [input = std::move(selectionInput)]() mutable {
+            return OperationsService::PrepareSelectionByValue(std::move(input), 0, 20, 0);
+        });
+    auto preparedSelection = selectionFuture.get();
+    check(preparationBudget.Reserved() == preparationBytes,
+          "Preparation did not retain the reservation.");
+    const auto retainedBytes = OperationsService::SelectionHistoryBytes(preparedSelection);
+    check(retainedBytes > count * sizeof(float) * 2,
+          "Prepared selection history did not account for geometry and command storage.");
+    check(service.CommitSelection(std::move(preparedSelection), retainedBytes).changed &&
+              grid.GetSnapshot()->HasSelection() && history.AutomationRetainedBytes() == retainedBytes,
+          "Prepared selection did not commit or account for history.");
+    check(preparationBudget.Reserved() == 0, "Commit did not release preparation memory.");
+    automation::MemoryBudget subsequentBudget(service.SelectionPreparationBytes(targetId));
+    auto rejectedSelection = OperationsService::PrepareSelectionByValue(
+        service.CaptureSelection(subsequentBudget, targetId), 0, 20, 0);
+    expectRejected([&] { service.CommitSelection(std::move(rejectedSelection), retainedBytes); });
+    check(subsequentBudget.Reserved() == 0, "Failed commit retained preparation memory.");
+    automation::MemoryBudget clearBudget(service.SelectionPreparationBytes());
+    auto preparedClear = OperationsService::PrepareClearSelection(
+        service.CaptureSelection(clearBudget));
+    const auto clearBytes = OperationsService::SelectionHistoryBytes(preparedClear);
+    check(service.CommitSelection(std::move(preparedClear), retainedBytes + clearBytes).changed &&
+              !grid.GetSnapshot()->HasSelection(), "Prepared clear did not commit.");
+    check(history.Undo() && grid.GetSnapshot()->HasSelection(), "Prepared clear undo failed.");
+    check(history.Undo() && !grid.GetSnapshot()->HasSelection(),
+          "Prepared selection undo failed.");
+    history.Clear();
+    auto noSelection = OperationsService::PrepareClearSelection(
+        service.CaptureSelection(preparationBudget));
+    check(!service.CommitSelection(std::move(noSelection), 0).changed && history.Size() == 0,
+          "Clearing an inactive selection unexpectedly recorded history.");
+    auto staleSelection = OperationsService::PrepareSelectionByValue(
+        service.CaptureSelection(preparationBudget, targetId), 0, 20, 0);
+    grid.RenameLayer("Target", "Temporary");
+    expectRejected([&] { service.CommitSelection(std::move(staleSelection), retainedBytes); });
+    check(preparationBudget.Reserved() == 0, "Stale result retained preparation memory.");
+    grid.RenameLayer("Temporary", "Target");
+    {
+        auto discarded = service.CaptureSelection(preparationBudget, targetId);
+        check(preparationBudget.Reserved() == discarded.reservation.Bytes() &&
+                  preparationBudget.Reserved() == service.SelectionPreparationBytes(targetId),
+              "Captured input did not retain the preparation budget.");
+    }
+    check(preparationBudget.Reserved() == 0, "Discarded input retained preparation memory.");
+    std::promise<void> workerStarted;
+    std::promise<void> allowFinish;
+    auto barrier = allowFinish.get_future();
+    auto stoppedWorker = std::async(std::launch::async,
+        [input = service.CaptureSelection(preparationBudget, targetId),
+         &workerStarted, &barrier]() mutable {
+            workerStarted.set_value();
+            barrier.wait();
+        });
+    workerStarted.get_future().wait();
+    check(preparationBudget.Reserved() == service.SelectionPreparationBytes(targetId),
+          "Preparation memory was released while the worker still held its input.");
+    allowFinish.set_value();
+    stoppedWorker.get();
+    check(preparationBudget.Reserved() == 0, "Stopped worker retained preparation memory.");
+
+    std::vector<std::uint8_t> terrainValidity(count, 1);
+    std::vector<float> terrainWeights(count, 1.0F);
+    terrainValidity[0] = 0;
+    terrainValidity[1] = 0;
+    terrainWeights[0] = 0.0F;
+    terrainWeights[1] = 0.5F;
+    grid.SetLayerData(target, std::vector<float>(count, 10.0F), terrainValidity);
+    grid.SetSelectionWeights(terrainWeights, true);
+    UIManagerTestAccess::syncLayers(ui, grid, renderer);
+    const auto terrainBytes = service.TerrainPreparationBytes(targetId);
+    automation::MemoryBudget terrainBudget(terrainBytes);
+    automation::MemoryBudget insufficientTerrain(terrainBytes - 1);
+    expectRejected([&] { (void)service.CaptureTerrain(insufficientTerrain, targetId); });
+    expectRejected([&] { (void)service.CaptureTerrain(terrainBudget, lowerId); });
+    check(insufficientTerrain.Reserved() == 0 && terrainBudget.Reserved() == 0,
+          "Rejected terrain capture retained memory.");
+
+    check(service.ApplyFillFilter(filter, targetId).changed, "Baseline terrain fill failed.");
+    const std::vector<float> filterExpected(target.GetValues().begin(), target.GetValues().end());
+    const std::vector<std::uint8_t> filterValidity(target.GetValidity().begin(),
+                                                   target.GetValidity().end());
+    check(history.Undo(), "Baseline terrain fill undo failed.");
+    history.Clear();
+    auto fillFuture = std::async(std::launch::async,
+        [input = service.CaptureTerrain(terrainBudget, targetId), filter]() mutable {
+            return OperationsService::PrepareTerrainFill(std::move(input), filter);
+        });
+    auto terrainFill = fillFuture.get();
+    check(terrainBudget.Reserved() == terrainBytes && terrainFill.changed &&
+              terrainFill.after == filterExpected && terrainFill.afterValidity == filterValidity,
+          "Prepared terrain filter differs from the native path.");
+    const auto terrainHistory = OperationsService::TerrainHistoryBytes(terrainFill);
+    check(service.CommitTerrain(std::move(terrainFill), terrainHistory).changed,
+          "Prepared terrain filter did not report a change.");
+    check(std::ranges::equal(target.GetValues(), filterExpected),
+          "Committed terrain filter values differ.");
+    check(std::ranges::equal(target.GetValidity(), filterValidity),
+          "Committed terrain filter validity differs.");
+    check(history.AutomationRetainedBytes() == terrainHistory,
+          "Committed terrain filter history accounting differs.");
+    check(terrainBudget.Reserved() == 0, "Committed terrain filter retained its reservation.");
+    check(history.Undo() && target.GetValues()[0] == 10.0F &&
+              std::ranges::equal(target.GetValidity(), terrainValidity),
+          "Prepared terrain filter undo did not restore values and validity.");
+    check(history.Redo() && std::ranges::equal(target.GetValues(), filterExpected) &&
+              std::ranges::equal(target.GetValidity(), filterValidity),
+          "Prepared terrain filter redo failed.");
+    check(history.Undo(), "Could not restore terrain before brush test.");
+    history.Clear();
+
+    ScriptedBrushTool terrainBrush("Prepared test");
+    terrainBrush.GetSettings().application = BrushApplication::Elevation;
+    terrainBrush.SetScript("25");
+    BrushSettings terrainSettings;
+    check(service.FillElevation(terrainBrush, terrainSettings, 1.0, targetId).changed,
+          "Baseline terrain brush failed.");
+    const std::vector<float> brushExpected(target.GetValues().begin(), target.GetValues().end());
+    const std::vector<std::uint8_t> brushValidity(target.GetValidity().begin(),
+                                                  target.GetValidity().end());
+    check(history.Undo(), "Baseline terrain brush undo failed.");
+    history.Clear();
+    auto brushFuture = std::async(std::launch::async,
+        [input = service.CaptureTerrain(terrainBudget, targetId), &terrainBrush,
+         terrainSettings]() mutable {
+            return OperationsService::PrepareTerrainBrush(std::move(input), terrainBrush,
+                                                           terrainSettings);
+        });
+    auto terrainBrushResult = brushFuture.get();
+    check(terrainBrushResult.after == brushExpected &&
+              terrainBrushResult.afterValidity == brushValidity,
+          "Prepared scripted brush differs from the native path.");
+    const auto brushBytes = OperationsService::TerrainHistoryBytes(terrainBrushResult);
+    expectRejected([&] { service.CommitTerrain(std::move(terrainBrushResult), brushBytes - 1); });
+    check(terrainBudget.Reserved() == 0, "Rejected terrain commit retained its reservation.");
+    auto brushAgain = OperationsService::PrepareTerrainBrush(
+        service.CaptureTerrain(terrainBudget, targetId), terrainBrush, terrainSettings);
+    check(service.CommitTerrain(std::move(brushAgain), brushBytes).changed &&
+              std::ranges::equal(target.GetValues(), brushExpected) &&
+              std::ranges::equal(target.GetValidity(), brushValidity),
+          "Prepared terrain brush did not commit.");
+    check(history.Undo(), "Prepared terrain brush undo failed.");
+    history.Clear();
+    auto staleTerrain = OperationsService::PrepareTerrainFill(
+        service.CaptureTerrain(terrainBudget, targetId), filter);
+    grid.RenameLayer("Target", "Temporary");
+    expectRejected([&] { service.CommitTerrain(std::move(staleTerrain), brushBytes); });
+    check(terrainBudget.Reserved() == 0, "Stale terrain result retained its reservation.");
+    grid.RenameLayer("Temporary", "Target");
+    terrainBrush.SetScript("sqrt(-1)");
+    expectRejected([&] {
+        (void)OperationsService::PrepareTerrainBrush(
+            service.CaptureTerrain(terrainBudget, targetId), terrainBrush, terrainSettings);
+    });
+    check(terrainBudget.Reserved() == 0, "Failed terrain preparation retained its reservation.");
+    grid.SetSelectionWeights(std::vector<float>(count, 0.0F), true);
+    auto emptyFill = OperationsService::PrepareTerrainFill(
+        service.CaptureTerrain(terrainBudget, targetId), filter);
+    check(!emptyFill.changed, "All-zero selection changed the prepared terrain.");
+    check(!service.CommitTerrain(std::move(emptyFill), 0).changed,
+          "No-op terrain fill reported a change.");
+    check(history.Size() == 0 && terrainBudget.Reserved() == 0,
+          "No-op terrain fill recorded history or retained its reservation.");
+    grid.SetSelectionWeights(std::vector<float>(count, 0.0F), false);
+    auto globalFill = OperationsService::PrepareTerrainFill(
+        service.CaptureTerrain(terrainBudget, targetId), filter);
+    check(globalFill.changed && globalFill.afterValidity[0] == 1 &&
+              globalFill.afterValidity[1] == 1,
+          "Global terrain fill did not create validity for NoData sites.");
+    {
+        auto discarded = std::move(globalFill);
+    }
+    check(terrainBudget.Reserved() == 0, "Discarded terrain result retained its reservation.");
+    grid.SetLayerData(target, std::vector<float>(count, 10.0F),
+                      std::vector<std::uint8_t>(count, 1));
+    grid.SetSelectionWeights(std::vector<float>(count, 0.0F), false);
+    UIManagerTestAccess::syncLayers(ui, grid, renderer);
+    const auto initialHistory = history.Size();
+    bool staleRejected = false;
+    try {
+        service.ApplyFillFilter(filter, targetId, [&](const auto& operation, auto snapshot,
+                                                      auto values) {
+            grid.RenameLayer("Target", "Renamed");
+            return operation.Apply(*snapshot, values);
+        });
+    } catch (const std::exception&) {
+        staleRejected = true;
+    }
+    check(staleRejected && history.Size() == initialHistory && target.GetValues()[0] == 10.0F,
+          "A stale prepared result was committed.");
+    grid.RenameLayer("Renamed", "Target");
+    const auto selected = service.SelectByValue(0, 20, 0, {}, targetId);
+    check(selected.changed && grid.GetSnapshot()->HasSelection(), "By-value selection failed.");
+    const auto revision = grid.GetDocumentRevision();
+    const auto repeated = service.SelectByValue(0, 20, 0, {}, targetId);
+    check(!repeated.changed && grid.GetDocumentRevision() > revision,
+          "Repeated selection did not distinguish state change from history.");
+    check(service.ApplyFillFilter(filter, targetId).changed && target.GetValues()[0] == 100.0F &&
+              lower.GetValues()[0] == 0.0F, "Explicit-target fill changed the wrong layer.");
+    const auto afterFill = grid.GetDocumentRevision();
+    check(history.Undo() && target.GetValues()[0] == 10.0F &&
+              grid.GetDocumentRevision() > afterFill,
+          "Fill undo failed or did not advance document revision.");
+    const auto afterUndo = grid.GetDocumentRevision();
+    check(history.Redo() && target.GetValues()[0] == 100.0F &&
+              grid.GetDocumentRevision() > afterUndo, "Fill redo failed.");
+
+    ScriptedBrushTool brush("Service test");
+    brush.GetSettings().application = BrushApplication::Elevation;
+    brush.SetScript("25");
+    BrushSettings settings;
+    check(service.FillElevation(brush, settings, 1.0, targetId).changed &&
+              target.GetValues()[0] == 25.0F && lower.GetValues()[0] == 0.0F,
+          "Explicit-target brush fill failed.");
+    brush.SetScript("sqrt(-1)");
+    expectRejected([&] { service.FillElevation(brush, settings, 1.0, targetId); });
+    check(history.Undo() && target.GetValues()[0] == 100.0F,
+          "Brush fill undo failed.");
+
+    UIManagerTestAccess::setBackend(ui, ComputeBackendPreference::Gpu);
+    filter.SetSettings({FillOperation::Replace, 50.0F});
+    UIManagerTestAccess::applyFilter(ui, filter, grid, renderer);
+    check(target.GetValues()[0] == 50.0F,
+          "Background GPU Fill produced incorrect output.");
+
+    grid.DeactivateActiveLayer();
+    check(service.ClearSelection().changed && !grid.GetSnapshot()->HasSelection(),
+          "Clearing selection without an active layer failed.");
+    check(history.Undo() && grid.GetSnapshot()->HasSelection(),
+          "Undo did not restore selection without an active layer.");
+    check(service.SelectByValue(0, 100, 0).changed == false,
+          "Unchanged no-active-layer selection reported a change.");
+
+    GlobeRenderer uninitialized(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    OperationsService invalidRenderer(grid, uninitialized, history);
+    const auto beforeFailure = grid.GetSnapshot();
+    const auto beforeRevision = grid.GetDocumentRevision();
+    const auto beforeHistory = history.Size();
+    bool rejected = false;
+    try { invalidRenderer.ClearSelection(); } catch (const std::exception&) { rejected = true; }
+    check(rejected && grid.GetSnapshot() == beforeFailure &&
+              grid.GetDocumentRevision() == beforeRevision && history.Size() == beforeHistory,
+          "Renderer failure left a committed selection or history entry.");
+    grid.SetActiveLayer("Target");
+    const auto beforeTerrainFailure = grid.GetSnapshot();
+    const auto beforeTerrainRevision = grid.GetDocumentRevision();
+    filter.SetSettings({FillOperation::Replace, 75.0F});
+    rejected = false;
+    try { invalidRenderer.ApplyFillFilter(filter, targetId); }
+    catch (const std::exception&) { rejected = true; }
+    check(rejected && grid.GetSnapshot() == beforeTerrainFailure &&
+              grid.GetDocumentRevision() == beforeTerrainRevision && history.Size() == beforeHistory,
+          "Renderer failure left committed terrain or history.");
+    const auto originalMesh = grid.GetSnapshot();
+    grid.InstallSnapshot(std::make_shared<const SphericalGridSnapshot>(
+        GridOptions{1000, 0.0, 44}));
+    const auto staleSnapshot = grid.GetSnapshot();
+    const auto staleRevision = grid.GetDocumentRevision();
+    const auto staleCursor = history.UndoCount();
+    rejected = false;
+    try { history.Undo(); } catch (const std::exception&) { rejected = true; }
+    check(rejected && grid.GetSnapshot() == staleSnapshot &&
+              grid.GetDocumentRevision() == staleRevision && history.UndoCount() == staleCursor,
+          "A history command from an obsolete mesh changed the document.");
+    grid.InstallSnapshot(originalMesh);
+    renderer.UploadGrid(*grid.GetSnapshot());
+    UIManagerTestAccess::syncLayers(ui, grid, renderer);
+    check(history.Undo(), "Undo did not resume after restoring the original mesh.");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3898,22 +5929,50 @@ int main(int argc, char** argv) {
     const bool editBufferDragOnly = argc == 2 && std::string_view(argv[1]) == "--edit-buffer-drag";
     const bool affineOnly = argc == 2 && std::string_view(argv[1]) == "--affine-transforms";
     const bool noDataOnly = argc == 2 && std::string_view(argv[1]) == "--no-data-editing";
+    const bool operationsOnly = argc == 2 && std::string_view(argv[1]) == "--operations-service";
+    const bool automationGateOnly = argc == 2 && std::string_view(argv[1]) == "--automation-gate";
+    const bool backgroundFiltersOnly = argc == 2 && std::string_view(argv[1]) == "--background-filters";
+    const bool backgroundBrushesOnly = argc == 2 && std::string_view(argv[1]) == "--background-brushes";
+    const bool backgroundSelectionOnly = argc == 2 && std::string_view(argv[1]) == "--background-selection";
+    const bool backgroundStampsOnly = argc == 2 && std::string_view(argv[1]) == "--background-stamps";
+    const bool backgroundPasteOnly = argc == 2 && std::string_view(argv[1]) == "--background-paste";
+    const bool backgroundGpuOnly = argc == 2 && std::string_view(argv[1]) == "--background-gpu";
+    const bool gpuDialogsOnly = argc == 2 && std::string_view(argv[1]) == "--gpu-dialogs";
     const bool layerExportOnly = argc == 2 && std::string_view(argv[1]) == "--layer-export";
     const bool layerBordersOnly = argc == 2 && std::string_view(argv[1]) == "--layer-borders";
     const bool layerNamesOnly = argc == 2 && std::string_view(argv[1]) == "--layer-names";
     const bool layerControlsOnly = argc == 2 && std::string_view(argv[1]) == "--layer-controls";
-    const char* suite = memoryOnly ? "Memory status bar" :
+    const char* suite = backgroundPasteOnly ? "Background paste" : backgroundStampsOnly ? "Background stamps" :
+                        backgroundSelectionOnly ? "Background selection" : gpuDialogsOnly ? "GPU dialogs" :
+                        backgroundGpuOnly ? "Background GPU" : backgroundBrushesOnly ? "Background brushes" :
+                        automationGateOnly ? "Automation UI gate" : memoryOnly ? "Memory status bar" :
                         densityOnly ? "Planet density" : stampOnly ? "Raster stamp" :
                         brushScrollOnly ? "Brush scroll" :
                         editBufferDragOnly ? "Edit-buffer drag" :
                         affineOnly ? "Affine transform" :
-                        noDataOnly ? "No-data editing" :
+                        noDataOnly ? "No-data editing" : operationsOnly ? "Operations service" :
                         layerExportOnly ? "Layer export" :
                         layerBordersOnly ? "Layer borders" :
                         layerNamesOnly ? "Layer names" :
                         layerControlsOnly ? "Layer controls" : "Raster file dialog";
     try {
-        if (layerControlsOnly) {
+        if (backgroundPasteOnly) {
+            testBackgroundPaste();
+        } else if (backgroundStampsOnly) {
+            testBackgroundStamps();
+        } else if (backgroundSelectionOnly) {
+            testBackgroundSelection();
+        } else if (backgroundGpuOnly) {
+            testBackgroundGpu();
+        } else if (backgroundBrushesOnly) {
+            testBackgroundBrushes();
+        } else if (backgroundFiltersOnly) {
+            testBackgroundFilters();
+        } else if (automationGateOnly) {
+            testAutomationUiGate();
+        } else if (operationsOnly) {
+            testOperationsService();
+        } else if (layerControlsOnly) {
             testLayerDisplayControls();
         } else if (layerNamesOnly) {
             testLayerNames();
@@ -3926,7 +5985,7 @@ int main(int argc, char** argv) {
             testMemoryStatusBarWithDriver();
         } else {
             testDialog(densityOnly, stampOnly, brushScrollOnly, editBufferDragOnly, affineOnly,
-                       layerExportOnly);
+                       layerExportOnly, gpuDialogsOnly);
         }
         std::cout << suite << " tests passed.\n";
         return 0;

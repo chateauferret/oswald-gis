@@ -93,35 +93,70 @@ void Layer::SetName(std::string name) {
     if (name.empty()) {
         throw std::invalid_argument("Layer names must not be empty.");
     }
-    name_ = std::move(name);
+    if (name_ != name) {
+        name_ = std::move(name);
+        NotifyDocumentChange();
+    }
+}
+
+void Layer::SetDescription(std::string description) {
+    if (description_ != description) {
+        description_ = std::move(description);
+        NotifyDocumentChange();
+    }
+}
+
+void Layer::SetVisible(bool visible) {
+    if (visible_ != visible) {
+        visible_ = visible;
+        NotifyDocumentChange();
+    }
+}
+
+void Layer::NotifyDocumentChange() {
+    if (documentRevision_) {
+        ++*documentRevision_;
+    }
 }
 
 void Layer::SetBlendMode(LayerBlendMode blendMode) {
     if (!validBlendMode(blendMode)) {
         throw std::invalid_argument("Layer blend mode is invalid.");
     }
-    blendMode_ = blendMode;
+    if (blendMode_ != blendMode) {
+        blendMode_ = blendMode;
+        NotifyDocumentChange();
+    }
 }
 
 void Layer::SetOpacity(float opacity) {
     if (!std::isfinite(opacity) || opacity < 0.0F || opacity > 1.0F) {
         throw std::invalid_argument("Layer opacity must be finite and in [0, 1].");
     }
-    opacity_ = opacity;
+    if (opacity_ != opacity) {
+        opacity_ = opacity;
+        NotifyDocumentChange();
+    }
 }
 
 void Layer::SetColorMap(std::string colorMap) {
     if (colorMap.empty()) {
         throw std::invalid_argument("Layer colour maps must not be empty.");
     }
-    colorMap_ = std::move(colorMap);
+    if (colorMap_ != colorMap) {
+        colorMap_ = std::move(colorMap);
+        NotifyDocumentChange();
+    }
 }
 
 void Layer::SetSelectionColorMap(std::string colorMap) {
     if (colorMap.empty()) {
         throw std::invalid_argument("Layer colour maps must not be empty.");
     }
-    selectionColorMap_ = std::move(colorMap);
+    if (selectionColorMap_ != colorMap) {
+        selectionColorMap_ = std::move(colorMap);
+        NotifyDocumentChange();
+    }
 }
 
 RasterLayer::RasterLayer(std::string name, std::string description, std::string colorMap,
@@ -147,6 +182,7 @@ void RasterLayer::SetValidity(std::span<const std::uint8_t> validity) {
     validCount_ = static_cast<std::size_t>(std::count(validity_.begin(), validity_.end(), 1));
     ++valuesRevision_;
     ++validityRevision_;
+    NotifyDocumentChange();
 }
 
 void RasterLayer::SetValues(std::span<const float> values) {
@@ -158,6 +194,7 @@ void RasterLayer::SetValues(std::span<const float> values) {
         ++validityRevision_;
     }
     ++valuesRevision_;
+    NotifyDocumentChange();
 }
 
 ElevationLayer::ElevationLayer()

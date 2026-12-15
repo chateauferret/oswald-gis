@@ -35,6 +35,20 @@ public:
     enum class TiffSampleType { Grayscale8, Elevation16, Elevation32 };
     enum class LayerBitDepth { Grayscale8, Grayscale16 };
 
+    struct ExportInput {
+        std::shared_ptr<const SphericalGridSnapshot> snapshot;
+        std::vector<float> elevations;
+        std::vector<std::uint8_t> validity;
+    };
+    // Capture on the model owner; export uses only this detached value input.
+    static ExportInput CaptureExport(const SphericalGrid& grid, bool activeLayerOnly);
+    static void ExportPrepared(const std::filesystem::path& path, ExportInput input,
+                               int width, int height, TiffSampleType tiffSampleType,
+                               const ColorMap* colorMap, const ColorMap* selectionColorMap,
+                               RasterComputeBackend* compute,
+                               const std::filesystem::path& shaderDirectory,
+                               bool activeLayerOnly, LayerBitDepth bitDepth);
+
     static ElevationRaster Load(const std::filesystem::path& path);
     static void Export(const std::filesystem::path& path, const SphericalGrid& grid,
                        int width = 2048, int height = 1024,

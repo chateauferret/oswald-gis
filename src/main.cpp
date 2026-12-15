@@ -3,12 +3,17 @@
 #include <GLFW/glfw3.h>
 
 #include "CameraController.hpp"
+#include "ApplicationConfig.hpp"
 #include "GlobeRenderer.hpp"
 #include "MemoryStatusBar.hpp"
 #include "ScrollInput.hpp"
 #include "UIManager.hpp"
+#ifdef OSWALD_AUTOMATION_HOST
+#include "AutomationHost.hpp"
+#endif
 
 #include <imgui.h>
+
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
 #include <imgui_internal.h>
@@ -117,6 +122,7 @@ struct ImGuiSession {
 } // namespace
 
 int runApplication() {
+    const auto config = ApplicationConfig::Load(OSWALD_CONFIG_FILE);
     glfwSetErrorCallback(reportGlfwError);
     if (glfwInit() != GLFW_TRUE) {
         std::cerr << "Failed to initialize GLFW.\n";
@@ -226,15 +232,29 @@ int runApplication() {
     activeUiManager = &ui;
     ui.SetCameraController(&camera);
     ui.SetBrushScriptDirectory(OSWALD_BRUSH_SCRIPT_DIR);
+#ifdef OSWALD_AUTOMATION_HOST
+    auto automationOperations = ui.CreateOperationsService(*grid, renderer);
+    automation::Host automationHost(automationOperations, config, [](std::string_view message) {
+        std::cerr << "Automation: " << message << '\n';
+    }, [&ui] { return ui.TryBeginAutomationEdit(); }, [&ui] { ui.EndAutomationEdit(); },
+       std::filesystem::canonical("/proc/self/exe").parent_path() / "oswald_native_worker");
+#endif
     MemoryStatusBar memoryStatusBar;
     double previousTime = glfwGetTime();
 
-    while (glfwWindowShouldClose(window.get()) == GLFW_FALSE) {
+    while (true) {
+        if (glfwWindowShouldClose(window.get()) == GLFW_TRUE) {
+            if (!ui.IsAutomationEditActive()) break;
+            glfwSetWindowShouldClose(window.get(), GLFW_FALSE);
+        }
         const double currentTime = glfwGetTime();
         const float deltaSeconds = static_cast<float>(std::max(0.0, currentTime - previousTime));
         previousTime = currentTime;
         camera.Update(deltaSeconds);
         glfwPollEvents();
+#ifdef OSWALD_AUTOMATION_HOST
+        automationHost.Pump();
+#endif
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -481,6 +482,21 @@ void testParameters() {
     check(tool.GetParameterValues() == currentValues, "Script assignments changed control values.");
     tool.SetScript(file.script, file.parameters, currentValues);
     expect(-20.0F);
+    auto captured = tool.Clone();
+    tool.SetParameterValue(0, 30.0);
+    tool.SetScript("1", {});
+    tool.GetSettings().rangeBetween = 500.0F;
+    auto clonedValues = std::async(std::launch::async,
+        [copy = std::move(captured), snapshot = model.GetSnapshot()] {
+            std::vector<float> values(snapshot->GetVertices().size(), 0.0F);
+            copy->Apply(*snapshot, {0, 0, 1}, values, wholeGlobe(), 0.5);
+            return values;
+        }).get();
+    check(std::all_of(clonedValues.begin(), clonedValues.end(),
+                      [](float value) { return value == -20.0F; }),
+          "Worker brush did not capture independent script, parameters and settings.");
+    tool.GetSettings().rangeBetween = -32767.0F;
+    tool.SetScript(file.script, file.parameters, currentValues);
 
     for (const auto& [index, value] : std::vector<std::pair<std::size_t, ScriptParameterValue>>{
              {0, 0.0}, {0, std::string("bad")}, {1, 2.5}, {2, std::string("bad")}, {2, 0.0}}) {

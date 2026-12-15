@@ -24,6 +24,8 @@ struct FillFilterSettings {
 class Filter {
 public:
     virtual ~Filter() = default;
+    // Independent settings for worker execution; copies must not retain UI-owned mutable state.
+    virtual std::unique_ptr<Filter> Clone() const = 0;
     virtual std::string_view GetName() const = 0;
     // An empty mask means all vertices are valid; no-data vertices remain unchanged.
     virtual std::vector<float> Apply(const SphericalGridSnapshot& grid,
@@ -33,6 +35,7 @@ public:
 
 class FillFilter final : public Filter {
 public:
+    std::unique_ptr<Filter> Clone() const override { return std::make_unique<FillFilter>(*this); }
     std::string_view GetName() const override { return "Fill"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
                              std::span<const float> elevations,
@@ -46,6 +49,7 @@ private:
 
 class FillBasinsFilter final : public Filter {
 public:
+    std::unique_ptr<Filter> Clone() const override { return std::make_unique<FillBasinsFilter>(*this); }
     std::string_view GetName() const override { return "Fill basins"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
                              std::span<const float> elevations,
@@ -54,6 +58,7 @@ public:
 
 class AbsoluteMagnitudeNoiseFilter final : public Filter {
 public:
+    std::unique_ptr<Filter> Clone() const override { return std::make_unique<AbsoluteMagnitudeNoiseFilter>(*this); }
     std::string_view GetName() const override { return "Absolute Magnitude Noise"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
                              std::span<const float> elevations,
@@ -75,6 +80,7 @@ struct InciseFlowSettings {
 
 class InciseFlowFilter final : public Filter {
 public:
+    std::unique_ptr<Filter> Clone() const override { return std::make_unique<InciseFlowFilter>(*this); }
     std::string_view GetName() const override { return "Incise flow"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
                              std::span<const float> elevations,
@@ -92,6 +98,7 @@ struct PrecipitonSettings {
 
 class PrecipitonFilter final : public Filter {
 public:
+    std::unique_ptr<Filter> Clone() const override { return std::make_unique<PrecipitonFilter>(*this); }
     std::string_view GetName() const override { return "Precipiton diffusion"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
                              std::span<const float> elevations,
@@ -109,6 +116,7 @@ struct ThermalWeatheringSettings {
 
 class ThermalWeatheringFilter final : public Filter {
 public:
+    std::unique_ptr<Filter> Clone() const override { return std::make_unique<ThermalWeatheringFilter>(*this); }
     std::string_view GetName() const override { return "Thermal weathering"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
                              std::span<const float> elevations,
@@ -136,6 +144,7 @@ struct GlacialErosionSettings {
 
 class GlacialErosionFilter final : public Filter {
 public:
+    std::unique_ptr<Filter> Clone() const override { return std::make_unique<GlacialErosionFilter>(*this); }
     std::string_view GetName() const override { return "Glacial erosion"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
                              std::span<const float> elevations,
@@ -156,6 +165,7 @@ struct CratonicGroovingSettings {
 
 class CratonicGroovingFilter final : public Filter {
 public:
+    std::unique_ptr<Filter> Clone() const override { return std::make_unique<CratonicGroovingFilter>(*this); }
     std::string_view GetName() const override { return "Cratonic directional grooving"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
                              std::span<const float> elevations,
@@ -178,6 +188,7 @@ struct CratonicScourSettings {
 
 class CratonicScourFilter final : public Filter {
 public:
+    std::unique_ptr<Filter> Clone() const override { return std::make_unique<CratonicScourFilter>(*this); }
     std::string_view GetName() const override { return "Cratonic scour and planation"; }
     std::vector<float> Apply(const SphericalGridSnapshot& grid,
                              std::span<const float> elevations,

@@ -1,6 +1,7 @@
 #include "UndoStack.hpp"
 
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -77,12 +78,61 @@ void testFailedCommandsPreserveHistory() {
     check(stack.Redo() && value == 1, "Redo history was unusable after failed execution.");
 }
 
+void testAutomationAccounting() {
+    int value = 0;
+    UndoStack stack;
+    stack.ExecuteAutomation(std::make_unique<ValueCommand>(value, 1), 60, 100);
+    stack.CheckAutomationBudget(40, 100);
+    bool preflightRejected = false;
+    try { stack.CheckAutomationBudget(41, 100); }
+    catch (const std::length_error&) { preflightRejected = true; }
+    check(preflightRejected && value == 1 && stack.AutomationRetainedBytes() == 60,
+          "History budget preflight modified state or admitted an over-budget command.");
+    stack.ExecuteAutomation(std::make_unique<ValueCommand>(value, 2), 40, 100);
+    check(stack.AutomationRetainedBytes() == 100 && value == 2,
+          "Automation history did not count the exact budget.");
+    stack.Undo();
+    check(stack.AutomationRetainedBytes() == 100, "Undo freed retained redo history.");
+    bool rejected = false;
+    try { stack.ExecuteAutomation(std::make_unique<ValueCommand>(value, 3), 1, 100); }
+    catch (const std::length_error&) { rejected = true; }
+    check(rejected && value == 1 && stack.CanRedo() && stack.AutomationRetainedBytes() == 100,
+          "Budget rejection changed state or discarded the redo branch.");
+    try { stack.ExecuteAutomation(std::make_unique<FailingCommand>(), 1, 101); }
+    catch (const std::runtime_error&) {}
+    check(stack.CanRedo() && stack.AutomationRetainedBytes() == 100,
+          "Failed command changed history accounting.");
+    stack.Execute(std::make_unique<ValueCommand>(value, 4));
+    check(stack.AutomationRetainedBytes() == 60 && value == 4,
+          "Manual branch replacement did not release discarded automation history.");
+    stack.ExecuteAutomation(std::make_unique<ValueCommand>(value, 5), 40, 100);
+    check(stack.AutomationRetainedBytes() == 100, "Freed history budget was not reusable.");
+    stack.Clear();
+    check(stack.AutomationRetainedBytes() == 0, "Clearing history retained automation bytes.");
+    rejected = false;
+    try { stack.ExecuteAutomation(std::make_unique<ValueCommand>(value, 6), 0, 100); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected && stack.Size() == 0, "Unaccounted automation command was accepted.");
+    stack.ExecuteAutomation(std::make_unique<ValueCommand>(value, 7),
+                            std::numeric_limits<std::size_t>::max() - 1,
+                            std::numeric_limits<std::size_t>::max());
+    rejected = false;
+    try {
+        stack.ExecuteAutomation(std::make_unique<ValueCommand>(value, 8), 2,
+                                std::numeric_limits<std::size_t>::max());
+    } catch (const std::length_error&) { rejected = true; }
+    check(rejected && value == 7 &&
+          stack.AutomationRetainedBytes() == std::numeric_limits<std::size_t>::max() - 1,
+          "Automation history budget arithmetic overflowed.");
+}
+
 } // namespace
 
 int main() {
     try {
         testHistory();
         testFailedCommandsPreserveHistory();
+        testAutomationAccounting();
         std::cout << "Undo stack tests passed.\n";
         return 0;
     } catch (const std::exception& error) {

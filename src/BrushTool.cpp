@@ -11,6 +11,17 @@
 #include <stdexcept>
 #include <utility>
 
+std::unique_ptr<BrushTool> PowerLawNoiseBrushTool::Clone() const {
+    auto copy = std::make_unique<PowerLawNoiseBrushTool>();
+    std::lock_guard lock(cacheMutex_);
+    copy->settings_ = settings_;
+    copy->cachedField_ = cachedField_;
+    copy->cachedSeed_ = cachedSeed_;
+    copy->cachedResolution_ = cachedResolution_;
+    copy->cachedExponent_ = cachedExponent_;
+    return copy;
+}
+
 namespace {
 
 constexpr float minimumElevation = -32767.0F;

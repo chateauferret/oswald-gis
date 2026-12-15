@@ -49,6 +49,8 @@ public:
     void PreviewLayerValidity(const ElevationLayer& layer, std::span<const std::uint8_t> validity);
     void ClearLayerValidityPreview();
     void UpdateSelection(std::span<const GridVertex> vertices, bool active);
+    void UpdateSelectionWeights(std::span<const float> weights, bool active,
+                                std::span<const std::size_t> changedIndices = {});
     void SetColorMap(const ColorMap& map);
     void SetSelectionColorMap(const ColorMap& map);
     void SetDensityColorMap(const ColorMap& map);

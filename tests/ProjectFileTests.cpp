@@ -50,8 +50,10 @@ void testProjects() {
     TemporaryDirectory temporary;
     const auto path = temporary.path / "roundtrip.oswald";
     SphericalGrid source({1000, 0.6, 123, 1, 3000.0});
-    source.GetMetadata().description = "A project\nwith multiple layers and adaptive geometry.";
-    source.GetMetadata().author = "Test author";
+    auto metadata = source.GetMetadata();
+    metadata.description = "A project\nwith multiple layers and adaptive geometry.";
+    metadata.author = "Test author";
+    source.SetMetadata(metadata);
     source.SetSelectionWeights(std::vector<float>(1000, 0.75F));
     source.InstallSnapshot(source.GetSnapshot()->RefineSelectedRegion(5));
     const auto count = source.GetSnapshot()->GetVertices().size();
@@ -78,6 +80,14 @@ void testProjects() {
           source.GetMetadata().savedAt.back() == 'Z',
           "Successful save did not set a UTC date.");
     auto loaded = ProjectFile::Load(path);
+    check(loaded->GetDocumentRevision() == source.GetDocumentRevision(),
+          "Saved metadata and document revision did not match the live project.");
+    auto loadedAgain = ProjectFile::Load(path);
+    check(source.GetDocumentId() != loaded->GetDocumentId() &&
+              loaded->GetDocumentId() != loadedAgain->GetDocumentId() &&
+              !loaded->IsLayerIdValid(source.GetLayers()[0]->GetIdentity()->value) &&
+              !loadedAgain->IsLayerIdValid(loaded->GetLayers()[0]->GetIdentity()->value),
+          "Opening a project reused live document or layer handles.");
     check(loaded->GetMetadata().description == source.GetMetadata().description &&
           loaded->GetMetadata().author == source.GetMetadata().author &&
           loaded->GetMetadata().savedAt == source.GetMetadata().savedAt,
@@ -110,7 +120,7 @@ void testProjects() {
         const auto& b = *loaded->GetLayers()[i];
         check(a.GetName() == b.GetName() && a.GetDescription() == b.GetDescription() &&
               a.GetIdentity()->number == b.GetIdentity()->number &&
-              a.GetIdentity()->value == b.GetIdentity()->value &&
+              a.GetIdentity()->value != b.GetIdentity()->value &&
               a.GetBlendMode() == b.GetBlendMode() && a.GetOpacity() == b.GetOpacity() &&
               a.IsVisible() == b.IsVisible() &&
               a.GetColorMap() == b.GetColorMap() &&
@@ -125,8 +135,21 @@ void testProjects() {
           reducedBefore->GetTriangleIndices() == reducedAfter->GetTriangleIndices(),
           "Adaptive refinement provenance did not survive save/open.");
     SphericalGrid target({1000, 0.0, 11});
+    const auto oldDocumentId = target.GetDocumentId();
+    const auto oldLayerId = target.GetActiveLayer().GetIdentity()->value;
+    const auto loadedDocumentId = loaded->GetDocumentId();
     const auto oldSnapshot = target.GetSnapshot();
     ProjectFile::Install(target, *loaded);
+    check(target.GetDocumentId() == loadedDocumentId &&
+              target.GetDocumentId() != oldDocumentId &&
+              !target.IsLayerIdValid(oldLayerId),
+          "Installing a project retained handles from the replaced document.");
+    const auto targetRevision = target.GetDocumentRevision();
+    const auto oldRevision = loaded->GetDocumentRevision();
+    target.GetElevationLayer().SetOpacity(0.6F);
+    check(target.GetDocumentRevision() > targetRevision &&
+              loaded->GetDocumentRevision() == oldRevision,
+          "Project installation did not rebind layer revision tracking.");
     check(target.GetSnapshot() == after && loaded->GetSnapshot() == oldSnapshot &&
           oldSnapshot->FindNearest(glm::dvec3(oldSnapshot->GetVertices()[10].position)) == 10,
           "Installing a project invalidated old readers or failed to replace the model.");
@@ -137,11 +160,14 @@ void testProjects() {
     check(!inactive->HasActiveLayer(), "Saving restored an unwanted active layer.");
     const auto validBytes = readBytes(path);
     const auto oldDate = source.GetMetadata().savedAt;
-    source.GetMetadata().description.resize(1'048'577, 'x');
+    metadata = source.GetMetadata();
+    metadata.description.resize(1'048'577, 'x');
+    source.SetMetadata(metadata);
     expectFailure([&] { ProjectFile::Save(path, source); });
     check(readBytes(path) == validBytes && source.GetMetadata().savedAt == oldDate,
           "Failed save overwrote the project or changed its date.");
-    source.GetMetadata().description = "Restored";
+    metadata.description = "Restored";
+    source.SetMetadata(metadata);
     expectFailure([&] { ProjectFile::Save(temporary.path / "missing" / "bad.oswald", source); });
     check(source.GetMetadata().savedAt == oldDate, "Failed output changed metadata date.");
 
@@ -166,6 +192,10 @@ void testProjects() {
     bytes = validBytes;
     bytes.push_back('X');
     reject(bytes);
+    bytes = validBytes;
+    std::fill(bytes.end() - 8, bytes.end(), 0);
+    bytes[bytes.size() - 8] = 1;
+    reject(bytes); // Next layer identity may not reuse a saved layer number.
     std::size_t cursor = 12;
     for (int i = 0; i < 3; ++i) {
         std::uint32_t length = 0;

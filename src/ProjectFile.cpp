@@ -2,7 +2,6 @@
 #include "AtomicFile.hpp"
 
 #include <array>
-#include <atomic>
 #include <bit>
 #include <cmath>
 #include <ctime>
@@ -14,8 +13,6 @@
 #include <stdexcept>
 
 namespace {
-std::atomic<std::uint64_t> loadedDocumentIds{10'000};
-
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
 
@@ -164,11 +161,17 @@ void ProjectFile::Save(const std::filesystem::path& path, SphericalGrid& grid) {
         throw std::invalid_argument("Projects must contain between 1 and 1024 layers.");
     }
     const auto date = SaveDate();
+    const auto& metadata = grid.GetMetadata();
+    auto savedMetadata = metadata;
+    savedMetadata.savedAt = date;
+    const bool metadataChanged = metadata.savedAt != date;
+    if (metadataChanged && grid.documentRevision_ == std::numeric_limits<std::uint64_t>::max()) {
+        throw std::overflow_error("Document revision space exhausted.");
+    }
     AtomicFile file(path);
     Writer writer(file.GetPath());
     writer.Bytes(magic.data(), magic.size());
     writer.U32(version);
-    const auto& metadata = grid.GetMetadata();
     writer.String(metadata.description);
     writer.String(metadata.author);
     writer.String(date);
@@ -221,12 +224,12 @@ void ProjectFile::Save(const std::filesystem::path& path, SphericalGrid& grid) {
         writer.U64(layer->GetIdentity()->number);
     }
     writer.U64(grid.documentId_);
-    writer.U64(grid.documentRevision_);
+    writer.U64(grid.documentRevision_ + static_cast<std::uint64_t>(metadataChanged));
     writer.U64(grid.meshRevision_);
     writer.U64(grid.nextLayerId_);
     writer.Close();
     file.Commit();
-    grid.GetMetadata().savedAt = date;
+    grid.SetMetadata(std::move(savedMetadata));
 }
 
 std::unique_ptr<SphericalGrid> ProjectFile::Load(const std::filesystem::path& path) {
@@ -241,8 +244,6 @@ std::unique_ptr<SphericalGrid> ProjectFile::Load(const std::filesystem::path& pa
     std::uint64_t documentRevision = 0;
     std::uint64_t meshRevision = 0;
     std::uint64_t nextLayerId = 1;
-    if (fileVersion >= 5) {
-    }
     ProjectMetadata metadata{reader.String(), reader.String(), reader.String()};
     GridOptions options;
     options.pointCount = reader.U32();
@@ -345,13 +346,8 @@ std::unique_ptr<SphericalGrid> ProjectFile::Load(const std::filesystem::path& pa
         layer->SetBlendMode(static_cast<LayerBlendMode>(mode));
         layer->SetOpacity(opacity);
         layer->SetVisible(visible);
-        if (fileVersion >= 5) {
-            layer->identity_ = std::make_shared<const LayerIdentity>(
-                LayerIdentity{"L" + std::to_string(identityNumber), identityNumber});
-        } else {
-            layer->identity_ = std::make_shared<const LayerIdentity>(
-                LayerIdentity{"L" + std::to_string(i + 1), i + 1});
-        }
+        layer->identity_ = std::make_shared<const LayerIdentity>(
+            LayerIdentity{"", fileVersion >= 5 ? identityNumber : i + 1});
         layers.push_back(std::move(layer));
     }
     if (fileVersion >= 5) {
@@ -359,7 +355,8 @@ std::unique_ptr<SphericalGrid> ProjectFile::Load(const std::filesystem::path& pa
         documentRevision = reader.U64();
         meshRevision = reader.U64();
         nextLayerId = reader.U64();
-        if (documentId == 0 || nextLayerId == 0) {
+        if (documentId == 0 || nextLayerId == 0 ||
+            (!identityNumbers.empty() && nextLayerId <= *identityNumbers.rbegin())) {
             throw std::runtime_error("Project document or layer identity is invalid.");
         }
     }
@@ -376,15 +373,19 @@ std::unique_ptr<SphericalGrid> ProjectFile::Load(const std::filesystem::path& pa
         }
     }
     auto grid = std::unique_ptr<SphericalGrid>(new SphericalGrid(nullptr));
-    grid->documentId_ = fileVersion >= 5
-        ? documentId : loadedDocumentIds.fetch_add(1);
+    // A project file preserves layer numbers, not live-session handles.
+    grid->documentId_ = SphericalGrid::AllocateDocumentId();
     grid->documentRevision_ = documentRevision;
     grid->meshRevision_ = meshRevision;
     grid->nextLayerId_ = fileVersion >= 5
         ? std::max(nextLayerId, std::uint64_t{1})
-        : identityNumbers.size() + 1;
+        : layers.size() + 1;
+    for (auto& layer : layers) {
+        layer->identity_ = grid->MakeLayerIdentity(layer->identity_->number);
+    }
     grid->snapshot_.store(std::move(snapshot));
     grid->layers_ = std::move(layers);
+    grid->BindLayerRevisions();
     grid->activeLayer_ = active == noActiveLayer ? nullptr : grid->layers_[active].get();
     grid->metadata_ = std::move(metadata);
     return grid;
@@ -403,4 +404,6 @@ void ProjectFile::Install(SphericalGrid& target, SphericalGrid& loaded) {
     std::swap(target.documentRevision_, loaded.documentRevision_);
     std::swap(target.meshRevision_, loaded.meshRevision_);
     std::swap(target.nextLayerId_, loaded.nextLayerId_);
+    target.BindLayerRevisions();
+    loaded.BindLayerRevisions();
 }

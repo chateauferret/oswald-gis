@@ -1,4 +1,5 @@
 #include "SphericalGrid.hpp"
+#include "AutomationBudget.hpp"
 
 #include <libqhull_r/qhull_ra.h>
 
@@ -20,6 +21,18 @@
 
 namespace {
 std::atomic<std::uint64_t> nextDocumentId{1};
+
+const std::string& documentProcessPrefix() {
+    static const std::string prefix = [] {
+        std::random_device random;
+        std::string value;
+        for (int i = 0; i < 4; ++i) {
+            value += std::to_string(random()) + "-";
+        }
+        return value;
+    }();
+    return prefix;
+}
 
 glm::dvec3 unitDirection(glm::dvec3 direction) {
     if (!std::isfinite(direction.x) || !std::isfinite(direction.y) ||
@@ -471,6 +484,31 @@ struct SpatialIndex {
     KDTree3D tree;
 };
 
+std::size_t SphericalGridSnapshot::GeometryRetainedBytesUpperBound() const {
+    automation::MemoryEstimate estimate;
+    estimate.Add(1, sizeof(SpatialIndex));
+    estimate.Add(spatialIndex_->positions.capacity(), sizeof(glm::vec3));
+    estimate.Add(spatialIndex_->tree.vAcc_.capacity(), sizeof(std::size_t));
+    // Nanoflann allocates its nodes in pools. Account for used and wasted
+    // space, the last partially used block, and per-block headers.
+    estimate.Add(2, spatialIndex_->tree.pool_.usedMemory);
+    estimate.Add(1, spatialIndex_->tree.pool_.wastedMemory);
+    estimate.Add(1, 8192 + 1024);
+    return estimate.Bytes();
+}
+
+std::size_t SphericalGridSnapshot::RetainedBytesUpperBound() const {
+    automation::MemoryEstimate estimate;
+    estimate.Add(1, sizeof(SphericalGridSnapshot));
+    estimate.Add(vertices_.capacity(), sizeof(GridVertex));
+    estimate.Add(halfEdges_.capacity(), sizeof(HalfEdge));
+    estimate.Add(triangleIndices_.capacity(), sizeof(std::uint32_t));
+    estimate.Add(refinementVertices_.capacity(), sizeof(std::uint8_t));
+    estimate.Add(1, GeometryRetainedBytesUpperBound());
+    estimate.Add(1, 1024);
+    return estimate.Bytes();
+}
+
 SphericalGridSnapshot::SphericalGridSnapshot(const GridOptions& options,
                                              GridGenerationControl* control)
     : options_(options) {
@@ -649,6 +687,20 @@ SphericalGridSnapshot::SphericalGridSnapshot(const GridOptions& options,
         }
     }
     spatialIndex_ = std::make_shared<const SpatialIndex>(vertices_);
+}
+
+std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::FromPreparationData(
+    const GridOptions& options, std::vector<GridVertex> vertices,
+    std::vector<std::uint32_t> triangles, bool selectionActive) {
+    if (vertices.empty() || vertices.size() > GridOptions::maximumPointCount ||
+        triangles.size() % 3 != 0 || triangles.size() > 6 * vertices.size() ||
+        std::any_of(triangles.begin(), triangles.end(),
+                    [&](auto index) { return index >= vertices.size(); })) {
+        throw std::invalid_argument("Invalid native preparation mesh.");
+    }
+    std::vector<std::uint8_t> provenance(vertices.size(), 0);
+    return std::shared_ptr<const SphericalGridSnapshot>(new SphericalGridSnapshot(
+        options, std::move(vertices), std::move(triangles), std::move(provenance), selectionActive));
 }
 
 std::shared_ptr<const SphericalGridSnapshot> SphericalGridSnapshot::RefineSelectedRegion(
@@ -1400,19 +1452,59 @@ std::vector<std::size_t> SphericalGridSnapshot::FindWithinRadius(
 }
 
 SphericalGrid::SphericalGrid(const GridOptions& options, GridGenerationControl* control) {
-    documentId_ = nextDocumentId.fetch_add(1);
+    documentId_ = AllocateDocumentId();
     auto elevationLayer = std::make_unique<ElevationLayer>();
-    elevationLayer->identity_ = std::make_shared<const LayerIdentity>(
-        LayerIdentity{"L" + std::to_string(nextLayerId_), nextLayerId_++});
+    elevationLayer->identity_ = AllocateLayerIdentity();
     activeLayer_ = elevationLayer.get();
     layers_.push_back(std::move(elevationLayer));
     auto snapshot = std::make_shared<const SphericalGridSnapshot>(options, control);
     activeLayer_->SetElevations(std::vector<float>(snapshot->GetVertices().size(), 0.0F));
     snapshot_.store(std::move(snapshot));
+    BindLayerRevisions();
+}
+
+void SphericalGrid::BindLayerRevisions() {
+    for (auto& layer : layers_) {
+        layer->documentRevision_ = &documentRevision_;
+    }
+}
+
+void SphericalGrid::SetMetadata(ProjectMetadata metadata) {
+    if (metadata_.description != metadata.description ||
+        metadata_.author != metadata.author ||
+        metadata_.savedAt != metadata.savedAt) {
+        metadata_ = std::move(metadata);
+        ++documentRevision_;
+    }
+}
+
+std::uint64_t SphericalGrid::AllocateDocumentId() {
+    auto id = nextDocumentId.load();
+    for (;;) {
+        if (id == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("Document identity space exhausted.");
+        }
+        if (nextDocumentId.compare_exchange_weak(id, id + 1)) {
+            return id;
+        }
+    }
+}
+
+std::shared_ptr<const LayerIdentity> SphericalGrid::MakeLayerIdentity(
+    std::uint64_t number) const {
+    return std::make_shared<const LayerIdentity>(
+        LayerIdentity{GetDocumentId() + ":L" + std::to_string(number), number});
+}
+
+std::shared_ptr<const LayerIdentity> SphericalGrid::AllocateLayerIdentity() {
+    if (nextLayerId_ == std::numeric_limits<std::uint64_t>::max()) {
+        throw std::overflow_error("Layer identity space exhausted.");
+    }
+    return MakeLayerIdentity(nextLayerId_++);
 }
 
 std::string SphericalGrid::GetDocumentId() const {
-    return "D" + std::to_string(documentId_);
+    return "D" + documentProcessPrefix() + std::to_string(documentId_);
 }
 
 std::vector<SphericalGrid::LayerDescription> SphericalGrid::GetLayerDescriptions() const {
@@ -1430,7 +1522,8 @@ std::vector<SphericalGrid::LayerDescription> SphericalGrid::GetLayerDescriptions
             std::string(layer->GetSelectionColorMap()),
             layer->GetDataType(),
             layer->GetValueCount(),
-            layer->GetValidity().size()
+            static_cast<std::size_t>(std::count(layer->GetValidity().begin(),
+                                                layer->GetValidity().end(), 1))
         });
     }
     return descriptions;
@@ -1458,6 +1551,7 @@ void SphericalGrid::AdvanceDocumentRevision() {
 
 void SphericalGrid::AdvanceMeshRevision() {
     ++meshRevision_;
+    ++documentRevision_;
 }
 
 void SphericalGrid::GenerateGrid(const GridOptions& options) {
@@ -1618,6 +1712,7 @@ void SphericalGrid::SetPlanetRadius(double radiusKilometres) {
     auto snapshot = std::make_shared<SphericalGridSnapshot>(*current, elevations);
     snapshot->options_.planetRadius = radiusKilometres;
     snapshot_.store(std::move(snapshot));
+    ++documentRevision_;
 }
 
 void SphericalGrid::SetElevations(std::span<const float> elevations) {
@@ -1645,6 +1740,38 @@ void SphericalGrid::SetElevations(ElevationLayer& layer, std::span<const float> 
     auto snapshot = std::make_shared<const SphericalGridSnapshot>(*current, elevations);
     layer.SetElevations(elevations);
     snapshot_.store(std::move(snapshot));
+    ++documentRevision_;
+}
+
+void SphericalGrid::SetLayerData(ElevationLayer& layer, std::span<const float> elevations,
+                                 std::span<const std::uint8_t> validity) {
+    const auto found = std::find_if(layers_.begin(), layers_.end(),
+        [&](const auto& candidate) { return candidate.get() == &layer; });
+    const auto current = GetSnapshot();
+    if (found == layers_.end() || elevations.size() != current->GetVertices().size() ||
+        validity.size() != elevations.size() ||
+        std::any_of(elevations.begin(), elevations.end(), [](float value) {
+            return !std::isfinite(value) || value < -32767.0F || value > 32767.0F;
+        }) ||
+        std::any_of(validity.begin(), validity.end(), [](std::uint8_t value) {
+            return value > 1;
+        })) {
+        throw std::invalid_argument("Layer data must belong to this grid and contain valid values and validity.");
+    }
+    std::vector<float> newValues(elevations.begin(), elevations.end());
+    std::vector<std::uint8_t> newValidity(validity.begin(), validity.end());
+    std::shared_ptr<const SphericalGridSnapshot> snapshot;
+    if (&layer == activeLayer_) {
+        snapshot = std::make_shared<const SphericalGridSnapshot>(*current, newValues);
+    }
+    const auto validCount = static_cast<std::size_t>(
+        std::count(newValidity.begin(), newValidity.end(), 1));
+    layer.values_.swap(newValues);
+    layer.validity_.swap(newValidity);
+    layer.validCount_ = validCount;
+    ++layer.valuesRevision_;
+    ++layer.validityRevision_;
+    if (snapshot) snapshot_.store(std::move(snapshot));
     ++documentRevision_;
 }
 
@@ -1740,10 +1867,14 @@ void SphericalGrid::SetActiveLayer(std::string_view name) {
     activeLayer_ = found->get();
     activeLayer_->SetVisible(true);
     snapshot_.store(std::move(snapshot));
+    ++documentRevision_;
 }
 
 void SphericalGrid::DeactivateActiveLayer() {
-    activeLayer_ = nullptr;
+    if (activeLayer_) {
+        activeLayer_ = nullptr;
+        ++documentRevision_;
+    }
 }
 
 void SphericalGrid::SetLayerVisible(std::string_view name, bool visible) {
@@ -1756,6 +1887,7 @@ void SphericalGrid::SetLayerVisible(std::string_view name, bool visible) {
     (*found)->SetVisible(visible);
     if (!visible && found->get() == activeLayer_) {
         activeLayer_ = nullptr;
+        ++documentRevision_;
     }
 }
 
@@ -1789,8 +1921,7 @@ ElevationLayer& SphericalGrid::AddElevationLayer(std::string name, std::string c
     auto layer = std::make_unique<ElevationLayer>(std::move(name), std::move(colorMap),
                                                    std::move(selectionColorMap),
                                                    std::move(values));
-    layer->identity_ = std::make_shared<const LayerIdentity>(
-        LayerIdentity{"L" + std::to_string(nextLayerId_), nextLayerId_++});
+    layer->identity_ = AllocateLayerIdentity();
     layer->SetValidity(std::vector<std::uint8_t>(vertexCount, 0));
     auto* result = layer.get();
     const auto current = GetSnapshot();
@@ -1808,6 +1939,8 @@ ElevationLayer& SphericalGrid::AddElevationLayer(std::string name, std::string c
     layers_.insert(layers_.begin() + static_cast<std::ptrdiff_t>(insertionIndex),
                    std::move(layer));
     snapshot_.store(std::move(snapshot));
+    BindLayerRevisions();
+    ++documentRevision_;
     return *result;
 }
 
@@ -1839,8 +1972,7 @@ ElevationLayer& SphericalGrid::DuplicateLayer(std::string_view name) {
     duplicate->SetOpacity(source.GetOpacity());
     duplicate->SetVisible(source.IsVisible());
     duplicate->SetValidity(source.GetValidity());
-    duplicate->identity_ = std::make_shared<const LayerIdentity>(
-        LayerIdentity{"L" + std::to_string(nextLayerId_), nextLayerId_++});
+    duplicate->identity_ = AllocateLayerIdentity();
 
     auto* result = duplicate.get();
     const auto index = static_cast<std::size_t>(std::distance(layers_.begin(), found));
@@ -1849,6 +1981,8 @@ ElevationLayer& SphericalGrid::DuplicateLayer(std::string_view name) {
     auto snapshot = std::make_shared<const SphericalGridSnapshot>(
         *GetSnapshot(), result->GetValues());
     snapshot_.store(std::move(snapshot));
+    BindLayerRevisions();
+    ++documentRevision_;
     return *result;
 }
 
@@ -1892,6 +2026,7 @@ ElevationLayer& SphericalGrid::MergeDown(std::string_view name) {
     auto snapshot = std::make_shared<const SphericalGridSnapshot>(
         *GetSnapshot(), lowerResult->GetValues());
     snapshot_.store(std::move(snapshot));
+    ++documentRevision_;
     return *lowerResult;
 }
 
@@ -1935,16 +2070,27 @@ void SphericalGrid::RestoreLayerStates(
     if (std::any_of(states.begin(), states.end(), [&](const ElevationLayerState& state) {
             return state.name.empty() ||
                    (state.identity &&
-                    std::count_if(states.begin(), states.end(),
-                                  [&](const ElevationLayerState& other) {
-                                      return other.identity == state.identity;
-                                  }) != 1) ||
+                    (state.identity->number == 0 ||
+                     state.identity->number >= nextLayerId_ ||
+                     state.identity->value !=
+                         MakeLayerIdentity(state.identity->number)->value ||
+                     std::count_if(states.begin(), states.end(),
+                                   [&](const ElevationLayerState& other) {
+                                       return other.identity &&
+                                           other.identity->number == state.identity->number;
+                                   }) != 1)) ||
                    std::count_if(states.begin(), states.end(),
                                  [&](const ElevationLayerState& other) {
                                      return other.name == state.name;
                                  }) != 1;
         })) {
         throw std::invalid_argument("Restored layer names and identities must be unique.");
+    }
+
+    for (auto& state : states) {
+        if (!state.identity) {
+            state.identity = AllocateLayerIdentity();
+        }
     }
 
     layers_.clear();
@@ -1961,7 +2107,7 @@ void SphericalGrid::RestoreLayerStates(
         layer->SetOpacity(state.opacity);
         layer->SetVisible(state.visible);
         layer->SetValidity(state.validity);
-        if (state.identity) layer->identity_ = std::move(state.identity);
+        layer->identity_ = std::move(state.identity);
         if (layer->GetName() == activeName) {
             restoredActive = layer.get();
         }
@@ -1974,6 +2120,8 @@ void SphericalGrid::RestoreLayerStates(
     auto snapshot = std::make_shared<const SphericalGridSnapshot>(
         *GetSnapshot(), restoredActive->GetValues());
     snapshot_.store(std::move(snapshot));
+    BindLayerRevisions();
+    ++documentRevision_;
 }
 
 void SphericalGrid::RemoveLayer(std::string_view name) {
@@ -2003,6 +2151,7 @@ void SphericalGrid::RemoveLayer(std::string_view name) {
         activeLayer_ = nextActive;
         snapshot_.store(std::move(snapshot));
     }
+    ++documentRevision_;
 }
 
 void SphericalGrid::MoveLayer(std::string_view name, std::size_t newIndex) {
@@ -2023,6 +2172,7 @@ void SphericalGrid::MoveLayer(std::string_view name, std::size_t newIndex) {
     layers_.erase(found);
     layers_.insert(layers_.begin() + static_cast<std::ptrdiff_t>(newIndex),
                    std::move(layer));
+    ++documentRevision_;
 }
 
 std::vector<float> SphericalGrid::ValuesForLayer(

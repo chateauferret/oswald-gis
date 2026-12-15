@@ -9,6 +9,40 @@ class EmptyGaussianNeighbourhood final : public ScriptError {
 public:
     EmptyGaussianNeighbourhood() : ScriptError("Gaussian neighbourhood has no data.") {}
 };
+
+// Capture script text/parameters cheaply on the UI thread; compile and bind a
+// private engine only when the worker actually evaluates this dab.
+class CapturedScriptedBrush final : public BrushTool {
+public:
+    CapturedScriptedBrush(std::string name, ScriptedBrushSettings settings, std::string source,
+                         std::vector<ScriptParameter> parameters,
+                         std::vector<ScriptParameterValue> values)
+        : name_(std::move(name)), settings_(settings), source_(std::move(source)),
+          parameters_(std::move(parameters)), values_(std::move(values)) {}
+    std::unique_ptr<BrushTool> Clone() const override {
+        return std::make_unique<CapturedScriptedBrush>(name_, settings_, source_, parameters_, values_);
+    }
+    std::string_view GetName() const override { return name_; }
+    bool IsContinuous() const override { return settings_.continuous; }
+    std::vector<std::size_t> Apply(const SphericalGridSnapshot& grid, glm::dvec3 center,
+                                  std::vector<float>& elevations, const BrushSettings& settings,
+                                  double elapsedSeconds) const override {
+        if (!tool_) {
+            auto tool = std::make_unique<ScriptedBrushTool>(name_);
+            tool->SetScript(source_, parameters_, values_);
+            tool->GetSettings() = settings_;
+            tool_ = std::move(tool);
+        }
+        return tool_->Apply(grid, center, elevations, settings, elapsedSeconds);
+    }
+private:
+    std::string name_;
+    ScriptedBrushSettings settings_;
+    std::string source_;
+    std::vector<ScriptParameter> parameters_;
+    std::vector<ScriptParameterValue> values_;
+    mutable std::unique_ptr<ScriptedBrushTool> tool_;
+};
 }
 
 void ScriptParameter::ValidateValue(const ScriptParameterValue& value) const {
@@ -111,6 +145,12 @@ void ScriptedBrushTool::ValidateParameters(const std::vector<ScriptParameter>& p
 
 ScriptedBrushTool::ScriptedBrushTool(std::string name) : name_(std::move(name)) {
     SetScript(DefaultScript, {});
+}
+
+std::unique_ptr<BrushTool> ScriptedBrushTool::Clone() const {
+    std::lock_guard lock(mutex_);
+    return std::make_unique<CapturedScriptedBrush>(
+        name_, settings_, script_->GetSource(), parameters_, parameterValues_);
 }
 
 std::string ScriptedBrushTool::GetScript() const {

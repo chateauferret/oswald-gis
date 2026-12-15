@@ -428,8 +428,43 @@ void ElevationRaster::ExportRaster(const std::filesystem::path& path, const Sphe
                                    RasterComputeBackend* compute,
                                    const std::filesystem::path& shaderDirectory,
                                    bool activeLayerOnly, LayerBitDepth bitDepth) {
+    ExportPrepared(path, CaptureExport(grid, activeLayerOnly), width, height, tiffSampleType,
+                   colorMap, selectionColorMap, compute, shaderDirectory, activeLayerOnly, bitDepth);
+}
+
+ElevationRaster::ExportInput ElevationRaster::CaptureExport(const SphericalGrid& grid,
+                                                           bool activeLayerOnly) {
     if (!grid.HasActiveLayer()) {
         throw std::logic_error("Activate an elevation layer before exporting.");
+    }
+    ExportInput input;
+    input.snapshot = grid.GetSnapshot();
+    input.elevations.resize(input.snapshot->GetVertices().size());
+    input.validity.resize(input.elevations.size());
+    for (std::size_t i = 0; i < input.elevations.size(); ++i) {
+        if (activeLayerOnly) {
+            const auto& layer = grid.GetElevationLayer();
+            input.validity[i] = layer.HasData(i);
+            input.elevations[i] = layer.GetValues()[i];
+        } else {
+            const auto value = grid.FindActiveCompositedElevation(i);
+            input.validity[i] = value.has_value();
+            input.elevations[i] = value.value_or(0.0F);
+        }
+    }
+    return input;
+}
+
+void ElevationRaster::ExportPrepared(const std::filesystem::path& path, ExportInput input,
+                                     int width, int height, TiffSampleType tiffSampleType,
+                                     const ColorMap* colorMap, const ColorMap* selectionColorMap,
+                                     RasterComputeBackend* compute,
+                                     const std::filesystem::path& shaderDirectory,
+                                     bool activeLayerOnly, LayerBitDepth bitDepth) {
+    if (!input.snapshot || input.elevations.size() != input.snapshot->GetVertices().size() ||
+        input.validity.size() != input.elevations.size() ||
+        std::any_of(input.validity.begin(), input.validity.end(), [](auto value) { return value > 1; })) {
+        throw std::invalid_argument("Export input does not match the terrain.");
     }
     if (width < 2 || width > 8192 || height < 1 || height > 4096 || width != height * 2) {
         throw std::invalid_argument("Export dimensions must be 2:1, up to 8192 by 4096.");
@@ -451,20 +486,9 @@ void ElevationRaster::ExportRaster(const std::filesystem::path& path, const Sphe
         tiffSampleType != TiffSampleType::Elevation16 && tiffSampleType != TiffSampleType::Elevation32) {
         throw std::invalid_argument("Unsupported TIFF sample type.");
     }
-    const auto snapshot = grid.GetSnapshot();
-    std::vector<float> elevations(snapshot->GetVertices().size());
-    std::vector<std::uint8_t> vertexValidity(elevations.size());
-    for (std::size_t i = 0; i < elevations.size(); ++i) {
-        if (activeLayerOnly) {
-            const auto& layer = grid.GetElevationLayer();
-            vertexValidity[i] = layer.HasData(i);
-            elevations[i] = layer.GetValues()[i];
-        } else {
-            const auto value = grid.FindActiveCompositedElevation(i);
-            vertexValidity[i] = value.has_value();
-            elevations[i] = value.value_or(0.0F);
-        }
-    }
+    const auto& snapshot = input.snapshot;
+    const auto& elevations = input.elevations;
+    const auto& vertexValidity = input.validity;
     std::vector<float> pixels(static_cast<std::size_t>(width) * height);
     std::vector<unsigned char> rgb(colorMap == nullptr ? 0 : pixels.size() * 3);
     std::vector<std::uint8_t> validity(pixels.size(), 1);

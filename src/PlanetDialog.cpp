@@ -122,8 +122,10 @@ bool PlanetDialog::Render(SphericalGrid& grid, GlobeRenderer& renderer, UndoStac
             request.densityColorMap = densityColorMapName_;
 
             if (apply(request)) {
-                grid.GetMetadata().description = pendingMetadata_.description;
-                grid.GetMetadata().author = pendingMetadata_.author;
+                auto metadata = grid.GetMetadata();
+                metadata.description = pendingMetadata_.description;
+                metadata.author = pendingMetadata_.author;
+                grid.SetMetadata(std::move(metadata));
                 ImGui::CloseCurrentPopup();
             }
         } catch (const std::exception& caught) {

@@ -51,7 +51,7 @@ public:
     std::string_view GetName() const { return name_; }
     void SetName(std::string name);
     std::string_view GetDescription() const { return description_; }
-    void SetDescription(std::string description) { description_ = std::move(description); }
+    void SetDescription(std::string description);
     LayerType GetType() const { return type_; }
     LayerBlendMode GetBlendMode() const { return blendMode_; }
     void SetBlendMode(LayerBlendMode blendMode);
@@ -63,14 +63,18 @@ public:
     void SetSelectionColorMap(std::string colorMap);
     LayerDataType GetDataType() const { return dataType_; }
     bool IsVisible() const { return visible_; }
-    void SetVisible(bool visible) { visible_ = visible; }
+    void SetVisible(bool visible);
     const std::shared_ptr<const LayerIdentity>& GetIdentity() const { return identity_; }
 
     virtual std::size_t GetValueCount() const = 0;
 
+protected:
+    void NotifyDocumentChange();
+
 private:
     friend class SphericalGrid;
     friend class ProjectFile;
+    std::uint64_t* documentRevision_ = nullptr;
     std::shared_ptr<const LayerIdentity> identity_ = std::make_shared<LayerIdentity>();
     std::string name_;
     std::string description_;

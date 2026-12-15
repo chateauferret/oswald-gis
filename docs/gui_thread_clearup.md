@@ -1,0 +1,6 @@
+The initial grid generation is already off the UI thread in main.cpp, and the main remaining stalls are in UI-triggered operation setup and the CPU raster-import path:
+
+1. High — CPU raster import blocks the UI. In UIManager.cpp, the CPU-backend branch loads the raster, samples it across the grid, and builds before/validity arrays directly in the dialog handler. Large imports can freeze the event loop. The GPU path already uses a background operation; the CPU path needs the same treatment.
+2. Medium — Brush-stroke startup does full-grid work synchronously. UIManager::StartBrushStroke builds preview.original from every vertex, duplicates it into working, and copies validity before launching the worker—which then builds its own full-grid state. This delays the first brush input and duplicates substantial work on the UI thread.
+3. Medium — Clipboard and paste startup copy full-grid arrays on the UI thread. UIManager::StartClipboard and UIManager::StartPasteCommit copy elevation and validity vectors before submitting their asynchronous calculations.
+4. Medium — Automation admission copies validity on the UI thread. main.cpp calls automationHost.Pump() on the UI thread. A mutation’s capture path then copies the full validity vector in OperationsService::CaptureTerrain or OperationsService::CaptureSelection, before the preparation worker starts.

@@ -42,6 +42,7 @@ public:
     static constexpr std::string_view DefaultScript = "fbm(x, y, z, 4, 2, 0.5, 6)";
 
     explicit ScriptedBrushTool(std::string name = "Custom");
+    std::unique_ptr<BrushTool> Clone() const override;
 
     std::string_view GetName() const override { return name_; }
     bool IsContinuous() const override { return settings_.continuous; }

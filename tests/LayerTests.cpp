@@ -97,7 +97,18 @@ void testLayerMetadataAndGridSynchronization() {
           "Immutable layer descriptions did not expose the stable identity.");
     check(grid.IsLayerIdValid(descriptions[0].id),
           "A live layer identity was not recognized.");
+    SphericalGrid other({1000, 0.0, 102});
+    check(grid.GetDocumentId() != other.GetDocumentId() &&
+              !other.IsLayerIdValid(descriptions[0].id),
+          "A layer identity was accepted by a different document.");
+    expectFailure([&] { grid.RestoreLayerStates(other.GetLayerStates(), "Elevation"); },
+                  "A layer stack from another document was accepted.");
+    check(grid.IsLayerIdValid(descriptions[0].id),
+          "Rejecting a foreign layer stack changed the current document.");
     auto& extra = grid.AddElevationLayer("Extra", "relief.map", "grayscale.map");
+    check(grid.GetLayerDescriptions()[0].validityCount == 0 &&
+              grid.GetLayerDescriptions()[0].siteCount == count,
+          "Layer description did not report the number of valid sites.");
     const auto extraId = extra.GetIdentity()->value;
     grid.RenameLayer("Extra", "Renamed");
     grid.MoveLayer("Renamed", 0);
@@ -122,6 +133,55 @@ void testLayerMetadataValidation() {
     expectFailure([&] { raster.SetOpacity(1.1F); }, "Layer accepted opacity above one.");
     expectFailure([&] { raster.SetOpacity(std::numeric_limits<float>::quiet_NaN()); },
                   "Layer accepted non-finite opacity.");
+}
+
+void testDocumentRevisions() {
+    SphericalGrid grid({1000, 0.0, 151});
+    const auto changed = [&](auto operation, const char* message) {
+        const auto before = grid.GetDocumentRevision();
+        operation();
+        check(grid.GetDocumentRevision() > before, message);
+    };
+    const auto initial = grid.GetDocumentRevision();
+    (void)grid.GetLayerDescriptions();
+    (void)grid.GetMetadata();
+    check(grid.GetDocumentRevision() == initial, "Queries changed the document revision.");
+
+    changed([&] { grid.RenameLayer("Elevation", "Terrain"); }, "Rename did not advance revision.");
+    changed([&] { grid.GetElevationLayer().SetDescription("A"); },
+            "Description did not advance revision.");
+    changed([&] { grid.GetElevationLayer().SetOpacity(0.5F); },
+            "Opacity did not advance revision.");
+    changed([&] { grid.GetElevationLayer().SetBlendMode(LayerBlendMode::Add); },
+            "Blend mode did not advance revision.");
+    changed([&] { grid.GetElevationLayer().SetColorMap("other.map"); },
+            "Colour map did not advance revision.");
+    changed([&] { grid.GetElevationLayer().SetSelectionColorMap("other.map"); },
+            "Selection colour map did not advance revision.");
+    changed([&] {
+        grid.GetElevationLayer().SetValidity(
+            std::vector<std::uint8_t>(grid.GetElevationLayer().GetValueCount(), 0));
+    }, "Validity did not advance revision.");
+    changed([&] { grid.SetPlanetRadius(2000.0); }, "Planet radius did not advance revision.");
+    changed([&] {
+        auto metadata = grid.GetMetadata();
+        metadata.author = "Author";
+        grid.SetMetadata(std::move(metadata));
+    }, "Project metadata did not advance revision.");
+    changed([&] { grid.AddElevationLayer("Extra", "default.map", "grayscale.map"); },
+            "Layer creation did not advance revision.");
+    changed([&] { grid.MoveLayer("Extra", 1); }, "Layer reorder did not advance revision.");
+    changed([&] { grid.SetActiveLayer("Terrain"); }, "Active layer did not advance revision.");
+    changed([&] { grid.SetLayerVisible("Extra", false); },
+            "Layer visibility did not advance revision.");
+    changed([&] { grid.DuplicateLayer("Terrain"); },
+            "Layer duplication did not advance revision.");
+    changed([&] { grid.RemoveLayer("Terrain copy"); },
+            "Layer removal did not advance revision.");
+    changed([&] { grid.DeactivateActiveLayer(); }, "Deactivation did not advance revision.");
+    const auto meshRevision = grid.GetMeshRevision();
+    changed([&] { grid.AdvanceMeshRevision(); }, "Mesh change did not advance document revision.");
+    check(grid.GetMeshRevision() > meshRevision, "Mesh revision did not advance.");
 }
 
 void testLayerStackOperationsAndIndependentData() {
@@ -210,8 +270,13 @@ void testMergeDown() {
     auto& other = grid.AddElevationLayer("Other", "default.map", "grayscale.map");
     other.SetOpacity(0.35F);
     other.SetBlendMode(LayerBlendMode::Custom);
+    const auto otherId = other.GetIdentity()->value;
     const auto states = grid.GetLayerStates();
+    grid.MergeDown("Other");
+    check(!grid.IsLayerIdValid(otherId), "Merged layer identity remained valid.");
     grid.RestoreLayerStates(states, "Elevation");
+    check(grid.IsLayerIdValid(otherId) && grid.ResolveLayerId(otherId).GetName() == "Other",
+          "Restoring layer history did not restore the original identity.");
     check(grid.GetLayers().size() == states.size() &&
               grid.GetActiveLayer().GetName() == "Elevation" &&
               !grid.GetElevationLayer().HasData(2) &&
@@ -386,6 +451,7 @@ int main() {
     try {
         testLayerMetadataAndGridSynchronization();
         testLayerMetadataValidation();
+        testDocumentRevisions();
         testLayerStackOperationsAndIndependentData();
         testMergeDown();
         testValidityResampling();

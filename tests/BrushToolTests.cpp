@@ -736,6 +736,7 @@ void testValidation() {
 
 class TestBrush final : public BrushTool {
 public:
+    std::unique_ptr<BrushTool> Clone() const override { return std::make_unique<TestBrush>(*this); }
     std::string_view GetName() const override { return "Test Brush"; }
     bool IsContinuous() const override { return false; }
     std::vector<std::size_t> Apply(const SphericalGridSnapshot&, glm::dvec3,
@@ -756,6 +757,16 @@ void testToolManager() {
     manager.RegisterTool(std::make_unique<PowerLawNoiseBrushTool>());
     manager.RegisterTool(std::make_unique<GaussianBlurBrushTool>());
     manager.RegisterTool(std::make_unique<ClampBrushTool>());
+    SphericalGrid cloneGrid({1000, 0.0, 17});
+    for (const auto& tool : manager.GetTools()) {
+        auto copy = tool->Clone();
+        std::vector<float> expected(cloneGrid.GetSnapshot()->GetVertices().size(), 100.0F);
+        auto actual = expected;
+        const auto expectedChanges = tool->Apply(*cloneGrid.GetSnapshot(), {0, 0, 1}, expected, {}, 0.5);
+        check(copy->GetName() == tool->GetName() && copy->IsContinuous() == tool->IsContinuous() &&
+              copy->Apply(*cloneGrid.GetSnapshot(), {0, 0, 1}, actual, {}, 0.5) == expectedChanges &&
+              actual == expected, "Native brush clone changed its settings or output.");
+    }
     check(manager.GetSelectedTool().GetName() == "Elevation Brush",
           "Manager did not select its default elevation brush.");
         check(manager.GetTools().size() == 8, "Manager did not register all built-in brush tools.");

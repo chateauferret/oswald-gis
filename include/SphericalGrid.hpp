@@ -97,8 +97,17 @@ public:
     const std::vector<GridVertex>& GetVertices() const { return vertices_; }
     const std::vector<HalfEdge>& GetHalfEdges() const { return halfEdges_; }
     const std::vector<std::uint32_t>& GetTriangleIndices() const { return triangleIndices_; }
+    std::shared_ptr<const void> GetGeometryIdentity() const { return spatialIndex_; }
+    // Conservative native bytes retained by the shared spatial index.
+    std::size_t GeometryRetainedBytesUpperBound() const;
+    // Includes the snapshot's allocated buffers and the shared spatial index.
+    std::size_t RetainedBytesUpperBound() const;
     const GridOptions& GetOptions() const { return options_; }
     bool HasSelection() const { return selectionActive_; }
+    // Reconstruct an immutable mesh received by a native preparation process.
+    static std::shared_ptr<const SphericalGridSnapshot> FromPreparationData(
+        const GridOptions& options, std::vector<GridVertex> vertices,
+        std::vector<std::uint32_t> triangles, bool selectionActive);
 
     std::size_t FindNearest(glm::dvec3 direction) const;
     std::vector<std::size_t> FindWithinRadius(
@@ -207,11 +216,13 @@ public:
     void InstallResampledGrid(ResampledGrid result);
     void SetElevations(std::span<const float> elevations);
     void SetElevations(ElevationLayer& layer, std::span<const float> elevations);
+    void SetLayerData(ElevationLayer& layer, std::span<const float> elevations,
+                      std::span<const std::uint8_t> validity);
     void SetPlanetRadius(double radiusKilometres);
     void SetSelectionWeights(std::span<const float> selectionWeights, bool active = true);
     std::shared_ptr<const SphericalGridSnapshot> GetSnapshot() const;
-    ProjectMetadata& GetMetadata() { return metadata_; }
     const ProjectMetadata& GetMetadata() const { return metadata_; }
+    void SetMetadata(ProjectMetadata metadata);
     const std::vector<std::unique_ptr<ElevationLayer>>& GetLayers() const { return layers_; }
     const ElevationLayer& GetElevationLayer() const { return *activeLayer_; }
     ElevationLayer& GetElevationLayer() { return *activeLayer_; }
@@ -252,6 +263,10 @@ private:
                                        bool resampleSelection) const;
     friend class ProjectFile;
     explicit SphericalGrid(std::nullptr_t) {}
+    static std::uint64_t AllocateDocumentId();
+    std::shared_ptr<const LayerIdentity> MakeLayerIdentity(std::uint64_t number) const;
+    std::shared_ptr<const LayerIdentity> AllocateLayerIdentity();
+    void BindLayerRevisions();
     ProjectMetadata metadata_;
     std::uint64_t documentId_ = 0;
     std::uint64_t documentRevision_ = 0;

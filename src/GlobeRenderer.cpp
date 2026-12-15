@@ -518,20 +518,56 @@ void GlobeRenderer::UpdateSelection(std::span<const GridVertex> vertices, bool a
         const LatencyProfileScope timing(LatencyStage::SelectionValidate);
         selectionWeights.reserve(vertices.size());
         for (const auto& vertex : vertices) {
-            if (!std::isfinite(vertex.selectionWeight) ||
-                vertex.selectionWeight < 0.0F || vertex.selectionWeight > 1.0F) {
-                throw std::invalid_argument("Selection weights must be finite and in the range [0, 1].");
-            }
             selectionWeights.push_back(vertex.selectionWeight);
+        }
+    }
+    UpdateSelectionWeights(selectionWeights, active);
+}
+
+void GlobeRenderer::UpdateSelectionWeights(std::span<const float> weights, bool active,
+                                           std::span<const std::size_t> changedIndices) {
+    if (weights.size() != vertexCount_ || weights.empty()) {
+        throw std::invalid_argument("Selection update must match the uploaded vertex count.");
+    }
+    std::vector<std::size_t> ordered(changedIndices.begin(), changedIndices.end());
+    {
+        const LatencyProfileScope timing(LatencyStage::SelectionValidate);
+        const auto valid = [&](std::size_t i) {
+            return i < weights.size() && std::isfinite(weights[i]) && weights[i] >= 0 && weights[i] <= 1;
+        };
+        if (ordered.empty()) {
+            for (std::size_t i = 0; i < weights.size(); ++i) {
+                if (!valid(i)) throw std::invalid_argument("Selection weights must be finite and in the range [0, 1].");
+            }
+        } else {
+            std::sort(ordered.begin(), ordered.end());
+            ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
+            for (const auto i : ordered) {
+                if (!valid(i)) throw std::invalid_argument("Changed selection weight index or value is invalid.");
+            }
+            if (selectionWeights_.size() != weights.size()) {
+                throw std::logic_error("Selection buffer has not been initialized.");
+            }
         }
     }
     {
         const LatencyProfileScope timing(LatencyStage::SelectionBufferUpload);
-        const auto bytes = bufferSize(std::span<const float>(selectionWeights));
-        glNamedBufferSubData(resources_.selectionBuffer, 0, bytes, selectionWeights.data());
+        if (ordered.empty()) {
+            glNamedBufferSubData(resources_.selectionBuffer, 0, bufferSize(weights), weights.data());
+            selectionWeights_.assign(weights.begin(), weights.end());
+        } else {
+            for (std::size_t cursor = 0; cursor < ordered.size();) {
+                const auto start = ordered[cursor];
+                auto end = cursor + 1;
+                while (end < ordered.size() && ordered[end] == ordered[end - 1] + 1) ++end;
+                glNamedBufferSubData(resources_.selectionBuffer, static_cast<GLintptr>(start * sizeof(float)),
+                                     bufferSize(weights.subspan(start, end - cursor)), weights.data() + start);
+                for (auto j = cursor; j < end; ++j) selectionWeights_[ordered[j]] = weights[ordered[j]];
+                cursor = end;
+            }
+        }
         checkGl("Updating globe selection");
     }
-    selectionWeights_ = std::move(selectionWeights);
     wireWeightsDirty_ = true;
     selectionActive_ = active;
 }

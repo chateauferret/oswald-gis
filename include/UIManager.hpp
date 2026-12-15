@@ -19,11 +19,16 @@
 #include <filesystem>
 #include <array>
 #include <cstdint>
+#include <condition_variable>
+#include <deque>
 #include <future>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -31,6 +36,7 @@
 
 class SphericalGrid;
 class RasterImportCommand;
+struct GLFWwindow;
 
 class UIManager {
 public:
@@ -45,11 +51,20 @@ public:
 
     bool Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 const glm::mat4& modelMatrix = glm::mat4(1.0F), float zoom = 1.0F);
+    // The host acquires this gate before capturing operation inputs and releases
+    // it only after preparation has stopped and commit/discard has completed.
+    // Both calls must run on the UI thread, between frames.
+    bool TryBeginAutomationEdit();
+    void EndAutomationEdit();
+    bool IsAutomationEditActive() const { return automationEditActive_; }
     const UndoStack& GetUndoStack() const { return undoStack_; }
+    OperationsService CreateOperationsService(SphericalGrid& grid, GlobeRenderer& renderer) {
+        return OperationsService(grid, renderer, undoStack_);
+    }
     bool IsBrushActive() const {
-        return pasteActive_ || transformMode_ != TransformMode::None ||
+        return !automationEditActive_ && !filterFuture_.valid() && !gpuFuture_.valid() && (pasteActive_ || transformMode_ != TransformMode::None ||
                stampActive_ || brushTools_.IsActive() ||
-               selectionMode_ != SelectionMode::None;
+               selectionMode_ != SelectionMode::None);
     }
     bool HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown, bool captureMouse,
                            bool altDown = false);
@@ -75,7 +90,58 @@ private:
         std::vector<float> scratch;
         std::vector<std::uint8_t> originalValidity;
         std::vector<std::uint8_t> workingValidity;
+        bool changed = false;
     };
+
+    void StartStamp(SphericalGrid& grid, glm::dvec3 centre);
+    void PollStamp(SphericalGrid& grid, GlobeRenderer& renderer);
+    void ReportStampError(std::string error);
+    std::future<Stroke> stampFuture_;
+    std::string stampDocument_, stampTarget_;
+    std::uint64_t stampRevision_ = 0, stampMeshRevision_ = 0;
+    bool stampDiscard_ = false, stampAwaitRelease_ = false;
+
+    enum class ClipboardOperation { Copy, Cut, Clear, Transform };
+    using EditCompletion = std::function<void(SphericalGrid&, GlobeRenderer&)>;
+    void StartEditJob(SphericalGrid& grid, std::string name,
+                      std::function<EditCompletion()> prepare);
+    void PollEditJob(SphericalGrid& grid, GlobeRenderer& renderer);
+    void StartClipboard(SphericalGrid& grid, ClipboardOperation operation);
+    void StartPasteCommit(SphericalGrid& grid, glm::dvec3 centre);
+    void ReportEditError(std::string error);
+    std::future<EditCompletion> editFuture_;
+    std::string editDocument_, editTarget_, editJobName_;
+    std::uint64_t editRevision_ = 0, editMeshRevision_ = 0;
+    bool editDiscard_ = false;
+
+    struct BrushDab {
+        std::unique_ptr<BrushTool> tool;
+        BrushSettings settings;
+        glm::dvec3 center;
+        double elapsed = 0;
+    };
+    struct BrushWork {
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::deque<BrushDab> dabs;
+        std::unordered_map<std::size_t, float> preview;
+        std::optional<std::string> error;
+        double applyMilliseconds = 0;
+        std::size_t changedCount = 0;
+        bool finish = false, discard = false;
+    };
+    static constexpr std::size_t maxPendingBrushDabs = 64;
+    void StartBrushStroke(SphericalGrid& grid);
+    void QueueBrushDab(const BrushTool& tool, BrushSettings settings,
+                       glm::dvec3 center, double elapsed);
+    void FinishBrushStroke(bool discard = false);
+    void PollBrushStroke(SphericalGrid& grid, GlobeRenderer& renderer);
+    std::shared_ptr<BrushWork> brushWork_;
+    std::future<Stroke> brushFuture_;
+    std::string brushDocument_, brushTarget_;
+    std::uint64_t brushRevision_ = 0, brushMeshRevision_ = 0;
+    bool brushFinishing_ = false, brushDiscard_ = false, brushAwaitRelease_ = false;
+    std::string brushBacklogError_;
 
     enum class SelectionMode { None, Radius, Polygon };
     enum class TransformMode { None, Move, Rotate, Scale };
@@ -83,9 +149,36 @@ private:
     struct SelectionStroke {
         std::vector<float> before;
         std::vector<float> working;
-        std::vector<GridVertex> renderVertices;
         bool wasActive = false;
+        bool changed = false;
     };
+
+    struct SelectionDab {
+        glm::dvec3 center;
+        SelectionSettings settings;
+    };
+    struct SelectionWork {
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::deque<SelectionDab> dabs;
+        std::optional<std::vector<float>> initial;
+        std::unordered_map<std::size_t, float> preview;
+        double milliseconds = 0;
+        std::size_t changedCount = 0;
+        bool finish = false, discard = false;
+    };
+    static constexpr std::size_t maxPendingSelectionDabs = 64;
+    void StartSelectionStroke(SphericalGrid& grid, bool additive,
+                              std::vector<glm::dvec3> polygon = {});
+    void QueueSelectionDab(glm::dvec3 center, SelectionSettings settings);
+    void FinishSelectionStroke(bool discard = false);
+    void PollSelectionStroke(SphericalGrid& grid, GlobeRenderer& renderer);
+    std::shared_ptr<SelectionWork> selectionWork_;
+    std::future<SelectionStroke> selectionFuture_;
+    std::string selectionDocument_, selectionTarget_, selectionError_;
+    std::uint64_t selectionRevision_ = 0, selectionMeshRevision_ = 0;
+    bool selectionFinishing_ = false, selectionDiscard_ = false, selectionAwaitRelease_ = false;
+    bool selectionActiveAfter_ = true;
 
     struct HistogramCacheEntry {
         std::uint64_t revision = std::numeric_limits<std::uint64_t>::max();
@@ -117,7 +210,7 @@ private:
     void BeginSelectionTransform(SphericalGrid& grid, bool copy);
     bool BeginSelectionDrag(SphericalGrid& grid, const glm::mat4& modelMatrix, float zoom);
     void SetTransformCursor() const;
-    void LoadStampImage(bool mask, const std::filesystem::path& path);
+    void LoadStampImage(bool mask, const std::filesystem::path& path, bool fromBrowser = false);
     void UpdateStampTexture();
     void UpdateEditBufferTexture();
     void BeginPaste();
@@ -144,6 +237,39 @@ private:
     void RenderAbsoluteMagnitudeNoiseDialog(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderOptimiseGridDialog(SphericalGrid& grid, GlobeRenderer& renderer);
     void ApplyTerrainFilter(const Filter& filter, SphericalGrid& grid, GlobeRenderer& renderer);
+    void StartFilter(const Filter& filter, SphericalGrid& grid, bool preview);
+    void PollFilter(SphericalGrid& grid, GlobeRenderer& renderer);
+    void RenderFilterProgress();
+    using GpuCompletion = std::function<void(SphericalGrid&, GlobeRenderer&)>;
+    enum class GpuErrorTarget { Project, ValueSelection, Raster };
+    void StartGpuOperation(SphericalGrid& grid, std::string name,
+                           std::function<GpuCompletion(ComputeContext&)> prepare,
+                           GpuErrorTarget errorTarget = GpuErrorTarget::Project,
+                           bool writesFile = false);
+    void PollGpuOperation(SphericalGrid& grid, GlobeRenderer& renderer);
+    void RenderGpuProgress();
+    void StartGpuSelection(SphericalGrid& grid, SelectionComputeOperation operation,
+                           std::vector<glm::dvec3> polygon = {});
+    void StartGpuRasterImport(SphericalGrid& grid, const std::filesystem::path& path);
+    void StartGpuExport(SphericalGrid& grid, const std::filesystem::path& path);
+    std::future<GpuCompletion> gpuFuture_;
+    GLFWwindow* gpuWindow_ = nullptr;
+    std::string gpuName_, gpuDocument_, gpuTarget_;
+    std::uint64_t gpuRevision_ = 0, gpuMeshRevision_ = 0;
+    GpuErrorTarget gpuErrorTarget_ = GpuErrorTarget::Project;
+    bool gpuDiscard_ = false, gpuWritesFile_ = false;
+    bool reopenRasterError_ = false;
+    struct FilterResult {
+        std::vector<float> before, after;
+        std::vector<std::uint8_t> beforeValidity, afterValidity;
+        std::shared_ptr<const SphericalGridSnapshot> snapshot;
+        bool changed = false;
+    };
+    std::future<FilterResult> filterFuture_;
+    GLFWwindow* filterWindow_ = nullptr;
+    std::string filterName_, filterDocument_, filterTarget_;
+    std::uint64_t filterRevision_ = 0, filterMeshRevision_ = 0;
+    bool filterPreview_ = false, filterDiscard_ = false;
     void RenderLayerPanel(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderLayerDisplayControls(ElevationLayer& layer, SphericalGrid& grid,
                                     GlobeRenderer& renderer, float width);
@@ -153,6 +279,7 @@ private:
     const ColorMap& GetColorMap(const std::string& name);
     void ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
                            const glm::mat4& modelMatrix, float zoom);
+    void RenderHoverReadout(const SphericalGrid& grid, const glm::mat4& modelMatrix, float zoom);
     void ProcessSelectionInput(SphericalGrid& grid, GlobeRenderer& renderer,
                                const glm::mat4& modelMatrix, float zoom);
     void SetSelectionMode(SelectionMode mode);
@@ -191,6 +318,8 @@ private:
     std::shared_ptr<const SphericalGridSnapshot> optimiseBefore_;
     bool gridCancelRequested_ = false;
     UndoStack undoStack_;
+    const std::thread::id uiThread_ = std::this_thread::get_id();
+    bool automationEditActive_ = false;
     BrushToolManager brushTools_;
     unsigned int selectedBrushControl_ = 0;
     bool selectedBrushControlIsSpin_ = false;
@@ -201,7 +330,6 @@ private:
     std::optional<Stroke> stroke_;
     SelectionMode selectionMode_ = SelectionMode::None;
     SelectionSettings selectionSettings_;
-    RadiusSelectionTool radiusSelectionTool_;
     std::optional<SelectionStroke> selectionStroke_;
     std::vector<glm::dvec3> polygonPoints_;
     bool polygonAdditive_ = false;
@@ -264,7 +392,6 @@ private:
     double pendingRaiseLowerRate_ = BrushSettings{}.raiseLowerRate;
     ComputeBackendPreference computeBackendPreference_ = ComputeBackendPreference::Auto;
     ComputeBackendPreference pendingComputeBackend_ = ComputeBackendPreference::Auto;
-    std::unique_ptr<ComputeContext> computeContext_;
     std::unordered_map<const ElevationLayer*, HistogramCacheEntry> histogramCache_;
     CameraController* camera_ = nullptr;
     bool viewportWireframe_ = false;
@@ -277,7 +404,7 @@ private:
     enum class RasterDialogTarget { Global, Stamp, StampMask };
     RasterDialogTarget rasterDialogTarget_ = RasterDialogTarget::Global;
     bool stampActive_ = false;
-    std::unique_ptr<EditBuffer> editBuffer_;
+    std::shared_ptr<const EditBuffer> editBuffer_;
     bool pasteActive_ = false;
     bool pasteDragActive_ = false;
     bool pastePointerDown_ = false;
@@ -298,10 +425,15 @@ private:
     bool pastePreviousStampActive_ = false;
     bool pastePreviousBrushActive_ = false;
     SelectionMode pastePreviousSelectionMode_ = SelectionMode::None;
-    std::vector<float> pasteSourceWeights_;
-    std::unique_ptr<EditBuffer> pastePreviousBuffer_;
+    std::shared_ptr<const std::vector<float>> pasteSourceWeights_;
+    std::shared_ptr<const EditBuffer> pastePreviousBuffer_;
     GLuint editBufferTexture_ = 0;
     bool editBufferTextureDirty_ = true;
+    struct EditTexture {
+        std::shared_ptr<const EditBuffer> buffer;
+        std::vector<unsigned char> pixels;
+    };
+    std::future<EditTexture> editTextureFuture_;
     std::string editBufferError_;
     StampSettings stampSettings_;
     enum class StampScaleUnit { Kilometres, Miles, Degrees };
@@ -309,8 +441,23 @@ private:
     double stampScale_ = 1.0;
     std::string stampPath_;
     std::string stampMaskPath_;
-    std::optional<StampRaster> stampImage_;
-    std::optional<StampRaster> stampMask_;
+    std::shared_ptr<const StampRaster> stampImage_;
+    std::shared_ptr<const StampRaster> stampMask_;
+    struct StampLoad {
+        std::shared_ptr<const StampRaster> image;
+        std::filesystem::path path;
+        bool mask;
+    };
+    struct StampTexture {
+        int width, height;
+        std::vector<unsigned char> pixels;
+    };
+    void PollStampLoad();
+    std::future<StampLoad> stampLoadFuture_;
+    bool stampLoadingMask_ = false;
+    bool stampLoadFromBrowser_ = false;
+    std::filesystem::path stampLoadingPath_;
+    std::future<StampTexture> stampTextureFuture_;
     std::string stampError_;
     GLuint stampTexture_ = 0;
     bool stampTextureDirty_ = true;

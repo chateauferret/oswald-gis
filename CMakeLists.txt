@@ -124,7 +124,7 @@ FetchContent_MakeAvailable(exprtk)
 add_library(exprtk INTERFACE)
 target_include_directories(exprtk SYSTEM INTERFACE "${exprtk_SOURCE_DIR}")
 
-# toml++ parses brush script files; it is only included by BrushScriptFile.cpp.
+# toml++ parses brush script and application configuration files.
 FetchContent_Declare(
     tomlplusplus
     GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
@@ -135,6 +135,10 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(tomlplusplus)
 add_library(tomlplusplus_header INTERFACE)
 target_include_directories(tomlplusplus_header SYSTEM INTERFACE "${tomlplusplus_SOURCE_DIR}/include")
+
+add_library(oswald_config STATIC src/ApplicationConfig.cpp)
+target_include_directories(oswald_config PUBLIC include)
+target_link_libraries(oswald_config PRIVATE tomlplusplus_header)
 
 find_package(OpenGL REQUIRED)
 find_package(Threads REQUIRED)
@@ -172,6 +176,29 @@ add_library(oswald_view STATIC src/GlobeRenderer.cpp src/ComputeContext.cpp)
 target_include_directories(oswald_view PUBLIC include)
 target_link_libraries(oswald_view PUBLIC oswald_model glad_gl_core_45)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    FetchContent_Declare(
+        nlohmann_json
+        GIT_REPOSITORY https://github.com/nlohmann/json.git
+        GIT_TAG v3.11.3
+        GIT_SHALLOW TRUE
+    )
+    set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(nlohmann_json)
+    add_library(oswald_automation_transport STATIC
+        src/AutomationTransport.cpp src/AutomationUnixTransport.cpp src/AutomationOwnership.cpp
+        src/AutomationHandshake.cpp src/AutomationConnection.cpp src/AutomationWorker.cpp
+        src/AutomationHost.cpp src/AutomationMutation.cpp src/AutomationNativeProcess.cpp
+        src/AutomationRunLog.cpp)
+    target_include_directories(oswald_automation_transport PUBLIC include)
+    target_link_libraries(oswald_automation_transport PUBLIC oswald_operations
+        PRIVATE nlohmann_json::nlohmann_json oswald_scripting)
+    target_compile_definitions(oswald_automation_transport PRIVATE
+        OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes")
+    add_executable(oswald_native_worker src/NativePreparationMain.cpp)
+    target_link_libraries(oswald_native_worker PRIVATE oswald_automation_transport)
+endif()
+
 set(OSWALD_RESOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/resources")
 foreach(resource shaders/globe.vert shaders/globe_vertex_only.vert shaders/globe.geom shaders/globe.frag shaders/wire.vert
                  shaders/wire.geom shaders/wire.frag shaders/elevation.comp)
@@ -198,6 +225,7 @@ target_compile_definitions(oswald_gis PRIVATE
     GLFW_INCLUDE_NONE
     OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}"
     OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes"
+    OSWALD_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/assets/oswald.toml"
 )
 target_link_libraries(oswald_gis PRIVATE
     oswald_view
@@ -205,6 +233,7 @@ target_link_libraries(oswald_gis PRIVATE
     oswald_operations
     oswald_scripting
     oswald_controller
+    oswald_config
     glfw
     glad_gl_core_45
     glm::glm
@@ -213,6 +242,11 @@ target_link_libraries(oswald_gis PRIVATE
     OpenGL::GL
     Threads::Threads
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_dependencies(oswald_gis oswald_native_worker)
+    target_link_libraries(oswald_gis PRIVATE oswald_automation_transport)
+    target_compile_definitions(oswald_gis PRIVATE OSWALD_AUTOMATION_HOST)
+endif()
 
 include(CTest)
 add_executable(compute_benchmarks tests/ComputeBenchmarks.cpp)
@@ -221,6 +255,54 @@ target_compile_definitions(compute_benchmarks PRIVATE
     OSWALD_BENCHMARK_COLORMAP="${CMAKE_CURRENT_SOURCE_DIR}/assets/colormaps/default.map")
 if(BUILD_TESTING)
     find_package(Threads REQUIRED)
+    add_executable(application_config_tests tests/ApplicationConfigTests.cpp)
+    target_link_libraries(application_config_tests PRIVATE oswald_config)
+    target_compile_definitions(application_config_tests PRIVATE
+        OSWALD_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/assets/oswald.toml")
+    add_test(NAME application_config COMMAND application_config_tests)
+    set_tests_properties(application_config PROPERTIES LABELS cpu TIMEOUT 30)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(automation_run_log_tests tests/AutomationRunLogTests.cpp)
+        target_link_libraries(automation_run_log_tests PRIVATE oswald_automation_transport)
+        add_test(NAME automation_run_log COMMAND automation_run_log_tests)
+        set_tests_properties(automation_run_log PROPERTIES LABELS "cpu;automation" TIMEOUT 30)
+        add_executable(automation_native_process_tests tests/AutomationNativeProcessTests.cpp)
+        target_link_libraries(automation_native_process_tests PRIVATE oswald_automation_transport
+            oswald_scripting)
+        target_compile_definitions(automation_native_process_tests PRIVATE
+            OSWALD_NATIVE_WORKER="$<TARGET_FILE:oswald_native_worker>"
+            OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes")
+        add_dependencies(automation_native_process_tests oswald_native_worker)
+        add_test(NAME automation_native_process COMMAND automation_native_process_tests)
+        set_tests_properties(automation_native_process PROPERTIES LABELS "cpu;automation" TIMEOUT 120)
+        add_executable(automation_worker_fixture tests/AutomationWorkerFixture.cpp)
+        target_link_libraries(automation_worker_fixture PRIVATE oswald_automation_transport)
+        add_executable(automation_mutation_tests tests/AutomationMutationTests.cpp)
+        target_link_libraries(automation_mutation_tests PRIVATE oswald_automation_transport
+            glfw nlohmann_json::nlohmann_json)
+        target_compile_definitions(automation_mutation_tests PRIVATE GLFW_INCLUDE_NONE
+            OSWALD_NATIVE_WORKER="$<TARGET_FILE:oswald_native_worker>"
+            OSWALD_WORKER_FIXTURE="$<TARGET_FILE:automation_worker_fixture>"
+            OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}")
+        add_dependencies(automation_mutation_tests oswald_native_worker automation_worker_fixture)
+        add_test(NAME automation_mutations COMMAND automation_mutation_tests)
+        set_tests_properties(automation_mutations PROPERTIES LABELS "gpu;automation" TIMEOUT 120)
+        add_executable(automation_transport_tests tests/AutomationTransportTests.cpp)
+        target_link_libraries(automation_transport_tests PRIVATE oswald_automation_transport)
+        add_test(NAME automation_transport COMMAND automation_transport_tests)
+        set_tests_properties(automation_transport PROPERTIES LABELS "cpu;automation" TIMEOUT 30)
+        add_executable(automation_handshake_tests tests/AutomationHandshakeTests.cpp)
+        target_link_libraries(automation_handshake_tests PRIVATE oswald_automation_transport nlohmann_json::nlohmann_json)
+        add_test(NAME automation_handshake COMMAND automation_handshake_tests)
+        set_tests_properties(automation_handshake PROPERTIES LABELS "cpu;automation" TIMEOUT 30)
+        add_executable(automation_query_tests tests/AutomationQueryTests.cpp)
+        target_link_libraries(automation_query_tests PRIVATE oswald_automation_transport
+            oswald_operations glfw nlohmann_json::nlohmann_json)
+        target_compile_definitions(automation_query_tests PRIVATE GLFW_INCLUDE_NONE
+            OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}")
+        add_test(NAME automation_queries COMMAND automation_query_tests)
+        set_tests_properties(automation_queries PROPERTIES LABELS "gpu;automation" TIMEOUT 60)
+    endif()
     add_executable(globe_shader_equivalence tests/GlobeShaderEquivalence.cpp)
     target_link_libraries(globe_shader_equivalence PRIVATE oswald_view glfw)
     target_compile_definitions(globe_shader_equivalence PRIVATE GLFW_INCLUDE_NONE
@@ -398,6 +480,24 @@ if(BUILD_TESTING)
     set_tests_properties(affine_transform_ui PROPERTIES LABELS gpu TIMEOUT 120)
     add_test(NAME no_data_editing_ui COMMAND ui_manager_tests --no-data-editing)
     set_tests_properties(no_data_editing_ui PROPERTIES LABELS gpu TIMEOUT 30)
+    add_test(NAME operations_service_ui COMMAND ui_manager_tests --operations-service)
+    set_tests_properties(operations_service_ui PROPERTIES LABELS "gpu;automation" TIMEOUT 60)
+    add_test(NAME automation_ui_gate COMMAND ui_manager_tests --automation-gate)
+    set_tests_properties(automation_ui_gate PROPERTIES LABELS "gpu;automation" TIMEOUT 60)
+    add_test(NAME background_filters_ui COMMAND ui_manager_tests --background-filters)
+    set_tests_properties(background_filters_ui PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME background_brushes_ui COMMAND ui_manager_tests --background-brushes)
+    set_tests_properties(background_brushes_ui PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME background_selection_ui COMMAND ui_manager_tests --background-selection)
+    set_tests_properties(background_selection_ui PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME background_stamps_ui COMMAND ui_manager_tests --background-stamps)
+    set_tests_properties(background_stamps_ui PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME background_paste_ui COMMAND ui_manager_tests --background-paste)
+    set_tests_properties(background_paste_ui PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME background_gpu_ui COMMAND ui_manager_tests --background-gpu)
+    set_tests_properties(background_gpu_ui PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME gpu_dialogs_ui COMMAND ui_manager_tests --gpu-dialogs)
+    set_tests_properties(gpu_dialogs_ui PROPERTIES LABELS gpu TIMEOUT 90)
     add_test(NAME layer_export_ui COMMAND ui_manager_tests --layer-export)
     set_tests_properties(layer_export_ui PROPERTIES LABELS gpu TIMEOUT 60)
     add_test(NAME layer_borders_ui COMMAND ui_manager_tests --layer-borders)

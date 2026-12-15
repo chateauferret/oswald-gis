@@ -363,6 +363,8 @@ double CompiledScript::Evaluate() const {
     }
     try {
         return state_->expression.value();
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (const ScriptError&) {
         throw;
     } catch (const std::exception& error) {

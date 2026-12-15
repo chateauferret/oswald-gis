@@ -1,0 +1,3 @@
+# Limits for automation operations, in mebibytes (MiB).
+automation_preparation_limit_mib = 1024
+automation_history_limit_mib = 2048

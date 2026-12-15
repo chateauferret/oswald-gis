@@ -150,6 +150,8 @@ std::optional<double> TrySampleGaussian(const SphericalGridSnapshot& grid,
 class BrushTool {
 public:
     virtual ~BrushTool() = default;
+    // Independent settings/engine for worker execution, never a live UI tool.
+    virtual std::unique_ptr<BrushTool> Clone() const = 0;
     virtual std::string_view GetName() const = 0;
     // Continuous tools accumulate while held; others apply once per stroke.
     virtual bool IsContinuous() const = 0;
@@ -161,6 +163,7 @@ public:
 
 class ElevationBrushTool final : public BrushTool {
 public:
+    std::unique_ptr<BrushTool> Clone() const override { return std::make_unique<ElevationBrushTool>(*this); }
     std::string_view GetName() const override { return "Elevation Brush"; }
     bool IsContinuous() const override { return false; }
     std::vector<std::size_t> Apply(
@@ -171,6 +174,7 @@ public:
 
 class RaiseLowerBrushTool final : public BrushTool {
 public:
+    std::unique_ptr<BrushTool> Clone() const override { return std::make_unique<RaiseLowerBrushTool>(*this); }
     std::string_view GetName() const override { return "Raise/Lower Brush"; }
     bool IsContinuous() const override { return true; }
     std::vector<std::size_t> Apply(
@@ -181,6 +185,7 @@ public:
 
 class SimplexNoiseBrushTool final : public BrushTool {
 public:
+    std::unique_ptr<BrushTool> Clone() const override { return std::make_unique<SimplexNoiseBrushTool>(*this); }
     std::string_view GetName() const override { return "Simplex Noise"; }
     bool IsContinuous() const override { return false; }
     std::vector<std::size_t> Apply(
@@ -196,6 +201,7 @@ private:
 
 class ValueNoiseBrushTool final : public BrushTool {
 public:
+    std::unique_ptr<BrushTool> Clone() const override { return std::make_unique<ValueNoiseBrushTool>(*this); }
     std::string_view GetName() const override { return "Value Noise"; }
     bool IsContinuous() const override { return false; }
     std::vector<std::size_t> Apply(
@@ -211,6 +217,7 @@ private:
 
 class RidgeNoiseBrushTool final : public BrushTool {
 public:
+    std::unique_ptr<BrushTool> Clone() const override { return std::make_unique<RidgeNoiseBrushTool>(*this); }
     std::string_view GetName() const override { return "Ridge Noise"; }
     bool IsContinuous() const override { return false; }
     std::vector<std::size_t> Apply(
@@ -226,6 +233,7 @@ private:
 
 class PowerLawNoiseBrushTool final : public BrushTool {
 public:
+    std::unique_ptr<BrushTool> Clone() const override;
     double Sample(glm::dvec3 position, const PowerLawNoiseSettings& parameters) const;
     std::string_view GetName() const override { return "Power-Law Spectral Noise"; }
     bool IsContinuous() const override { return false; }
@@ -247,6 +255,7 @@ private:
 
 class GaussianBlurBrushTool final : public BrushTool {
 public:
+    std::unique_ptr<BrushTool> Clone() const override { return std::make_unique<GaussianBlurBrushTool>(*this); }
     std::string_view GetName() const override { return "Gaussian Blur"; }
     bool IsContinuous() const override { return false; }
     std::vector<std::size_t> Apply(
@@ -262,6 +271,7 @@ private:
 
 class ClampBrushTool final : public BrushTool {
 public:
+    std::unique_ptr<BrushTool> Clone() const override { return std::make_unique<ClampBrushTool>(*this); }
     std::string_view GetName() const override { return "Clamp"; }
     bool IsContinuous() const override { return false; }
     std::vector<std::size_t> Apply(

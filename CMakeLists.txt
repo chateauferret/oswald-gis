@@ -164,6 +164,10 @@ add_library(oswald_controller STATIC src/CameraController.cpp)
 target_include_directories(oswald_controller PUBLIC include)
 target_link_libraries(oswald_controller PUBLIC glm::glm)
 
+add_library(oswald_operations STATIC src/OperationsService.cpp)
+target_include_directories(oswald_operations PUBLIC include)
+target_link_libraries(oswald_operations PUBLIC oswald_model oswald_view)
+
 add_library(oswald_view STATIC src/GlobeRenderer.cpp src/ComputeContext.cpp)
 target_include_directories(oswald_view PUBLIC include)
 target_link_libraries(oswald_view PUBLIC oswald_model glad_gl_core_45)
@@ -198,6 +202,7 @@ target_compile_definitions(oswald_gis PRIVATE
 target_link_libraries(oswald_gis PRIVATE
     oswald_view
     oswald_model
+    oswald_operations
     oswald_scripting
     oswald_controller
     glfw
@@ -239,7 +244,7 @@ if(BUILD_TESTING)
     add_executable(cursor_latency_profile tests/CursorLatencyProfile.cpp src/UIManager.cpp
         src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
     target_link_libraries(cursor_latency_profile PRIVATE
-        oswald_view oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
+        oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
     target_compile_definitions(cursor_latency_profile PRIVATE
         GLFW_INCLUDE_NONE
         OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes"
@@ -375,7 +380,7 @@ if(BUILD_TESTING)
     add_executable(ui_manager_tests tests/UIManagerTests.cpp src/UIManager.cpp src/ViewportControls.cpp
         src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
     target_include_directories(ui_manager_tests PRIVATE src)
-    target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
+    target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
     target_compile_definitions(ui_manager_tests PRIVATE
         GLFW_INCLUDE_NONE
         OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes"
@@ -425,7 +430,7 @@ if(BUILD_TESTING)
     set_tests_properties(glacial_link_probe PROPERTIES LABELS gpu TIMEOUT 45)
 
     add_executable(automation_baseline_tests tests/AutomationBaselineTests.cpp)
-    target_link_libraries(automation_baseline_tests PRIVATE oswald_model oswald_scripting)
+    target_link_libraries(automation_baseline_tests PRIVATE oswald_model oswald_operations oswald_scripting)
     add_test(NAME automation_baseline_ui COMMAND automation_baseline_tests)
     set_tests_properties(automation_baseline_ui PROPERTIES LABELS "cpu;automation" TIMEOUT 60)
 endif()

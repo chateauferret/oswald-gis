@@ -91,6 +91,22 @@ void testLayerMetadataAndGridSynchronization() {
     grid.SetActiveLayer("Elevation");
     check(grid.HasActiveLayer() && grid.GetLayers()[0]->IsVisible(),
           "Activating a hidden layer did not make it visible.");
+    const auto descriptions = grid.GetLayerDescriptions();
+    check(descriptions.size() == 1 && descriptions[0].id ==
+              grid.GetLayers()[0]->GetIdentity()->value,
+          "Immutable layer descriptions did not expose the stable identity.");
+    check(grid.IsLayerIdValid(descriptions[0].id),
+          "A live layer identity was not recognized.");
+    auto& extra = grid.AddElevationLayer("Extra", "relief.map", "grayscale.map");
+    const auto extraId = extra.GetIdentity()->value;
+    grid.RenameLayer("Extra", "Renamed");
+    grid.MoveLayer("Renamed", 0);
+    check(grid.IsLayerIdValid(extraId) &&
+              grid.ResolveLayerId(extraId).GetName() == "Renamed",
+          "Rename or reorder invalidated a stable layer identity.");
+    grid.RemoveLayer("Renamed");
+    check(!grid.IsLayerIdValid(extraId),
+          "Deleting a layer left a stale identity valid.");
 }
 
 void testLayerMetadataValidation() {

@@ -3,6 +3,7 @@
 #include <libqhull_r/qhull_ra.h>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <unordered_set>
 
 namespace {
+std::atomic<std::uint64_t> nextDocumentId{1};
 
 glm::dvec3 unitDirection(glm::dvec3 direction) {
     if (!std::isfinite(direction.x) || !std::isfinite(direction.y) ||
@@ -1398,12 +1400,64 @@ std::vector<std::size_t> SphericalGridSnapshot::FindWithinRadius(
 }
 
 SphericalGrid::SphericalGrid(const GridOptions& options, GridGenerationControl* control) {
+    documentId_ = nextDocumentId.fetch_add(1);
     auto elevationLayer = std::make_unique<ElevationLayer>();
+    elevationLayer->identity_ = std::make_shared<const LayerIdentity>(
+        LayerIdentity{"L" + std::to_string(nextLayerId_), nextLayerId_++});
     activeLayer_ = elevationLayer.get();
     layers_.push_back(std::move(elevationLayer));
     auto snapshot = std::make_shared<const SphericalGridSnapshot>(options, control);
     activeLayer_->SetElevations(std::vector<float>(snapshot->GetVertices().size(), 0.0F));
     snapshot_.store(std::move(snapshot));
+}
+
+std::string SphericalGrid::GetDocumentId() const {
+    return "D" + std::to_string(documentId_);
+}
+
+std::vector<SphericalGrid::LayerDescription> SphericalGrid::GetLayerDescriptions() const {
+    std::vector<LayerDescription> descriptions;
+    descriptions.reserve(layers_.size());
+    for (const auto& layer : layers_) {
+        descriptions.push_back({
+            layer->GetIdentity()->value,
+            std::string(layer->GetName()),
+            std::string(layer->GetDescription()),
+            layer->IsVisible(),
+            layer->GetOpacity(),
+            layer->GetBlendMode(),
+            std::string(layer->GetColorMap()),
+            std::string(layer->GetSelectionColorMap()),
+            layer->GetDataType(),
+            layer->GetValueCount(),
+            layer->GetValidity().size()
+        });
+    }
+    return descriptions;
+}
+
+bool SphericalGrid::IsLayerIdValid(std::string_view id) const {
+    return std::any_of(layers_.begin(), layers_.end(), [&](const auto& layer) {
+        return layer->GetIdentity() && layer->GetIdentity()->value == id;
+    });
+}
+
+const ElevationLayer& SphericalGrid::ResolveLayerId(std::string_view id) const {
+    const auto found = std::find_if(layers_.begin(), layers_.end(), [&](const auto& layer) {
+        return layer->GetIdentity() && layer->GetIdentity()->value == id;
+    });
+    if (found == layers_.end()) {
+        throw std::invalid_argument("Stale or unknown document-scoped layer ID.");
+    }
+    return **found;
+}
+
+void SphericalGrid::AdvanceDocumentRevision() {
+    ++documentRevision_;
+}
+
+void SphericalGrid::AdvanceMeshRevision() {
+    ++meshRevision_;
 }
 
 void SphericalGrid::GenerateGrid(const GridOptions& options) {
@@ -1414,6 +1468,8 @@ void SphericalGrid::GenerateGrid(const GridOptions& options) {
         layer->SetValidity(std::vector<std::uint8_t>(elevations.size(), 1));
     }
     snapshot_.store(std::move(snapshot));
+    ++documentRevision_;
+    ++meshRevision_;
 }
 
 void SphericalGrid::InstallSnapshot(std::shared_ptr<const SphericalGridSnapshot> snapshot) {
@@ -1445,6 +1501,8 @@ void SphericalGrid::InstallSnapshot(std::shared_ptr<const SphericalGridSnapshot>
         layer->SetValidity(validity);
     }
     snapshot_.store(std::move(snapshot));
+    ++documentRevision_;
+    ++meshRevision_;
 }
 
 SphericalGrid::ResampledGrid SphericalGrid::PrepareResampledGrid(
@@ -1540,6 +1598,8 @@ void SphericalGrid::InstallResampledGrid(ResampledGrid result) {
         ++layers_[i]->validityRevision_;
     }
     snapshot_.store(std::move(result.snapshot));
+    ++documentRevision_;
+    ++meshRevision_;
 }
 
 void SphericalGrid::SetPlanetRadius(double radiusKilometres) {
@@ -1579,11 +1639,13 @@ void SphericalGrid::SetElevations(ElevationLayer& layer, std::span<const float> 
     }
     if (&layer != activeLayer_) {
         layer.SetElevations(elevations);
+        ++documentRevision_;
         return;
     }
     auto snapshot = std::make_shared<const SphericalGridSnapshot>(*current, elevations);
     layer.SetElevations(elevations);
     snapshot_.store(std::move(snapshot));
+    ++documentRevision_;
 }
 
 void SphericalGrid::SetSelectionWeights(std::span<const float> selectionWeights,
@@ -1603,6 +1665,7 @@ void SphericalGrid::SetSelectionWeights(std::span<const float> selectionWeights,
     snapshot_.store(std::make_shared<const SphericalGridSnapshot>(
         *current, elevations, std::vector<float>(selectionWeights.begin(), selectionWeights.end()),
         active));
+    ++documentRevision_;
 }
 
 std::shared_ptr<const SphericalGridSnapshot> SphericalGrid::GetSnapshot() const {
@@ -1726,6 +1789,8 @@ ElevationLayer& SphericalGrid::AddElevationLayer(std::string name, std::string c
     auto layer = std::make_unique<ElevationLayer>(std::move(name), std::move(colorMap),
                                                    std::move(selectionColorMap),
                                                    std::move(values));
+    layer->identity_ = std::make_shared<const LayerIdentity>(
+        LayerIdentity{"L" + std::to_string(nextLayerId_), nextLayerId_++});
     layer->SetValidity(std::vector<std::uint8_t>(vertexCount, 0));
     auto* result = layer.get();
     const auto current = GetSnapshot();
@@ -1774,6 +1839,8 @@ ElevationLayer& SphericalGrid::DuplicateLayer(std::string_view name) {
     duplicate->SetOpacity(source.GetOpacity());
     duplicate->SetVisible(source.IsVisible());
     duplicate->SetValidity(source.GetValidity());
+    duplicate->identity_ = std::make_shared<const LayerIdentity>(
+        LayerIdentity{"L" + std::to_string(nextLayerId_), nextLayerId_++});
 
     auto* result = duplicate.get();
     const auto index = static_cast<std::size_t>(std::distance(layers_.begin(), found));

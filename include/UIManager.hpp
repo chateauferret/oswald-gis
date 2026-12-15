@@ -14,6 +14,7 @@
 #include "UndoStack.hpp"
 #include "PlanetDialog.hpp"
 #include "CameraController.hpp"
+#include "OperationsService.hpp"
 
 #include <filesystem>
 #include <array>

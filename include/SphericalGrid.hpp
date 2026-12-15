@@ -161,6 +161,20 @@ struct ProjectMetadata {
 
 class SphericalGrid {
 public:
+    struct LayerDescription {
+        std::string id;
+        std::string name;
+        std::string description;
+        bool visible = true;
+        float opacity = 1.0F;
+        LayerBlendMode blendMode = LayerBlendMode::Overlay;
+        std::string colorMap;
+        std::string selectionColorMap;
+        LayerDataType dataType = LayerDataType::Float32;
+        std::size_t siteCount = 0;
+        std::size_t validityCount = 0;
+    };
+
     struct ElevationLayerState {
         std::string name;
         std::string description;
@@ -223,6 +237,15 @@ public:
     void RemoveLayer(std::string_view name);
     void MoveLayer(std::string_view name, std::size_t newIndex);
 
+    std::string GetDocumentId() const;
+    std::uint64_t GetDocumentRevision() const { return documentRevision_; }
+    std::uint64_t GetMeshRevision() const { return meshRevision_; }
+    std::vector<LayerDescription> GetLayerDescriptions() const;
+    const ElevationLayer& ResolveLayerId(std::string_view id) const;
+    bool IsLayerIdValid(std::string_view id) const;
+    void AdvanceDocumentRevision();
+    void AdvanceMeshRevision();
+
 private:
     ResampledGrid PrepareResampledGrid(std::shared_ptr<SphericalGridSnapshot> target,
                                        GridGenerationControl* control,
@@ -230,6 +253,10 @@ private:
     friend class ProjectFile;
     explicit SphericalGrid(std::nullptr_t) {}
     ProjectMetadata metadata_;
+    std::uint64_t documentId_ = 0;
+    std::uint64_t documentRevision_ = 0;
+    std::uint64_t meshRevision_ = 0;
+    std::uint64_t nextLayerId_ = 1;
     std::atomic<std::shared_ptr<const SphericalGridSnapshot>> snapshot_;
     std::vector<std::unique_ptr<ElevationLayer>> layers_;
     ElevationLayer* activeLayer_ = nullptr;

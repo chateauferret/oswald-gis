@@ -1224,28 +1224,10 @@ void UIManager::RenderScriptEditor(ScriptedBrushTool& tool) {
 
 void UIManager::FillSelection(SphericalGrid& grid, GlobeRenderer& renderer) {
     try {
-        const auto snapshot = grid.GetSnapshot();
-        std::vector<float> before;
-        before.reserve(snapshot->GetVertices().size());
-        for (const auto& vertex : snapshot->GetVertices()) {
-            before.push_back(vertex.elevation);
-        }
-        auto after = before;
         auto settings = brushTools_.GetSettings();
         settings.coverage = BrushCoverage::Selection;
-        const auto& tool = brushTools_.GetSelectedTool();
-        const auto validity = grid.GetElevationLayer().GetValidity();
-        std::vector<std::uint8_t> beforeValidity(validity.begin(), validity.end());
-        auto afterValidity = beforeValidity;
-        settings.validity = beforeValidity;
-        settings.writeNoData = true;
-        const auto changed = tool.Apply(*snapshot, {0.0, 0.0, 1.0}, after, settings, 1.0);
-        for (const auto index : changed) afterValidity[index] = 1;
-        if (before != after || beforeValidity != afterValidity) {
-            undoStack_.Execute(std::make_unique<BrushStrokeCommand>(
-                grid, renderer, std::move(before), std::move(after),
-                std::move(beforeValidity), std::move(afterValidity)));
-        }
+        OperationsService operations(grid, renderer, undoStack_);
+        operations.FillElevation(brushTools_.GetSelectedTool(), settings, 1.0);
         brushError_.clear();
     } catch (const std::exception& error) {
         brushError_ = std::string("Fill selection failed: ") + error.what();
@@ -2161,31 +2143,24 @@ void UIManager::RenderValueSelectionDialog(SphericalGrid& grid,
                 if (selectionLowerBound_ > selectionUpperBound_) {
                     std::swap(selectionLowerBound_, selectionUpperBound_);
                 }
-                const auto snapshot = grid.GetSnapshot();
-                std::vector<float> after;
+                OperationsService operations(grid, renderer, undoStack_);
+                OperationsService::SelectionPreparation prepare;
                 if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
-                    if (!computeContext_) {
-                        computeContext_ = std::make_unique<ComputeContext>();
-                    }
-                    const auto shaderDirectory = colorMapDirectory_.parent_path().parent_path() /
-                        "shaders/compute";
-                    after = computeContext_->ApplySelection(
-                        SelectionComputeOperation::ByValue, snapshot,
-                        selectionWeightsOf(*snapshot), selectionLowerBound_,
-                        selectionUpperBound_, selectionFeatherPercent_, shaderDirectory);
-                } else {
-                    after = SelectByValue(*snapshot, selectionLowerBound_,
-                                          selectionUpperBound_, selectionFeatherPercent_);
+                    prepare = [this](std::shared_ptr<const SphericalGridSnapshot> snapshot,
+                                     std::vector<float> before,
+                                     double lower, double upper, double feather) {
+                        if (!computeContext_) {
+                            computeContext_ = std::make_unique<ComputeContext>();
+                        }
+                        const auto shaderDirectory =
+                            colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
+                        return computeContext_->ApplySelection(
+                            SelectionComputeOperation::ByValue, snapshot, before,
+                            lower, upper, feather, shaderDirectory);
+                    };
                 }
-                if (grid.HasActiveLayer()) {
-                    const auto validity = grid.GetElevationLayer().GetValidity();
-                    for (std::size_t i = 0; i < after.size(); ++i) {
-                        if (!validity[i]) after[i] = 0.0F;
-                    }
-                }
-                undoStack_.Execute(std::make_unique<SelectionCommand>(
-                    grid, renderer, selectionWeightsOf(*snapshot), snapshot->HasSelection(),
-                    std::move(after), true));
+                operations.SelectByValue(selectionLowerBound_, selectionUpperBound_,
+                                         selectionFeatherPercent_, prepare);
                 polygonPoints_.clear();
                 ImGui::CloseCurrentPopup();
             } catch (const std::exception& error) {
@@ -2202,6 +2177,11 @@ void UIManager::RenderValueSelectionDialog(SphericalGrid& grid,
 
 void UIManager::ApplyTerrainFilter(const Filter& filter, SphericalGrid& grid,
                                    GlobeRenderer& renderer) {
+    if (const auto* fill = dynamic_cast<const FillFilter*>(&filter)) {
+        OperationsService operations(grid, renderer, undoStack_);
+        operations.ApplyFillFilter(*fill);
+        return;
+    }
     const auto snapshot = grid.GetSnapshot();
     std::vector<float> before;
     before.reserve(snapshot->GetVertices().size());
@@ -4530,25 +4510,23 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Clear Selection")) {
-                const auto snapshot = grid.GetSnapshot();
-                if (snapshot->HasSelection()) {
-                    auto before = selectionWeightsOf(*snapshot);
-                    std::vector<float> after;
-                    if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
+                OperationsService operations(grid, renderer, undoStack_);
+                OperationsService::SelectionPreparation prepare;
+                if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
+                    prepare = [this](std::shared_ptr<const SphericalGridSnapshot> snapshot,
+                                     std::vector<float> before,
+                                     double, double, double) {
                         if (!computeContext_) {
                             computeContext_ = std::make_unique<ComputeContext>();
                         }
                         const auto shaderDirectory =
                             colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
-                        after = computeContext_->ApplySelection(
+                        return computeContext_->ApplySelection(
                             SelectionComputeOperation::Clear, snapshot, before,
                             0.0, 0.0, 0.0, shaderDirectory);
-                    } else {
-                        after.assign(before.size(), 0.0F);
-                    }
-                    undoStack_.Execute(std::make_unique<SelectionCommand>(
-                        grid, renderer, std::move(before), true, std::move(after), false));
+                    };
                 }
+                operations.ClearSelection(prepare);
             }
             if (ImGui::MenuItem("Invert Selection")) {
                 const auto snapshot = grid.GetSnapshot();

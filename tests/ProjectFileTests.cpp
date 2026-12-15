@@ -109,6 +109,8 @@ void testProjects() {
         const auto& a = *source.GetLayers()[i];
         const auto& b = *loaded->GetLayers()[i];
         check(a.GetName() == b.GetName() && a.GetDescription() == b.GetDescription() &&
+              a.GetIdentity()->number == b.GetIdentity()->number &&
+              a.GetIdentity()->value == b.GetIdentity()->value &&
               a.GetBlendMode() == b.GetBlendMode() && a.GetOpacity() == b.GetOpacity() &&
               a.IsVisible() == b.IsVisible() &&
               a.GetColorMap() == b.GetColorMap() &&
@@ -159,7 +161,7 @@ void testProjects() {
     bytes[0] = 'X';
     reject(bytes);
     bytes = validBytes;
-    bytes[8] = 5;
+    bytes[8] = 6;
     reject(bytes);
     bytes = validBytes;
     bytes.push_back('X');
@@ -213,8 +215,12 @@ void testProjects() {
         }
         bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(layerCursor + 4),
                     bytes.begin() + static_cast<std::ptrdiff_t>(layerCursor + 8));
+        const auto identityPosition = layerCursor + 12 + count * sizeof(float) + count;
+        bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(identityPosition),
+                    bytes.begin() + static_cast<std::ptrdiff_t>(identityPosition + 8));
         layerCursor += 12 + count * sizeof(float) + count;
     }
+    bytes.erase(bytes.end() - 32, bytes.end());
     bytes[8] = 3;
     const auto legacyV3 = temporary.path / "legacy-v3.oswald";
     {

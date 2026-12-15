@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+class ProjectFile;
+
 enum class LayerType {
     Raster,
     Vector
@@ -30,7 +32,10 @@ enum class LayerDataType {
     Float32
 };
 
-struct LayerIdentity {};
+struct LayerIdentity {
+    std::string value;
+    std::uint64_t number = 0;
+};
 
 class Layer {
 public:
@@ -65,6 +70,7 @@ public:
 
 private:
     friend class SphericalGrid;
+    friend class ProjectFile;
     std::shared_ptr<const LayerIdentity> identity_ = std::make_shared<LayerIdentity>();
     std::string name_;
     std::string description_;

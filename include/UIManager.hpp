@@ -418,6 +418,7 @@ private:
     ComputeBackendPreference pendingComputeBackend_ = ComputeBackendPreference::Auto;
     std::unordered_map<const ElevationLayer*, HistogramCacheEntry> histogramCache_;
     CameraController* camera_ = nullptr;
+    bool hoverReadoutEnabled_ = true;
     bool viewportWireframe_ = false;
     bool viewportGraticule_ = true;
     bool densityMapEnabled_ = false;

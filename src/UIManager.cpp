@@ -4144,7 +4144,7 @@ void UIManager::PollBrushStroke(SphericalGrid& grid, GlobeRenderer& renderer) {
     std::size_t changedCount;
     {
         std::lock_guard lock(brushWork_->mutex);
-        initial = std::move(brushWork_->initial);
+        initial.swap(brushWork_->initial);
         preview.swap(brushWork_->preview);
         if (brushWork_->error && !brushDiscard_) {
             brushError_ = brushBacklogError_.empty() ? std::move(*brushWork_->error) : brushBacklogError_;
@@ -4160,15 +4160,22 @@ void UIManager::PollBrushStroke(SphericalGrid& grid, GlobeRenderer& renderer) {
         latencyProfileSynchronize(LatencyStage::SyncPrior);
         const LatencyProfileScope timing(LatencyStage::BrushUpload);
         bool validityChanged = false;
+        std::vector<std::size_t> changedIndices;
+        changedIndices.reserve(preview.size());
         for (const auto& [index, value] : preview) {
             if (index >= stroke_->working.size() || index >= stroke_->workingValidity.size()) continue;
             stroke_->working[index] = value;
+            changedIndices.push_back(index);
             validityChanged |= !stroke_->workingValidity[index];
             stroke_->workingValidity[index] = 1;
         }
         if (stroke_->working.size() == grid.GetSnapshot()->GetVertices().size()) {
-            if (validityChanged) renderer.PreviewLayerValidity(grid.GetElevationLayer(), stroke_->workingValidity);
-            renderer.UpdateLayerElevations(grid.GetElevationLayer(), stroke_->working);
+            if (!changedIndices.empty()) {
+                if (validityChanged) {
+                    renderer.PreviewLayerValidity(grid.GetElevationLayer(), stroke_->workingValidity);
+                }
+                renderer.UpdateLayerElevations(grid.GetElevationLayer(), stroke_->working, changedIndices);
+            }
         }
     }
     if (brushFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
@@ -6210,6 +6217,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
 }
 
 void UIManager::RenderHoverReadout(const SphericalGrid& grid, const glm::mat4& modelMatrix, float zoom) {
+    if (!hoverReadoutEnabled_) return;
     const auto& io = ImGui::GetIO();
     if (grid.HasActiveLayer() && !io.WantCaptureMouse &&
         isInsideViewport(io.MousePos, io.DisplaySize)) {
@@ -6231,10 +6239,13 @@ void UIManager::RenderHoverReadout(const SphericalGrid& grid, const glm::mat4& m
             }();
             const bool strokePreviewReady = stroke_ &&
                 stroke_->original.size() == snapshot->GetVertices().size();
-            const auto elevation = grid.FindActiveCompositedElevation(nearestIndex,
-                strokePreviewReady ? std::span<const float>(stroke_->working) : std::span<const float>{},
-                strokePreviewReady ? std::span<const std::uint8_t>(stroke_->workingValidity)
-                                   : std::span<const std::uint8_t>{});
+            const auto elevation = [&] {
+                const LatencyProfileScope timing(LatencyStage::HoverComposite);
+                return grid.FindActiveCompositedElevation(nearestIndex,
+                    strokePreviewReady ? std::span<const float>(stroke_->working) : std::span<const float>{},
+                    strokePreviewReady ? std::span<const std::uint8_t>(stroke_->workingValidity)
+                                       : std::span<const std::uint8_t>{});
+            }();
             const std::string label = [&] {
                 const LatencyProfileScope timing(LatencyStage::HoverFormat);
                 return "Lat " + std::to_string(latitude) + "° / Lon " +

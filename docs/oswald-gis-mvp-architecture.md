@@ -371,6 +371,33 @@ refinement and flat-region coarsening are implemented as described above.
 
 The rendering engine utilizes OpenGL 4.5 Core Profile with Direct State Access (DSA) to minimize driver overhead and state management complexity.
 
+### Hardware renderer startup
+
+Before initializing GLFW/EGL on Linux, the application and cursor profiler probe
+the default OpenGL 4.5 context in an isolated subprocess. An accelerated default
+is retained, preserving the platform/driver's hardware-adapter choice. If the
+default fails or identifies software rendering (including llvmpipe/softpipe),
+startup probes vendor manifests in the configured EGL search directories plus
+`/etc/glvnd/egl_vendor.d` and `/usr/share/glvnd/egl_vendor.d`. The first working
+hardware vendor is selected for this process and inherited worker processes;
+software is retained only if no hardware candidate works. These probes are not
+a throughput ranking of multiple hardware GPUs.
+
+Subprocess isolation matters because EGL caches vendor discovery; trying another
+vendor after initializing EGL in the application would be too late. Each probe
+has a ten-second timeout. Failed and rejected candidates are logged, and the real
+application context logs its OpenGL vendor, renderer and version. Software use
+has an explicit performance warning. OpenGL 4.5 remains required.
+
+Explicit driver/device environment choices (`__EGL_VENDOR_LIBRARY_FILENAMES`,
+`DRI_PRIME`, NVIDIA offload/GLX selection, Mesa driver override or forced software)
+take precedence. A vendor *directory* override alone is not treated as an
+instruction to use software: for example, Conda's restricted
+`__EGL_VENDOR_LIBRARY_DIRS` must not hide a working system GPU driver. No system
+configuration is rewritten and no particular vendor library filename is
+hard-coded. Software-rendering responsiveness is deferred in the
+[backlog](./oswald-gis-backlog.md#software-rendering-responsiveness).
+
 ### 7.1 GPU Buffer Initialization
 
 The following is a simplified DSA layout example, not the current renderer's

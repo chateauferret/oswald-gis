@@ -21,6 +21,8 @@ enum class LatencyStage : std::size_t {
     WireWeightBuild,
     WireWeightUpload,
     SyncPrior,
+    HoverComposite,
+    TerrainBufferQueries,
     Count
 };
 

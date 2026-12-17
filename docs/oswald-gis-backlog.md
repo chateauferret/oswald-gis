@@ -114,3 +114,21 @@ and protocol contracts platform-independent while implementing Linux first.
 
 This checklist defers implementation, not portability-conscious API design.
 It does not require a second terrain model or a separate Windows public API.
+
+## Software-rendering responsiveness
+
+Retain software OpenGL as a functional fallback, but defer dense-grid performance
+work. The 2026-12-17 hover measurements at 2M sites found approximately 326 ms
+frames on llvmpipe, unchanged with the tooltip disabled, versus 60 Hz
+display-synchronized frames on the available NVIDIA adapter. Nearest-site lookup,
+tooltip composition and terrain-buffer telemetry each took microseconds.
+
+Investigate retaining the rendered globe image while only tooltip/cursor rings
+move, rather than redrawing the entire dense scene. Invalidate for camera,
+projection, framebuffer size, terrain and selection previews/commits, layers,
+colourmaps, graticule, density and wireframe changes. Preserve live painting,
+selection and paste feedback; test both projections and NoData. Consider culling
+or display-only LOD for navigation if caching alone is insufficient. Establish
+frame-time, memory and image-equivalence acceptance targets using the 100k/2M
+tooltip-on/off profiler before implementation. This must not reduce authoritative
+terrain resolution or compromise editing/picking correctness.

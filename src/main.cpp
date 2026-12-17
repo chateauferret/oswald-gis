@@ -5,6 +5,7 @@
 #include "CameraController.hpp"
 #include "ApplicationConfig.hpp"
 #include "GlobeRenderer.hpp"
+#include "GraphicsStartup.hpp"
 #include "MemoryStatusBar.hpp"
 #include "ScrollInput.hpp"
 #include "UIManager.hpp"
@@ -152,6 +153,7 @@ int runApplication() {
         std::cerr << "OpenGL 4.5 is not available.\n";
         return 1;
     }
+    ReportGraphicsRenderer();
 
     glfwSetFramebufferSizeCallback(window.get(), resizeFramebuffer);
     CameraController camera;
@@ -286,8 +288,10 @@ int runApplication() {
     return 0;
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const auto probe = PrepareGraphicsStartup(argc, argv);
+        if (probe >= 0) return probe;
         return runApplication();
     } catch (const std::exception& error) {
         std::cerr << "Oswald GIS failed: " << error.what() << '\n';

@@ -276,6 +276,7 @@ void GlobeRenderer::UploadGrid(const SphericalGridSnapshot& snapshot) {
 }
 
 std::uint64_t GlobeRenderer::GetTerrainBufferBytes() const {
+    const LatencyProfileScope timing(LatencyStage::TerrainBufferQueries);
     std::uint64_t total = 0;
     const auto addBuffer = [&](GLuint buffer) {
         GLint64 bytes = 0;

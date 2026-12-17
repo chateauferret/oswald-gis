@@ -193,9 +193,9 @@ public:
     }
     static void finishBrush(UIManager& ui, bool discard = false) { ui.FinishBrushStroke(discard); }
     static const std::string& brushError(const UIManager& ui) { return ui.brushError_; }
-    static float brushPreview(const UIManager& ui) {
+    static float brushPreview(const UIManager& ui, std::size_t index = 0) {
         if (!ui.stroke_ || ui.stroke_->working.empty()) return 0.0F;
-        return ui.stroke_->working[0];
+        return ui.stroke_->working.at(index);
     }
     static std::size_t brushQueueLimit() { return UIManager::maxPendingBrushDabs; }
     static void pollBrush(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
@@ -5189,6 +5189,89 @@ void testBackgroundBrushes() {
     const auto window = createTestWindow();
     const ImGuiSession imgui;
     GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    const auto maps = std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps";
+    const auto brushFrame = [&] {
+        renderer.SetGraticuleEnabled(false);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        renderer.Draw(200, 200);
+        std::vector<unsigned char> pixels(200 * 200 * 3);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, 200, 200, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        return pixels;
+    };
+    for (const bool continuous : {false, true}) {
+        for (const bool noData : {false, true}) {
+            SphericalGrid grid({1000, 0.0, 42});
+            const auto count = grid.GetSnapshot()->GetVertices().size();
+            grid.SetLayerData(grid.GetElevationLayer(), std::vector<float>(count, 0),
+                              std::vector<std::uint8_t>(count, noData ? 0 : 1));
+            renderer.UploadGrid(*grid.GetSnapshot());
+            UIManager ui(grid.GetSnapshot()->GetOptions(), maps);
+            UIManagerTestAccess::syncLayers(ui, grid, renderer);
+            const auto before = grid.GetSnapshot();
+            const auto originalFrame = brushFrame();
+            const auto target = before->FindNearest({0, -1, 0});
+            auto& history = UIManagerTestAccess::history(ui);
+            ElevationBrushTool elevation;
+            RaiseLowerBrushTool raise;
+            const BrushTool& tool = continuous ? static_cast<const BrushTool&>(raise)
+                                               : static_cast<const BrushTool&>(elevation);
+            BrushSettings settings;
+            settings.radius = 3500;
+            settings.falloffPercent = 0;
+            settings.value = 10000;
+            settings.raiseLowerRate = 10000;
+            UIManagerTestAccess::setBrushActive(ui, true);
+            ImGui::GetIO().AddMousePosEvent(-10, -10);
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            UIManagerTestAccess::startBrush(ui, grid);
+            const auto frame = [&] {
+                ImGui::NewFrame();
+                check(!ui.Render(grid, renderer), "Painting preview requested exit.");
+                ImGui::Render();
+            };
+            const auto awaitPreview = [&](float expected) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                do {
+                    check(std::chrono::steady_clock::now() < deadline,
+                          "Brush preview did not publish while the mouse was held.");
+                    frame();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                } while (UIManagerTestAccess::brushPreview(ui, target) != expected);
+            };
+            UIManagerTestAccess::queueDab(ui, tool, settings, 1);
+            awaitPreview(10000);
+            const auto firstFrame = brushFrame();
+            check(firstFrame != originalFrame, "First brush dab was not visible before release.");
+            for (int i = 0; i < 3; ++i) frame();
+            check(UIManagerTestAccess::brushPreview(ui, target) == 10000 &&
+                  brushFrame() == firstFrame,
+                  "Idle painting frames lost the initial brush preview.");
+            settings.value = 20000;
+            UIManagerTestAccess::queueDab(ui, tool, settings, 1);
+            awaitPreview(20000);
+            const auto secondFrame = brushFrame();
+            check(secondFrame != firstFrame, "Later brush dab was not visible before release.");
+            check(grid.GetSnapshot() == before && history.Size() == 0 &&
+                  UIManagerTestAccess::brushBusy(ui) && !UIManagerTestAccess::brushFinishing(ui),
+                  "Live brush preview committed or finished before release.");
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            frame();
+            UIManagerTestAccess::awaitBrush(ui, grid, renderer);
+            check(grid.GetElevationLayer().GetValues()[target] == 20000 &&
+                  grid.GetElevationLayer().HasData(target) && history.Size() == 1,
+                  "Brush release did not commit the visible preview as one edit.");
+            UIManagerTestAccess::syncLayers(ui, grid, renderer);
+            check(brushFrame() == secondFrame, "Brush release changed the rendered preview.");
+            check(history.Undo(), "Live brush preview undo failed.");
+            UIManagerTestAccess::syncLayers(ui, grid, renderer);
+            check(brushFrame() == originalFrame, "Undo did not restore the terrain before painting.");
+            check(history.Redo(), "Live brush preview redo failed.");
+            UIManagerTestAccess::syncLayers(ui, grid, renderer);
+            check(brushFrame() == secondFrame, "Redo did not restore the painted terrain.");
+        }
+    }
     struct Barrier {
         std::promise<void> entered, release;
         std::shared_future<void> released = release.get_future().share();
@@ -5333,12 +5416,9 @@ void testBackgroundBrushes() {
         tool.barrier->release.set_value();
         release.barrier.reset();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        const char* outcome = "stale preview";
-        while ((std::string_view(outcome) == "continuous" || std::string_view(outcome) == "noncontinuous" ||
-                std::string_view(outcome) == "noop" || std::string_view(outcome) == "overload") &&
-               UIManagerTestAccess::brushPreview(ui) == 0) {
+        while (UIManagerTestAccess::brushPreview(ui) == 0) {
             check(std::chrono::steady_clock::now() < deadline,
-                  std::string("Worker preview was not published for ") + outcome);
+                  "Worker preview was not published before changing the active layer.");
             UIManagerTestAccess::pollBrush(ui, grid, renderer);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }

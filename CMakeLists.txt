@@ -176,6 +176,11 @@ add_library(oswald_view STATIC src/GlobeRenderer.cpp src/ComputeContext.cpp)
 target_include_directories(oswald_view PUBLIC include)
 target_link_libraries(oswald_view PUBLIC oswald_model glad_gl_core_45)
 
+add_library(oswald_graphics_startup STATIC src/GraphicsStartup.cpp)
+target_include_directories(oswald_graphics_startup PUBLIC include)
+target_compile_definitions(oswald_graphics_startup PRIVATE GLFW_INCLUDE_NONE)
+target_link_libraries(oswald_graphics_startup PUBLIC glad_gl_core_45 glfw Threads::Threads)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     FetchContent_Declare(
         nlohmann_json
@@ -228,6 +233,7 @@ target_compile_definitions(oswald_gis PRIVATE
     OSWALD_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/assets/oswald.toml"
 )
 target_link_libraries(oswald_gis PRIVATE
+    oswald_graphics_startup
     oswald_view
     oswald_model
     oswald_operations
@@ -326,7 +332,7 @@ if(BUILD_TESTING)
     add_executable(cursor_latency_profile tests/CursorLatencyProfile.cpp src/UIManager.cpp
         src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
     target_link_libraries(cursor_latency_profile PRIVATE
-        oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
+        oswald_graphics_startup oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(cursor_latency_profile PRIVATE oswald_automation_transport)
     endif()
@@ -334,6 +340,18 @@ if(BUILD_TESTING)
         GLFW_INCLUDE_NONE
         OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes"
         OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}")
+    add_executable(graphics_startup_tests tests/GraphicsStartupTests.cpp)
+    target_compile_definitions(graphics_startup_tests PRIVATE GLFW_INCLUDE_NONE)
+    target_link_libraries(graphics_startup_tests PRIVATE oswald_graphics_startup)
+    add_test(NAME graphics_startup COMMAND graphics_startup_tests)
+    set_tests_properties(graphics_startup PROPERTIES LABELS gpu TIMEOUT 60)
+    find_file(OSWALD_MESA_EGL_VENDOR 50_mesa.json
+        PATHS /usr/share/glvnd/egl_vendor.d /etc/glvnd/egl_vendor.d NO_DEFAULT_PATH)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND OSWALD_MESA_EGL_VENDOR)
+        add_test(NAME graphics_startup_software COMMAND graphics_startup_tests --expect-software)
+        set_tests_properties(graphics_startup_software PROPERTIES LABELS gpu TIMEOUT 60
+            ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;__EGL_VENDOR_LIBRARY_FILENAMES=${OSWALD_MESA_EGL_VENDOR}")
+    endif()
     foreach(profile_scenario hover brush-hover paint selection)
         set(profile_test "cursor_profile_${profile_scenario}_cpu")
         add_test(NAME "${profile_test}" COMMAND cursor_latency_profile
@@ -364,6 +382,10 @@ if(BUILD_TESTING)
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_pacing_profile.sh"
                     $<TARGET_FILE:cursor_latency_profile>)
         set_tests_properties(cursor_profile_pacing_output PROPERTIES LABELS gpu TIMEOUT 120)
+        add_test(NAME cursor_profile_hover_cost_output
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_hover_cost_profile.sh"
+                    $<TARGET_FILE:cursor_latency_profile>)
+        set_tests_properties(cursor_profile_hover_cost_output PROPERTIES LABELS gpu TIMEOUT 120)
         add_test(NAME cursor_profile_stroke_output
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_stroke_profile.sh"
                     $<TARGET_FILE:cursor_latency_profile>)

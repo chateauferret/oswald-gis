@@ -1,5 +1,6 @@
 #include "CameraController.hpp"
 #include "GlobeRenderer.hpp"
+#include "GraphicsStartup.hpp"
 #include "MemoryStatusBar.hpp"
 #include "UIManager.hpp"
 #include "LatencyProfile.hpp"
@@ -28,6 +29,9 @@
 
 class CursorLatencyProfileAccess {
 public:
+    static void SetTooltipEnabled(UIManager& ui, bool enabled) {
+        ui.hoverReadoutEnabled_ = enabled;
+    }
     static void Configure(UIManager& ui, std::string_view scenario,
                           ComputeBackendPreference backend, bool wireframe, double radiusKm,
                           const std::string& brushName,
@@ -129,6 +133,8 @@ struct Options {
     bool vertexOnly = true;
     bool compareShaders = false;
     bool hoverSuite = false;
+    bool hoverCostSuite = false;
+    bool tooltip = true;
     bool stationary = false;
     bool mapProjection = false;
     bool pacingSuite = false;
@@ -172,6 +178,10 @@ Options parseOptions(int argc, char** argv) {
         }
         if (arg == "--hover-suite") {
             result.hoverSuite = true;
+            continue;
+        }
+        if (arg == "--hover-cost-suite") {
+            result.hoverCostSuite = true;
             continue;
         }
         if (arg == "--pacing-suite") {
@@ -250,6 +260,10 @@ Options parseOptions(int argc, char** argv) {
         result.warmup < 4 || result.warmup > 10'000 ||
         result.frames < 10 || result.frames > 10'000 ||
         result.repetitions == 0 || result.repetitions > 100 ||
+        (result.hoverCostSuite && (result.hoverSuite || result.pacingSuite || result.strokeSuite ||
+                                  result.suite || result.compareShaders || scenarioSpecified ||
+                                  backendSpecified || result.wireframe || shaderSpecified ||
+                                  result.radiusSpecified || !result.brush.empty())) ||
         (result.suite && (scenarioSpecified || backendSpecified || result.wireframe)) ||
         (result.hoverSuite && (result.suite || result.compareShaders || scenarioSpecified ||
                               backendSpecified || result.wireframe || shaderSpecified)) ||
@@ -509,6 +523,7 @@ void run(const Options& options, SphericalGrid& grid) {
     ui.SetBrushScriptDirectory(OSWALD_BRUSH_SCRIPT_DIR);
     CursorLatencyProfileAccess::Configure(ui, options.scenario, options.backend, options.wireframe,
                                           options.radiusKm, options.brush, options.brushParams);
+    CursorLatencyProfileAccess::SetTooltipEnabled(ui, options.tooltip);
     MemoryStatusBar statusBar;
     Samples samples;
     GpuQueries queries;
@@ -559,7 +574,7 @@ void run(const Options& options, SphericalGrid& grid) {
             ImGui::SetWindowSize("###BrushParameters", ImVec2(420.0F, 700.0F));
         }
         if (i >= 3) {
-            if ((options.hoverSuite || options.pacingSuite) &&
+            if ((options.hoverSuite || options.pacingSuite || options.hoverCostSuite) &&
                 (std::abs(ImGui::GetIO().MousePos.x - std::floor(mouseX)) > 0.01F ||
                  std::abs(ImGui::GetIO().MousePos.y - 450.0F) > 0.01F ||
                  camera.GetProjection() != (options.mapProjection
@@ -567,7 +582,8 @@ void run(const Options& options, SphericalGrid& grid) {
                 throw std::runtime_error("Profiling cursor or projection changed unexpectedly.");
             }
             const auto* hover = ImGui::FindWindowByName("Hover Readout");
-            if (ImGui::GetIO().WantCaptureMouse || !hover || !hover->Active) {
+            const bool tooltipActive = hover && hover->Active;
+            if (ImGui::GetIO().WantCaptureMouse || tooltipActive != options.tooltip) {
                 const auto* hovered = ImGui::GetCurrentContext()->HoveredWindow;
                 throw std::runtime_error(
                     "Profile cursor at " + std::to_string(ImGui::GetIO().MousePos.x) + "," +
@@ -586,10 +602,10 @@ void run(const Options& options, SphericalGrid& grid) {
         if (queries.Valid(slot)) glBeginQuery(GL_TIME_ELAPSED, queries.Globe(slot));
         renderer.Draw(width, height, camera.GetModelMatrix(), camera.GetZoom());
         if (queries.Valid(slot)) glEndQuery(GL_TIME_ELAPSED);
-        latencyProfileSink = nullptr;
-        queries.SetSlot(128);
         const auto afterGlobe = Clock::now();
         statusBar.Render(ui.GetUndoStack(), &renderer);
+        latencyProfileSink = nullptr;
+        queries.SetSlot(128);
         ImGui::Render();
         if (queries.Valid(slot)) glBeginQuery(GL_TIME_ELAPSED, queries.Imgui(slot));
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -628,6 +644,10 @@ void run(const Options& options, SphericalGrid& grid) {
         queries.Collect(samples);
         if (queries.Pending()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    if (queries.Pending()) throw std::runtime_error("GPU profiling queries did not complete.");
+    if (samples.gpuGlobe.size() != options.frames || samples.gpuImgui.size() != options.frames) {
+        throw std::runtime_error("GPU profiling did not capture every measured frame.");
+    }
     std::cout << "metadata,scenario," << options.scenario << ",vertices," << options.vertices
               << ",backend," << (options.backend == ComputeBackendPreference::Cpu ? "cpu" : "gpu")
               << ",wireframe," << options.wireframe << ",visible," << options.visible
@@ -646,6 +666,8 @@ void run(const Options& options, SphericalGrid& grid) {
     if (options.hoverSuite)
         std::cout << "hover_config," << (options.mapProjection ? "map" : "globe")
                   << ',' << (options.stationary ? "stationary" : "moving") << '\n';
+    if (options.hoverCostSuite)
+        std::cout << "hover_cost_config,tooltip," << options.tooltip << ",relaxation_iterations,0\n";
     int width = 0;
     int height = 0;
     glfwGetFramebufferSize(window.get(), &width, &height);
@@ -676,6 +698,22 @@ void run(const Options& options, SphericalGrid& grid) {
     constexpr std::array gpuNames{"gpu_composite", "gpu_globe_draw", "gpu_wireframe"};
     for (std::size_t i = 0; i < cpuNames.size(); ++i) printMetric(cpuNames[i], samples.cpuStages[i]);
     for (std::size_t i = 0; i < gpuNames.size(); ++i) printMetric(gpuNames[i], samples.gpuStages[i]);
+    if (options.hoverCostSuite) {
+        constexpr std::array stages{
+            std::pair{"hover_pick", LatencyStage::HoverPick},
+            std::pair{"hover_nearest", LatencyStage::HoverNearest},
+            std::pair{"hover_composite", LatencyStage::HoverComposite},
+            std::pair{"hover_format", LatencyStage::HoverFormat},
+            std::pair{"terrain_buffer_queries", LatencyStage::TerrainBufferQueries}};
+        for (const auto& [name, stage] : stages) {
+            const auto& values = samples.cpuStages[static_cast<std::size_t>(stage)];
+            const bool expected = options.tooltip || stage == LatencyStage::TerrainBufferQueries;
+            if (values.size() != (expected ? options.frames : 0)) {
+                throw std::runtime_error(std::string("Unexpected sample count for ") + name);
+            }
+            printMetric(name, values);
+        }
+    }
     if (options.pacingSuite) {
         std::cout << "pacing_frame,index,start_ms,end_ms,frame_ms,pre_swap_ms,swap_ms,input_to_ui_ms,ui_ms,globe_submit_ms,imgui_submit_ms\n"
                   << std::setprecision(6);
@@ -725,14 +763,24 @@ void run(const Options& options, SphericalGrid& grid) {
 
 int main(int argc, char** argv) {
     try {
+        const auto probe = PrepareGraphicsStartup(argc, argv);
+        if (probe >= 0) return probe;
         const auto options = parseOptions(argc, argv);
         GridOptions gridOptions;
         gridOptions.pointCount = options.vertices;
-        gridOptions.relaxationIterations = 5;
+        gridOptions.relaxationIterations = options.hoverCostSuite ? 0 : 5;
         SphericalGrid grid(gridOptions);
         grid.AddElevationLayer("Profile", "default.map", "grayscale.map");
         for (std::size_t repetition = 1; repetition <= options.repetitions; ++repetition) {
-          if (options.strokeSuite) {
+          if (options.hoverCostSuite) {
+            for (const bool tooltip : (repetition % 2 == 1
+                    ? std::array{true, false} : std::array{false, true})) {
+                auto current = options;
+                current.tooltip = tooltip;
+                current.repetition = repetition;
+                run(current, grid);
+            }
+          } else if (options.strokeSuite) {
             struct Case { std::string_view scenario; double radius; };
             const std::array cases{
                 Case{"paint", 100.0}, Case{"selection", 100.0},

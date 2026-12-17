@@ -1,5 +1,6 @@
 #include "RasterFileBrowser.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -49,7 +50,8 @@ void testNavigation() {
     const auto child = temporary.path / "z folder";
     std::filesystem::create_directory(child);
     std::filesystem::create_directory(temporary.path / "a folder.png");
-    for (const auto* name : {"b raster.PNG", "a raster.ppm", "ignored.xyz", "ignored.txt"}) {
+    for (const auto* name : {"b raster.PNG", "a raster.ppm", "ignored.xyz", "ignored.txt",
+                             "script.py", "uppercase.PY", "not-a-script.pyi"}) {
         std::ofstream(temporary.path / name) << "fixture";
     }
     RasterFileBrowser browser;
@@ -65,9 +67,18 @@ void testNavigation() {
           entries[2].path.filename() == "a raster.ppm" &&
           entries[3].path.filename() == "b raster.PNG", "Raster files are not sorted.");
     browser.Navigate(root, true);
-    check(browser.GetEntries().size() == 6 &&
+    check(browser.GetEntries().size() == 9 &&
           browser.GetEntries()[0].isDirectory && browser.GetEntries()[1].isDirectory,
           "Project browsing did not expose non-raster files or keep folders first.");
+    browser.Navigate(root, true, ".py");
+    const auto& pythonEntries = browser.GetEntries();
+    const bool foundLowercase = std::any_of(pythonEntries.begin(), pythonEntries.end(),
+        [](const auto& entry) { return entry.path.filename() == "script.py"; });
+    const bool foundUppercase = std::any_of(pythonEntries.begin(), pythonEntries.end(),
+        [](const auto& entry) { return entry.path.filename() == "uppercase.PY"; });
+    check(pythonEntries.size() == 4 && pythonEntries[0].isDirectory &&
+          pythonEntries[1].isDirectory && foundLowercase && foundUppercase,
+          "Python script browsing did not filter case-insensitively to .py files.");
     browser.Navigate(root);
 
     bool failed = false;

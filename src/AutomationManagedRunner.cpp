@@ -36,7 +36,7 @@ void setNonBlocking(int fd) {
 }
 
 bool pipePair(int descriptors[2]) {
-    return pipe2(descriptors, O_CLOEXEC | O_NONBLOCK) == 0;
+    return pipe2(descriptors, O_CLOEXEC) == 0;
 }
 } // namespace
 
@@ -81,6 +81,23 @@ ManagedRunner::~ManagedRunner() {
 }
 
 ManagedRunnerSnapshot ManagedRunner::Start(CredentialPipe&& credentialPipe) {
+    const int provisionRead = credentialPipe.Release();
+    if (provisionRead < 0) {
+        throw std::invalid_argument("Managed runner connection pipe is unavailable.");
+    }
+    return StartProcess(provisionRead);
+}
+
+ManagedRunnerSnapshot ManagedRunner::StartWithoutCredentials() {
+    return StartProcess(-1);
+}
+
+ManagedRunnerSnapshot ManagedRunner::StartProcess(int provisionRead) {
+    const bool setupProcess = provisionRead < 0;
+    struct ProvisionGuard {
+        int& fd;
+        ~ProvisionGuard() { closeFd(fd); }
+    } provisionGuard{provisionRead};
     if (state_ == ManagedRunnerState::Running || state_ == ManagedRunnerState::Starting ||
         state_ == ManagedRunnerState::Stopping) {
         throw std::logic_error("A managed runner is already active.");
@@ -116,22 +133,28 @@ ManagedRunnerSnapshot ManagedRunner::Start(CredentialPipe&& credentialPipe) {
         state_ = ManagedRunnerState::Failed;
         return Snapshot();
     }
-
-    const int provisionRead = credentialPipe.Release();
-    if (provisionRead < 0) {
+    try {
+        setNonBlocking(stdoutPipe[0]);
+        setNonBlocking(stderrPipe[0]);
+    } catch (const std::system_error&) {
         close(stdoutPipe[0]); close(stdoutPipe[1]);
         close(stderrPipe[0]); close(stderrPipe[1]);
-        startupError_ = "Managed runner connection pipe is unavailable.";
-        state_ = ManagedRunnerState::Failed;
-        return Snapshot();
+        throw;
     }
 
     posix_spawn_file_actions_t actions;
-    int error = posix_spawn_file_actions_init(&actions);
+    const int actionsError = posix_spawn_file_actions_init(&actions);
+    int error = actionsError;
     if (!error) error = posix_spawn_file_actions_adddup2(&actions, stdoutPipe[1], STDOUT_FILENO);
     if (!error) error = posix_spawn_file_actions_adddup2(&actions, stderrPipe[1], STDERR_FILENO);
-    if (!error) error = posix_spawn_file_actions_adddup2(&actions, provisionRead, 3);
-    if (!error) error = posix_spawn_file_actions_addclosefrom_np(&actions, 4);
+    if (!error && provisionRead >= 0) error = posix_spawn_file_actions_adddup2(&actions, provisionRead, 3);
+    if (!error) error = posix_spawn_file_actions_addclosefrom_np(&actions, provisionRead >= 0 ? 4 : 3);
+
+    posix_spawnattr_t attributes;
+    const int attributeError = posix_spawnattr_init(&attributes);
+    if (!error && attributeError) error = attributeError;
+    if (!error && provisionRead < 0) error = posix_spawnattr_setpgroup(&attributes, 0);
+    if (!error && provisionRead < 0) error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
 
     std::string interpreter = interpreter_.string();
     std::string script = script_.string();
@@ -147,16 +170,19 @@ ManagedRunnerSnapshot ManagedRunner::Start(CredentialPipe&& credentialPipe) {
     std::string previousProvisionFdValue = previousProvisionFd ? previousProvisionFd : std::string{};
     const bool hadPreviousProvisionFd = previousProvisionFd != nullptr;
     if (!error) {
-        setenv("OSWALD_PROVISION_FD", "3", 1);
-        error = posix_spawn(&pid, interpreter.c_str(), &actions, nullptr, argv.data(), environ);
-        if (hadPreviousProvisionFd) setenv("OSWALD_PROVISION_FD", previousProvisionFdValue.c_str(), 1);
-        else unsetenv("OSWALD_PROVISION_FD");
+        if (provisionRead >= 0) setenv("OSWALD_PROVISION_FD", "3", 1);
+        error = posix_spawn(&pid, interpreter.c_str(), &actions, &attributes, argv.data(), environ);
+        if (provisionRead >= 0) {
+            if (hadPreviousProvisionFd) setenv("OSWALD_PROVISION_FD", previousProvisionFdValue.c_str(), 1);
+            else unsetenv("OSWALD_PROVISION_FD");
+        }
     }
-    posix_spawn_file_actions_destroy(&actions);
+    if (!actionsError) posix_spawn_file_actions_destroy(&actions);
+    if (!attributeError) posix_spawnattr_destroy(&attributes);
 
     close(stdoutPipe[1]);
     close(stderrPipe[1]);
-    close(provisionRead);
+    closeFd(provisionRead);
 
     if (error) {
         close(stdoutPipe[0]); close(stderrPipe[0]);
@@ -168,10 +194,9 @@ ManagedRunnerSnapshot ManagedRunner::Start(CredentialPipe&& credentialPipe) {
 
     stdoutRead_ = stdoutPipe[0];
     stderrRead_ = stderrPipe[0];
-    credentialRead_ = provisionRead;
+    credentialRead_ = -1;
     pid_ = pid;
-    setNonBlocking(stdoutRead_);
-    setNonBlocking(stderrRead_);
+    processGroup_ = setupProcess;
     state_ = ManagedRunnerState::Starting;
     Pump();
     return Snapshot();
@@ -241,7 +266,7 @@ void ManagedRunner::Stop() {
 
     const auto stopStarted = std::chrono::steady_clock::now();
     state_ = ManagedRunnerState::Stopping;
-    kill(pid_, SIGTERM);
+    kill(processGroup_ ? -pid_ : pid_, SIGTERM);
     const auto deadline = stopStarted + stopGrace;
     while (std::chrono::steady_clock::now() < deadline) {
         Pump();
@@ -258,7 +283,7 @@ void ManagedRunner::Stop() {
         stopElapsedMilliseconds_ = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - stopStarted).count());
-        kill(pid_, SIGKILL);
+        kill(processGroup_ ? -pid_ : pid_, SIGKILL);
         int status = 0;
         while (waitpid(pid_, &status, 0) < 0 && errno == EINTR) {}
         pid_ = -1;

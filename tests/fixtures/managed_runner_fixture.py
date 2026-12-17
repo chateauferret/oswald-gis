@@ -3,6 +3,10 @@ import sys
 import time
 import signal
 
+if "setup" in sys.argv:
+    print("setup-without-credential")
+    raise SystemExit(0)
+
 fd_text = os.environ.get("OSWALD_PROVISION_FD")
 if fd_text:
     fd = int(fd_text)

@@ -35,6 +35,7 @@
 #include <vector>
 
 class SphericalGrid;
+class TextEditor;
 namespace automation {
 class Host;
 class ManagedRunner;
@@ -64,6 +65,7 @@ public:
     bool IsAutomationEditActive() const { return automationEditActive_; }
     void SetAutomationHost(automation::Host* host) { automationHost_ = host; }
     bool IsManagedMacroActive() const;
+    bool CloseMacroEditor();
     const UndoStack& GetUndoStack() const { return undoStack_; }
     OperationsService CreateOperationsService(SphericalGrid& grid, GlobeRenderer& renderer) {
         return OperationsService(grid, renderer, undoStack_);
@@ -301,11 +303,28 @@ private:
     void SaveProject(SphericalGrid& grid);
 
     void RenderMacroDialog();
+    void OpenMacroEditor();
+    void RunMacroEditor();
+    void RenderMacroEditor();
+    bool SaveMacroEditor(bool force = false, bool replace = false);
+    bool LoadMacroEditorFile(const std::filesystem::path& path);
     void PollManagedMacro();
     void StartManagedMacro();
+    void LaunchManagedMacro();
+    void StartMacroSetup(bool install);
+    void StartEnvironmentAction(const std::string& action);
+    void RenderPythonEnvironmentSettings();
+    void SavePythonEnvironment();
     void StopManagedMacro();
+    bool RenderPathInput(const char* label, std::string& value, bool directory,
+                         bool allowNewDirectory = false, int flags = 0,
+                         const char* extensionFilter = nullptr);
 
     std::filesystem::path projectPath_;
+    RasterFileBrowser pathBrowser_;
+    std::filesystem::path pathSelection_;
+    std::string pathBrowserError_;
+    std::string pathNewDirectory_;
     RasterFileBrowser projectBrowser_;
     ProjectAction projectAction_ = ProjectAction::Open;
     bool projectDialogOpen_ = false;
@@ -336,12 +355,38 @@ private:
     bool automationEditActive_ = false;
     bool macroDialogOpen_ = false;
     bool macroActive_ = false;
-    std::string macroInterpreterPath_ = "/usr/bin/python3";
+    std::string macroInterpreterPath_;
     std::string macroScriptPath_;
     std::string macroError_;
     std::string macroOutput_;
     std::string macroCurrentOperation_;
     std::string macroExitSummary_;
+    std::unique_ptr<TextEditor> macroEditor_;
+    bool macroEditorOpen_ = false;
+    bool macroEditorPathDialog_ = false;
+    bool macroEditorSaveAs_ = false;
+    bool macroEditorCloseAfterSave_ = false;
+    bool macroEditorRunAfterSave_ = false;
+    bool macroEditorOpenAfterSave_ = false;
+    std::string macroEditorDialogPath_;
+    std::string macroEditorPath_;
+    std::string macroEditorSavedText_;
+    std::string macroEditorDiskText_;
+    std::string macroEditorDiskPath_;
+    std::string macroEditorError_;
+    bool macroEditorCrLf_ = false;
+    enum class MacroProcess { Macro, Check, Install, Discover, Create, Package, SaveEnvironment };
+    MacroProcess macroProcess_ = MacroProcess::Macro;
+    bool macroInstallOffered_ = false;
+    bool macroRunAfterCheck_ = false;
+    std::string macroInstallCommand_;
+    std::vector<std::string> pythonEnvironments_;
+    std::vector<std::string> pythonCreators_;
+    std::string pythonCreatorPath_;
+    std::string pythonNewEnvironmentPath_;
+    std::string pythonPackage_;
+    std::string pythonSettingsError_;
+    bool pythonDiscoveryAttempted_ = false;
     automation::Host* automationHost_ = nullptr;
     std::unique_ptr<automation::ManagedRunner> managedRunner_;
     BrushToolManager brushTools_;
@@ -413,7 +458,14 @@ private:
     bool scriptLibraryMessageIsError_ = false;
     std::filesystem::path scriptOverwritePath_;
     bool settingsOpen_ = false;
+    bool settingsSelectPythonTab_ = false;
     double pendingRaiseLowerRate_ = BrushSettings{}.raiseLowerRate;
+    int pythonColorScheme_ = 0;
+    int pendingPythonColorScheme_ = 0;
+    int pythonFontIndex_ = 0;
+    int pendingPythonFontIndex_ = 0;
+    int pythonFontSize_ = 14;
+    int pendingPythonFontSize_ = 14;
     ComputeBackendPreference computeBackendPreference_ = ComputeBackendPreference::Auto;
     ComputeBackendPreference pendingComputeBackend_ = ComputeBackendPreference::Auto;
     std::unordered_map<const ElevationLayer*, HistogramCacheEntry> histogramCache_;

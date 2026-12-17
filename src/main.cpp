@@ -20,11 +20,17 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdio>
 #include <exception>
+#include <filesystem>
 #include <future>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
+#include <string>
+#include <system_error>
 
 namespace {
 
@@ -43,6 +49,36 @@ struct GlfwSession {
 CameraController* activeCamera = nullptr;
 UIManager* activeUiManager = nullptr;
 int navigationButton = -1;
+
+void loadEditorFonts() {
+    struct FontFile {
+        const char* family;
+        std::array<const char*, 3> paths;
+    };
+    constexpr std::array fonts{
+        FontFile{"DejaVu Sans Mono", {"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf", "/usr/local/share/fonts/DejaVuSansMono.ttf"}},
+        FontFile{"Liberation Mono", {"/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf", nullptr}},
+        FontFile{"Noto Sans Mono", {"/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansMono-Regular.ttf", nullptr}},
+        FontFile{"Ubuntu Mono", {"/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf", nullptr, nullptr}},
+    };
+    auto* atlas = ImGui::GetIO().Fonts;
+    for (const auto& font : fonts) {
+        for (const auto* path : font.paths) {
+            if (!path) continue;
+            std::error_code error;
+            if (!std::filesystem::is_regular_file(path, error)) continue;
+            ImFontConfig config;
+            std::snprintf(config.Name, sizeof(config.Name), "%s", font.family);
+            if (!atlas->AddFontFromFileTTF(path, 16.0F, &config)) {
+                throw std::runtime_error(std::string("Could not load editor font: ") + path);
+            }
+            break;
+        }
+    }
+}
 
 void mouseButton(GLFWwindow* window, int button, int action, int) {
     if (activeCamera == nullptr ||
@@ -103,6 +139,7 @@ struct ImGuiSession {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGui::StyleColorsDark();
+        loadEditorFonts();
         if (!ImGui_ImplGlfw_InitForOpenGL(window, true)) {
             ImGui::DestroyContext();
             throw std::runtime_error("Failed to initialize Dear ImGui GLFW backend.");
@@ -247,7 +284,7 @@ int runApplication() {
 
     while (true) {
         if (glfwWindowShouldClose(window.get()) == GLFW_TRUE) {
-            if (!ui.IsAutomationEditActive()) break;
+            if (!ui.IsAutomationEditActive() && ui.CloseMacroEditor()) break;
             glfwSetWindowShouldClose(window.get(), GLFW_FALSE);
         }
         const double currentTime = glfwGetTime();

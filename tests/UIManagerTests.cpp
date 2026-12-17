@@ -7,6 +7,7 @@
 #include <GLFW/glfw3.h>
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <TextEditor.h>
 
 #include <algorithm>
 #include <array>
@@ -26,9 +27,49 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
 
 class UIManagerTestAccess {
 public:
+    static void configureMacro(UIManager& ui, const std::filesystem::path& interpreter,
+                               const std::filesystem::path& script) {
+        ui.macroInterpreterPath_ = interpreter.string();
+        ui.macroScriptPath_ = script.string();
+    }
+    static void startMacroSetup(UIManager& ui, bool install) { ui.StartMacroSetup(install); }
+    static void environmentAction(UIManager& ui, const std::string& action) { ui.StartEnvironmentAction(action); }
+    static const std::string& macroInterpreter(const UIManager& ui) { return ui.macroInterpreterPath_; }
+    static void pollMacro(UIManager& ui) { ui.PollManagedMacro(); }
+    static bool macroInstallOffered(const UIManager& ui) { return ui.macroInstallOffered_; }
+    static const std::string& macroCommand(const UIManager& ui) { return ui.macroInstallCommand_; }
+    static const std::string& macroOutput(const UIManager& ui) { return ui.macroOutput_; }
+    static const std::string& macroSummary(const UIManager& ui) { return ui.macroExitSummary_; }
+    static void renderPythonSettings(UIManager& ui) {
+        ui.pythonDiscoveryAttempted_ = true;
+        ui.RenderPythonEnvironmentSettings();
+    }
+    static bool pathInput(UIManager& ui, std::string& path, bool directory, bool allowNew) {
+        return ui.RenderPathInput("Path", path, directory, allowNew);
+    }
+    static const RasterFileBrowser& pathBrowser(const UIManager& ui) { return ui.pathBrowser_; }
+    static void openMacroEditor(UIManager& ui) { ui.OpenMacroEditor(); }
+    static TextEditor& macroEditor(UIManager& ui) { return *ui.macroEditor_; }
+    static void renderMacroEditor(UIManager& ui) { ui.RenderMacroEditor(); }
+    static bool saveMacroEditor(UIManager& ui, bool force = false, bool replace = false) {
+        return ui.SaveMacroEditor(force, replace);
+    }
+    static void runMacroEditor(UIManager& ui) { ui.RunMacroEditor(); }
+    static bool loadMacroEditor(UIManager& ui, const std::filesystem::path& path) {
+        return ui.LoadMacroEditorFile(path);
+    }
+    static void setEditorPath(UIManager& ui, const std::filesystem::path& path) {
+        ui.macroEditorPath_ = path.string();
+    }
+    static bool editorOpen(const UIManager& ui) { return ui.macroEditorOpen_; }
+    static bool editorPathDialog(const UIManager& ui) { return ui.macroEditorPathDialog_; }
+    static const std::string& editorError(const UIManager& ui) { return ui.macroEditorError_; }
+    static const std::string& macroError(const UIManager& ui) { return ui.macroError_; }
     static BrushSettings& brush(UIManager& ui) { return ui.brushTools_.GetSettings(); }
     static SelectionSettings& selection(UIManager& ui) { return ui.selectionSettings_; }
     static StampSettings& stamp(UIManager& ui) { return ui.stampSettings_; }
@@ -491,6 +532,267 @@ struct TemporaryDirectory {
         }
     }
 };
+
+void testPythonEditor() {
+    TemporaryDirectory temporary;
+    const ImGuiSession imgui;
+    const auto path = temporary.path / "script.py";
+    const auto read = [](const std::filesystem::path& file) {
+        std::ifstream input(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    };
+    std::ofstream(path, std::ios::binary) << "print('a')\r\nprint('b')";
+    UIManager ui(GridOptions{1000, 0.0, 43});
+    UIManagerTestAccess::configureMacro(ui, "/usr/bin/python3", path);
+    UIManagerTestAccess::openMacroEditor(ui);
+    check(UIManagerTestAccess::editorOpen(ui), "Python editor did not open.");
+    auto& editor = UIManagerTestAccess::macroEditor(ui);
+    check(editor.GetLanguageDefinition().mName == "Python", "Python syntax mode is missing.");
+    check(ui.CloseMacroEditor(), "Unchanged editor could not close.");
+    check(read(path) == "print('a')\r\nprint('b')", "Closing unchanged script modified its bytes.");
+    UIManagerTestAccess::openMacroEditor(ui);
+    auto& reopened = UIManagerTestAccess::macroEditor(ui);
+    reopened.SelectAll();
+    reopened.Copy();
+    reopened.Cut();
+    check(reopened.GetTextLines().front().empty(), "Cut did not remove the selection.");
+    reopened.Paste();
+    check(reopened.GetTextLines().front() == "print('a')", "Copy and paste did not restore the selection.");
+    reopened.SetText("print('changed')\nprint('b')");
+    check(ui.CloseMacroEditor(), "Changed script could not be saved on close.");
+    check(read(path) == "print('changed')\r\nprint('b')", "Close did not save CRLF script correctly.");
+
+    UIManagerTestAccess::openMacroEditor(ui);
+    UIManagerTestAccess::macroEditor(ui).SetText("print('run')\n");
+    UIManagerTestAccess::runMacroEditor(ui);
+    check(read(path) == "print('run')\r\n", "Run did not save edited script.");
+    check(UIManagerTestAccess::macroError(ui).find("host is not available") != std::string::npos,
+          "Run did not go through managed macro runner.");
+    UIManagerTestAccess::macroEditor(ui).SetText("print('unsaved')\n");
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << "external changes\n";
+    check(!ui.CloseMacroEditor() && UIManagerTestAccess::editorOpen(ui),
+          "Editor closed despite external changes.");
+    check(read(path) == "external changes\n", "External changes were overwritten.");
+    check(UIManagerTestAccess::editorError(ui).find("changed on disk") != std::string::npos,
+          "External modification was not reported.");
+    const auto alternate = temporary.path / "saved.py";
+    UIManagerTestAccess::setEditorPath(ui, alternate);
+    check(UIManagerTestAccess::saveMacroEditor(ui, true), "Save As failed.");
+    check(read(alternate) == "print('unsaved')\r\n", "Save As lost edits.");
+    UIManagerTestAccess::setEditorPath(ui, path);
+    check(!UIManagerTestAccess::saveMacroEditor(ui, true), "Save As overwrote an unrelated existing file.");
+    check(read(path) == "external changes\n", "Save As changed an unrelated file.");
+    check(UIManagerTestAccess::saveMacroEditor(ui, true, true), "Confirmed replacement failed.");
+    check(read(path) == "print('unsaved')\r\n", "Confirmed replacement lost edits.");
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << "external changes\n";
+    UIManagerTestAccess::setEditorPath(ui, alternate);
+    check(UIManagerTestAccess::loadMacroEditor(ui, path), "Opening another script failed.");
+    check(UIManagerTestAccess::macroEditor(ui).GetTextLines().front() == "external changes",
+          "Open did not load selected file.");
+    ImGui::NewFrame();
+    UIManagerTestAccess::renderMacroEditor(ui);
+    ImGui::Render();
+    check(ui.CloseMacroEditor(), "Editor did not close after loading.");
+
+    UIManager blank(GridOptions{1000, 0.0, 43});
+    UIManagerTestAccess::openMacroEditor(blank);
+    UIManagerTestAccess::macroEditor(blank).SetText("print('new')\n");
+    check(!blank.CloseMacroEditor() && UIManagerTestAccess::editorPathDialog(blank),
+          "Untitled edits did not request a save path.");
+}
+
+void testPathPicker() {
+    TemporaryDirectory temporary;
+    std::ofstream(temporary.path / "macro##file.py") << "# fixture\n";
+    const ImGuiSession imgui;
+    UIManager ui(GridOptions{1000, 0.0, 43});
+    std::string path = (temporary.path / "macro##file.py").string();
+    bool directory = false;
+    bool allowNew = false;
+    bool nested = false;
+    bool openParent = false;
+    auto frame = [&] {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(20, 20), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(600, 300), ImGuiCond_Always);
+        ImGui::Begin("Path picker test");
+        if (nested) {
+            if (openParent) {
+                ImGui::OpenPopup("Parent picker");
+                openParent = false;
+            }
+            if (ImGui::BeginPopupModal("Parent picker")) {
+                UIManagerTestAccess::pathInput(ui, path, directory, allowNew);
+                ImGui::EndPopup();
+            }
+        } else {
+            UIManagerTestAccess::pathInput(ui, path, directory, allowNew);
+        }
+        ImGui::End();
+        ImGui::Render();
+    };
+    auto& io = ImGui::GetIO();
+    auto findItem = [&](ImGuiID id, const ImRect& rect) {
+        for (float y = rect.Min.y + 2; y < rect.Max.y; y += 5) {
+            for (float x = rect.Min.x + 2; x < rect.Max.x; x += 5) {
+                io.AddMousePosEvent(x, y);
+                frame();
+                if (ImGui::GetCurrentContext()->HoveredId == id) return ImVec2(x, y);
+            }
+        }
+        throw std::runtime_error("Could not locate path picker control.");
+    };
+    auto click = [&](ImVec2 position) {
+        io.AddMousePosEvent(position.x, position.y);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+    };
+    auto openPicker = [&] {
+        frame();
+        auto* window = ImGui::FindWindowByName(nested ? "Parent picker" : "Path picker test");
+        check(window != nullptr, "Path input window is missing.");
+        const auto seed = window->GetID("Path");
+        const auto id = ImHashStr("...", 0, seed);
+        click(findItem(id, window->InnerRect));
+        check(!ImGui::GetCurrentContext()->OpenPopupStack.empty(), "Path picker did not open.");
+        frame();
+    };
+    auto clickPopupButton = [&](const char* label) {
+        auto* popup = ImGui::GetCurrentContext()->OpenPopupStack.back().Window;
+        check(popup != nullptr, "Path picker popup is missing.");
+        click(findItem(popup->GetID(label), popup->InnerRect));
+    };
+    openPicker();
+    auto* popup = ImGui::GetCurrentContext()->OpenPopupStack.back().Window;
+    ImGuiWindow* child = nullptr;
+    for (auto* window : ImGui::GetCurrentContext()->Windows) {
+        if (window->ParentWindow == popup && (window->Flags & ImGuiWindowFlags_ChildWindow))
+            child = window;
+    }
+    check(child != nullptr, "Path picker entries are missing.");
+    const auto& entries = UIManagerTestAccess::pathBrowser(ui).GetEntries();
+    const auto entry = std::find_if(entries.begin(), entries.end(), [](const auto& candidate) {
+        return candidate.path.filename() == "macro##file.py";
+    });
+    check(entry != entries.end(), "File picker omitted the file.");
+    const auto* entryPointer = &*entry;
+    const auto entrySeed = ImHashData(&entryPointer, sizeof(entryPointer), child->ID);
+    click(findItem(ImHashStr("##entry", 0, entrySeed), child->InnerRect));
+    path.clear();
+    clickPopupButton("Open file");
+    check(path == (temporary.path / "macro##file.py").string(), "File selection did not update the path.");
+
+    path = temporary.path.string();
+    directory = true;
+    openPicker();
+    clickPopupButton("Select folder");
+    check(path == temporary.path.string(), "Folder selection did not update the path.");
+
+    path = (temporary.path / "new-environment").string();
+    allowNew = true;
+    openPicker();
+    clickPopupButton("Select folder");
+    check(path == (temporary.path / "new-environment").string(), "New folder selection lost its name.");
+    check(!std::filesystem::exists(path), "Path picker unexpectedly created a folder.");
+
+    openPicker();
+    clickPopupButton("Cancel");
+    check(path == (temporary.path / "new-environment").string(), "Cancel changed the path.");
+
+    nested = true;
+    openParent = true;
+    openPicker();
+    check(ImGui::GetCurrentContext()->OpenPopupStack.Size == 2, "Nested path picker did not open.");
+    clickPopupButton("Cancel");
+    check(ImGui::GetCurrentContext()->OpenPopupStack.Size == 1, "Path picker closed its parent dialog.");
+}
+
+void testMacroSetup() {
+    TemporaryDirectory temporary;
+    check(setenv("XDG_CONFIG_HOME", temporary.path.c_str(), 1) == 0,
+          "Could not configure temporary settings directory.");
+    const auto environment = temporary.path / "environment";
+    const pid_t child = fork();
+    check(child >= 0, "Could not start Python environment fixture.");
+    if (child == 0) {
+        execl("/usr/bin/python3", "/usr/bin/python3", "-m", "venv", "--without-pip",
+              environment.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "Could not create Python environment fixture.");
+    const auto python = environment / "bin/python";
+    const auto macro = temporary.path / "macro.py";
+    std::ofstream(macro) << "# test macro\n";
+    std::filesystem::path site;
+    for (const auto& entry : std::filesystem::directory_iterator(environment / "lib")) {
+        const auto candidate = entry.path() / "site-packages";
+        if (std::filesystem::is_directory(candidate)) site = candidate;
+    }
+    check(!site.empty(), "Could not locate environment site-packages.");
+    std::ofstream(site / "oswald.py") << "__version__ = 'old'\ndef connect(): pass\n";
+    const ImGuiSession imgui;
+    UIManager ui(GridOptions{1000, 0.0, 43});
+    ImGui::NewFrame();
+    ImGui::Begin("Python settings test");
+    UIManagerTestAccess::renderPythonSettings(ui);
+    ImGui::End();
+    ImGui::Render();
+    UIManagerTestAccess::configureMacro(ui, python, macro);
+    auto awaitSetup = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (ui.IsManagedMacroActive() && std::chrono::steady_clock::now() < deadline) {
+            UIManagerTestAccess::pollMacro(ui);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(!ui.IsManagedMacroActive(), "Python setup did not finish.");
+    };
+
+    UIManagerTestAccess::startMacroSetup(ui, false);
+    awaitSetup();
+    check(UIManagerTestAccess::macroInstallOffered(ui), "Incompatible client did not offer installation.");
+    check(UIManagerTestAccess::macroOutput(ui).find("incompatible") != std::string::npos,
+          "Client check did not explain the error.");
+
+    const auto failingPython = temporary.path / "python ' failing";
+    std::ofstream(failingPython) << "#!/bin/sh\necho 'pip unavailable' >&2\nexit 7\n";
+    std::filesystem::permissions(failingPython, std::filesystem::perms::owner_exec,
+                                 std::filesystem::perm_options::add);
+    UIManagerTestAccess::configureMacro(ui, failingPython, macro);
+    UIManagerTestAccess::startMacroSetup(ui, true);
+    awaitSetup();
+    check(UIManagerTestAccess::macroInstallOffered(ui), "Failed installation did not offer retry.");
+    check(UIManagerTestAccess::macroOutput(ui).find("pip unavailable") != std::string::npos,
+          "Installation failure output was not displayed.");
+    check(UIManagerTestAccess::macroSummary(ui).find("failed") != std::string::npos,
+          "Installation failure was not reported.");
+    check(UIManagerTestAccess::macroCommand(ui).find("'\\''") != std::string::npos,
+          "Install command did not quote the interpreter path.");
+
+    std::ofstream(site / "oswald.py") << "__version__ = '1.0.0'\ndef connect(): pass\n";
+    UIManagerTestAccess::configureMacro(ui, python, macro);
+    UIManagerTestAccess::startMacroSetup(ui, false);
+    awaitSetup();
+    check(!UIManagerTestAccess::macroInstallOffered(ui), "Compatible client still offered installation.");
+    check(UIManagerTestAccess::macroSummary(ui).find("ready") != std::string::npos,
+          "Compatible client was not reported ready.");
+    UIManagerTestAccess::environmentAction(ui, "inspect");
+    awaitSetup();
+    check(UIManagerTestAccess::macroSummary(ui).find("saved") != std::string::npos,
+          "Validated Python environment setting was not saved.");
+    UIManager restored(GridOptions{1000, 0.0, 43});
+    check(UIManagerTestAccess::macroInterpreter(restored) == python.string(),
+          "Python environment setting was not restored.");
+    UIManagerTestAccess::configureMacro(ui, "/usr/bin/python3", macro);
+    UIManagerTestAccess::environmentAction(ui, "inspect");
+    awaitSetup();
+    UIManager restoredAfterFailure(GridOptions{1000, 0.0, 43});
+    check(UIManagerTestAccess::macroInterpreter(restoredAfterFailure) == python.string(),
+          "Invalid system Python replaced the saved environment.");
+}
 
 auto createTestWindow() {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
@@ -2274,7 +2576,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         camera.Reset();
         selectMenuItem(3, 0, "Raster Stamp");
         check(ui.IsBrushActive(), "Raster stamp did not activate.");
-        panelClick("Browse##stamp");
+        panelClick("...##stamp");
         frame();
         check(dialogOpen(), "Stamp file browser did not open.");
         selectRow(0);
@@ -6018,6 +6320,9 @@ void testOperationsService() {
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool pythonEditorOnly = argc == 2 && std::string_view(argv[1]) == "--python-editor";
+    const bool pathPickerOnly = argc == 2 && std::string_view(argv[1]) == "--path-picker";
+    const bool macroSetupOnly = argc == 2 && std::string_view(argv[1]) == "--macro-setup";
     const bool memoryOnly = argc == 2 && std::string_view(argv[1]) == "--memory-status-bar";
     const bool densityOnly = argc == 2 && std::string_view(argv[1]) == "--planet-density";
     const bool stampOnly = argc == 2 && std::string_view(argv[1]) == "--raster-stamp";
@@ -6052,7 +6357,13 @@ int main(int argc, char** argv) {
                         layerNamesOnly ? "Layer names" :
                         layerControlsOnly ? "Layer controls" : "Raster file dialog";
     try {
-        if (backgroundPasteOnly) {
+        if (pythonEditorOnly) {
+            testPythonEditor();
+        } else if (pathPickerOnly) {
+            testPathPicker();
+        } else if (macroSetupOnly) {
+            testMacroSetup();
+        } else if (backgroundPasteOnly) {
             testBackgroundPaste();
         } else if (backgroundStampsOnly) {
             testBackgroundStamps();

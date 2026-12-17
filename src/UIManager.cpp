@@ -4,6 +4,7 @@
 #include "ProjectFile.hpp"
 #include "AutomationHost.hpp"
 #include "AutomationManagedRunner.hpp"
+#include <TextEditor.h>
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -15,21 +16,116 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cerrno>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <limits>
 #include <numbers>
 #include <numeric>
+#include <sstream>
 #include <random>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
 #include <vector>
+#include <unistd.h>
+#include <sys/stat.h>
 
 namespace {
+
+TextEditor::LanguageDefinition pythonLanguage() {
+    TextEditor::LanguageDefinition definition;
+    definition.mName = "Python";
+    definition.mKeywords = {"False", "None", "True", "and", "as", "assert", "async", "await",
+        "break", "class", "continue", "def", "del", "elif", "else", "except", "finally",
+        "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not",
+        "or", "pass", "raise", "return", "try", "while", "with", "yield", "match", "case"};
+    definition.mSingleLineComment = "#";
+    definition.mCommentStart = "'''";
+    definition.mCommentEnd = "'''";
+    using Color = TextEditor::PaletteIndex;
+    definition.mTokenRegexStrings = {
+        {R"("[^"\\]*(\\.[^"\\]*)*")", Color::String},
+        {R"('[^'\\]*(\\.[^'\\]*)*')", Color::String},
+        {R"([a-zA-Z_][a-zA-Z0-9_]*)", Color::Identifier},
+        {R"([0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?)", Color::Number},
+        {R"([\[\]{}():.,;+\-*/%=<>!&|^~@])", Color::Punctuation},
+    };
+    return definition;
+}
+
+std::string editorText(const TextEditor& editor) {
+    const auto lines = editor.GetTextLines();
+    std::string text;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (i) text += '\n';
+        text += lines[i];
+    }
+    return text;
+}
+
+const TextEditor::Palette& pythonEditorPalette(int colorScheme) {
+    switch (colorScheme) {
+    case 1: return TextEditor::GetLightPalette();
+    case 2: return TextEditor::GetRetroBluePalette();
+    default: return TextEditor::GetDarkPalette();
+    }
+}
+
+std::string pythonFontName(const ImFont* font) {
+    if (!font) return "Default";
+    std::string name = font->GetDebugName();
+    if (name == "<default>" || name == "<unknown>") return "Default";
+    const auto size = name.find(',');
+    if (size != std::string::npos) name.resize(size);
+    const auto filename = std::filesystem::path(name).stem().string();
+    return filename.empty() ? name : filename;
+}
+
+bool hasFileExtension(const std::filesystem::path& path, std::string_view extension) {
+    auto actual = path.extension().string();
+    std::string expected(extension);
+    const auto lowercase = [](unsigned char character) { return std::tolower(character); };
+    std::transform(actual.begin(), actual.end(), actual.begin(), lowercase);
+    std::transform(expected.begin(), expected.end(), expected.begin(), lowercase);
+    return actual == expected;
+}
+
+std::filesystem::path findPythonBootstrap() {
+    if (const char* path = std::getenv("PATH")) {
+        std::istringstream entries(path);
+        std::string entry;
+        while (std::getline(entries, entry, ':')) {
+            if (entry.empty()) continue;
+            const auto candidate = std::filesystem::absolute(std::filesystem::path(entry) / "python3");
+            if (std::filesystem::is_regular_file(candidate) && access(candidate.c_str(), X_OK) == 0)
+                return candidate;
+        }
+    }
+    const std::filesystem::path system = "/usr/bin/python3";
+    if (std::filesystem::is_regular_file(system) && access(system.c_str(), X_OK) == 0) return system;
+    throw std::runtime_error("No python3 interpreter was found on PATH for environment discovery.");
+}
+
+std::filesystem::path pythonSettingsPath() {
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg && std::filesystem::path(xdg).is_absolute())
+        return std::filesystem::path(xdg) / "oswald-gis" / "python-environment";
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) throw std::runtime_error("HOME is not set; Python settings are unavailable.");
+    return std::filesystem::path(home) / ".config/oswald-gis/python-environment";
+}
+
+std::string shellQuote(const std::string& value) {
+    std::string quoted = "'";
+    for (char ch : value) quoted += ch == '\'' ? "'\\''" : std::string(1, ch);
+    return quoted + "'";
+}
 
 GLFWwindow* createComputeWindow() {
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
@@ -514,6 +610,18 @@ UIManager::UIManager(const GridOptions& options, std::filesystem::path colorMapD
     scriptedTool_ = scripted.get();
     brushTools_.RegisterTool(std::move(scripted));
     brushTools_.SetActive(false);
+    try {
+        const auto path = pythonSettingsPath();
+        if (std::filesystem::exists(path)) {
+            std::ifstream input(path);
+            if (!input || !std::getline(input, macroInterpreterPath_))
+                throw std::runtime_error("Could not read Python environment setting: " + path.string());
+        }
+    } catch (const std::exception& error) {
+        pythonSettingsError_ = error.what();
+    }
+    if (const char* home = std::getenv("HOME"); home && *home)
+        pythonNewEnvironmentPath_ = (std::filesystem::path(home) / "oswald-python").string();
 }
 
 void UIManager::SetBrushScriptDirectory(std::filesystem::path directory) {
@@ -1841,11 +1949,13 @@ void UIManager::RenderStampPanel(const SphericalGrid& grid) {
     ImGui::SetNextWindowSize(ImVec2(500.0F, 480.0F), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Raster Stamp###BrushParameters", &open)) {
         ImGui::BeginDisabled(stampLoadFuture_.valid());
+        ImGui::TextUnformatted("Stamp file");
+        ImGui::SameLine();
         ImGui::SetNextItemWidth(std::max(80.0F, ImGui::GetContentRegionAvail().x - 190.0F));
-        ImGui::InputText("Stamp file", &stampPath_);
+        ImGui::InputText("##Stamp file", &stampPath_);
         if (ImGui::IsItemDeactivatedAfterEdit()) LoadStampImage(false, stampPath_);
         ImGui::SameLine();
-        if (ImGui::Button("Browse##stamp")) {
+        if (ImGui::Button("...##stamp")) {
             rasterDialogTarget_ = RasterDialogTarget::Stamp;
             rasterOpen_ = true;
         }
@@ -1868,11 +1978,13 @@ void UIManager::RenderStampPanel(const SphericalGrid& grid) {
             stampTextureDirty_ = true;
         }
         if (stampSettings_.mask == StampMask::Image) {
+            ImGui::TextUnformatted("Mask file");
+            ImGui::SameLine();
             ImGui::SetNextItemWidth(std::max(80.0F, ImGui::GetContentRegionAvail().x - 190.0F));
-            ImGui::InputText("Mask file", &stampMaskPath_);
+            ImGui::InputText("##Mask file", &stampMaskPath_);
             if (ImGui::IsItemDeactivatedAfterEdit()) LoadStampImage(true, stampMaskPath_);
             ImGui::SameLine();
-            if (ImGui::Button("Browse##mask")) {
+            if (ImGui::Button("...##mask")) {
                 rasterDialogTarget_ = RasterDialogTarget::StampMask;
                 rasterOpen_ = true;
             }
@@ -4824,8 +4936,8 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
                 projectError_ = error.what();
             }
         };
-        const bool go = ImGui::InputText("Folder", &projectDirectory_,
-                                         ImGuiInputTextFlags_EnterReturnsTrue);
+        const bool go = RenderPathInput("Folder", projectDirectory_, true, false,
+                                        ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
         if (ImGui::Button("Go") || go) {
             navigate(projectDirectory_);
@@ -5111,6 +5223,77 @@ void UIManager::PollManagedMacro() {
     managedRunner_->Pump();
     const auto snapshot = managedRunner_->Snapshot();
 
+    if (macroProcess_ != MacroProcess::Macro) {
+        macroOutput_ = snapshot.stdoutText;
+        if (!snapshot.stderrText.empty()) {
+            if (!macroOutput_.empty()) macroOutput_ += "\n";
+            macroOutput_ += snapshot.stderrText;
+        }
+        if (managedRunner_->Running()) return;
+        const auto process = macroProcess_;
+        macroActive_ = false;
+        managedRunner_.reset();
+        if (!snapshot.startupError.empty() || !snapshot.exitCode || *snapshot.exitCode != 0) {
+            macroExitSummary_ = process == MacroProcess::Check ? "Python client check failed"
+                : process == MacroProcess::Install || process == MacroProcess::Package
+                    ? "Python package installation failed"
+                    : process == MacroProcess::Create ? "Python environment creation failed"
+                    : process == MacroProcess::SaveEnvironment ? "Python environment validation failed"
+                                                      : "Python environment discovery failed";
+            macroError_ = !snapshot.startupError.empty() ? snapshot.startupError
+                : snapshot.exitCode ? macroExitSummary_ + " (exit code " + std::to_string(*snapshot.exitCode) + ")."
+                                    : macroExitSummary_ + " (process did not exit normally).";
+            macroInstallOffered_ = process == MacroProcess::Install ||
+                (snapshot.exitCode && *snapshot.exitCode == 10);
+            macroCurrentOperation_ = "Setup needed";
+            return;
+        }
+        if (process == MacroProcess::SaveEnvironment) {
+            SavePythonEnvironment();
+            macroCurrentOperation_ = "Idle";
+            return;
+        }
+        if (process == MacroProcess::Discover) {
+            pythonEnvironments_.clear();
+            pythonCreators_.clear();
+            std::istringstream lines(snapshot.stdoutText);
+            std::string line;
+            while (std::getline(lines, line)) {
+                if (line.starts_with("E\t")) pythonEnvironments_.push_back(line.substr(2));
+                else if (line.starts_with("P\t")) pythonCreators_.push_back(line.substr(2));
+            }
+            if (pythonCreatorPath_.empty() && !pythonCreators_.empty()) pythonCreatorPath_ = pythonCreators_.front();
+            macroExitSummary_ = "Python environment discovery completed.";
+            macroOutput_ = snapshot.stderrText;
+            macroCurrentOperation_ = "Idle";
+            return;
+        }
+        if (process == MacroProcess::Create) {
+            macroInterpreterPath_ = (std::filesystem::absolute(pythonNewEnvironmentPath_) / "bin/python").string();
+            macroExitSummary_ = "Environment created. Save the Python environment setting to use it.";
+            macroCurrentOperation_ = "Idle";
+            return;
+        }
+        if (process == MacroProcess::Package) {
+            macroExitSummary_ = "Package installation completed.";
+            macroCurrentOperation_ = "Idle";
+            return;
+        }
+        if (process == MacroProcess::Install) {
+            macroRunAfterCheck_ = false;
+            StartMacroSetup(false);
+        } else if (macroRunAfterCheck_) {
+            macroRunAfterCheck_ = false;
+            LaunchManagedMacro();
+        } else {
+            macroInstallOffered_ = false;
+            macroError_.clear();
+            macroExitSummary_ = "Python client is ready. Run the macro to continue.";
+            macroCurrentOperation_ = "Idle";
+        }
+        return;
+    }
+
     if (snapshot.state == automation::ManagedRunnerState::Starting) {
         macroActive_ = true;
         macroCurrentOperation_ = "Starting managed Python process";
@@ -5149,6 +5332,248 @@ void UIManager::PollManagedMacro() {
     }
 }
 
+void UIManager::SavePythonEnvironment() {
+    try {
+        if (macroInterpreterPath_.empty() || macroInterpreterPath_.find('\n') != std::string::npos ||
+            !std::filesystem::path(macroInterpreterPath_).is_absolute()) {
+            throw std::invalid_argument("Enter an absolute Python environment interpreter path.");
+        }
+        const auto path = pythonSettingsPath();
+        std::filesystem::create_directories(path.parent_path());
+        const auto pattern = path.string() + ".tmp.XXXXXX";
+        std::vector<char> temporary(pattern.begin(), pattern.end());
+        temporary.push_back('\0');
+        const int fd = mkstemp(temporary.data());
+        if (fd < 0) throw std::system_error(errno, std::generic_category(), "Create Python setting");
+        const auto content = macroInterpreterPath_ + '\n';
+        std::size_t written = 0;
+        int error = 0;
+        while (written < content.size()) {
+            const auto count = write(fd, content.data() + written, content.size() - written);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) {
+                error = count < 0 ? errno : EIO;
+                break;
+            }
+            written += static_cast<std::size_t>(count);
+        }
+        if (close(fd) != 0 && !error) error = errno;
+        if (!error && rename(temporary.data(), path.c_str()) != 0) error = errno;
+        if (error) {
+            unlink(temporary.data());
+            throw std::system_error(error, std::generic_category(), "Save Python setting");
+        }
+        pythonSettingsError_.clear();
+        macroExitSummary_ = "Python environment setting saved.";
+    } catch (const std::exception& error) {
+        pythonSettingsError_ = error.what();
+    }
+}
+
+void UIManager::StartEnvironmentAction(const std::string& action) {
+    try {
+        if (macroActive_) throw std::runtime_error("A Python process is already running.");
+        const auto helper = std::filesystem::path(OSWALD_RESOURCE_DIR) / "python/managed_setup.py";
+        std::filesystem::path interpreter;
+        std::string argument;
+        if (action == "discover") {
+            interpreter = findPythonBootstrap();
+        } else if (action == "create") {
+            if (pythonCreatorPath_.empty() || pythonNewEnvironmentPath_.empty())
+                throw std::invalid_argument("Select a Python interpreter and enter a new environment path.");
+            interpreter = pythonCreatorPath_;
+            argument = pythonNewEnvironmentPath_;
+        } else if (action == "inspect") {
+            if (macroInterpreterPath_.empty())
+                throw std::invalid_argument("Select a Python environment to save.");
+            interpreter = macroInterpreterPath_;
+        } else {
+            if (macroInterpreterPath_.empty() || pythonPackage_.empty() || pythonPackage_.front() == '-')
+                throw std::invalid_argument("Select an environment and enter a package requirement.");
+            interpreter = macroInterpreterPath_;
+            argument = pythonPackage_;
+        }
+        if (!interpreter.is_absolute() || !std::filesystem::is_regular_file(interpreter))
+            throw std::invalid_argument("The selected Python interpreter is unavailable.");
+        macroProcess_ = action == "discover" ? MacroProcess::Discover
+            : action == "create" ? MacroProcess::Create
+            : action == "inspect" ? MacroProcess::SaveEnvironment : MacroProcess::Package;
+        std::vector<std::string> arguments{action};
+        if (action != "discover" && action != "inspect") arguments.push_back(argument);
+        managedRunner_ = std::make_unique<automation::ManagedRunner>(
+            interpreter, helper, automation::ManagedRunner::defaultOutputLimit,
+            automation::ManagedRunner::defaultOutputLimit, std::move(arguments));
+        macroError_.clear();
+        macroExitSummary_.clear();
+        macroOutput_.clear();
+        const auto snapshot = managedRunner_->StartWithoutCredentials();
+        macroActive_ = true;
+        macroCurrentOperation_ = action == "discover" ? "Finding Python environments"
+            : action == "create" ? "Creating Python environment"
+            : action == "inspect" ? "Validating Python environment" : "Installing Python package";
+        if (snapshot.state == automation::ManagedRunnerState::Failed) PollManagedMacro();
+    } catch (const std::exception& error) {
+        macroError_ = error.what();
+        macroExitSummary_ = "Python environment action failed.";
+        macroActive_ = false;
+    }
+}
+
+bool UIManager::RenderPathInput(const char* label, std::string& value, bool directory,
+                                bool allowNewDirectory, int flags,
+                                const char* extensionFilter) {
+    ImGui::PushID(label);
+    ImGui::TextUnformatted(label);
+    ImGui::SetNextItemWidth(std::max(
+        80.0F, ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeightWithSpacing()));
+    bool changed = ImGui::InputText("##path", &value, flags);
+    ImGui::SameLine();
+    if (ImGui::Button("...")) {
+        pathBrowser_ = RasterFileBrowser{};
+        pathSelection_.clear();
+        pathBrowserError_.clear();
+        pathNewDirectory_.clear();
+        try {
+            std::filesystem::path initial = value.empty()
+                ? std::filesystem::current_path() : std::filesystem::absolute(value);
+            if (allowNewDirectory && !std::filesystem::exists(initial)) {
+                pathNewDirectory_ = initial.filename().string();
+            }
+            if (!std::filesystem::is_directory(initial)) initial = initial.parent_path();
+            while (!initial.empty() && !std::filesystem::is_directory(initial)) {
+                const auto parent = initial.parent_path();
+                if (parent == initial) break;
+                initial = parent;
+            }
+            pathBrowser_.Navigate(initial.empty() ? std::filesystem::current_path() : initial,
+                                  true, extensionFilter ? extensionFilter : "");
+        } catch (const std::exception& error) {
+            pathBrowserError_ = error.what();
+        }
+        ImGui::OpenPopup("Select path");
+    }
+    ImGui::SetNextWindowSize(ImVec2(620.0F, 420.0F), ImGuiCond_FirstUseEver);
+    if (ImGui::BeginPopupModal("Select path")) {
+        const auto navigate = [&](const std::filesystem::path& path) {
+            try {
+                pathBrowser_.Navigate(path, true, extensionFilter ? extensionFilter : "");
+                pathSelection_.clear();
+                pathBrowserError_.clear();
+            } catch (const std::exception& error) {
+                pathBrowserError_ = error.what();
+            }
+        };
+        ImGui::TextWrapped("Folder: %s", pathBrowser_.GetDirectory().string().c_str());
+        if (ImGui::Button("Up")) navigate(pathBrowser_.GetDirectory().parent_path());
+        ImGui::SameLine();
+        if (ImGui::Button("Refresh")) navigate(pathBrowser_.GetDirectory());
+        std::filesystem::path nextDirectory;
+        bool accept = false;
+        if (ImGui::BeginChild("Path entries", ImVec2(0, 220), true)) {
+            for (const auto& entry : pathBrowser_.GetEntries()) {
+                if (directory && !entry.isDirectory) continue;
+                ImGui::PushID(&entry);
+                const auto position = ImGui::GetCursorScreenPos();
+                if (ImGui::Selectable("##entry", pathSelection_ == entry.path,
+                                      ImGuiSelectableFlags_AllowDoubleClick)) {
+                    pathSelection_ = entry.path;
+                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                        if (entry.isDirectory) nextDirectory = entry.path;
+                        else accept = true;
+                    }
+                }
+                const auto name = (entry.isDirectory ? "[Folder] " : "") + entry.path.filename().string();
+                ImGui::GetWindowDrawList()->AddText(position, ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndChild();
+        if (!nextDirectory.empty()) navigate(nextDirectory);
+        if (allowNewDirectory)
+            ImGui::InputText("New folder name (optional)", &pathNewDirectory_);
+        if (!pathBrowserError_.empty()) ImGui::TextWrapped("%s", pathBrowserError_.c_str());
+        ImGui::BeginDisabled(pathBrowser_.GetDirectory().empty() || (!directory && pathSelection_.empty()));
+        const bool selectedFolder = !directory && !pathSelection_.empty() &&
+                                    std::filesystem::is_directory(pathSelection_);
+        if (ImGui::Button(directory ? "Select folder" : selectedFolder ? "Open folder" : "Open file")) {
+            if (selectedFolder) navigate(pathSelection_);
+            else accept = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        if (accept) {
+            try {
+                auto selected = directory ? (pathSelection_.empty() ? pathBrowser_.GetDirectory() : pathSelection_)
+                                          : pathSelection_;
+                if (directory && !std::filesystem::is_directory(selected))
+                    throw std::runtime_error("Select a folder.");
+                if (directory && allowNewDirectory && !pathNewDirectory_.empty()) {
+                    const std::filesystem::path name(pathNewDirectory_);
+                    if (name.has_parent_path() || name == "." || name == "..")
+                        throw std::invalid_argument("Enter a folder name without a path.");
+                    selected /= name;
+                }
+                if (!directory && !std::filesystem::is_regular_file(selected))
+                    throw std::runtime_error("Select a file.");
+                if (!directory && extensionFilter &&
+                    !hasFileExtension(selected, extensionFilter))
+                    throw std::runtime_error(std::string("Select a ") + extensionFilter + " file.");
+                value = selected.string();
+                changed = true;
+                ImGui::CloseCurrentPopup();
+            } catch (const std::exception& error) {
+                pathBrowserError_ = error.what();
+            }
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+    return changed;
+}
+
+void UIManager::RenderPythonEnvironmentSettings() {
+    if (!pythonDiscoveryAttempted_ && !macroActive_) {
+        pythonDiscoveryAttempted_ = true;
+        StartEnvironmentAction("discover");
+    }
+    ImGui::BeginDisabled(macroActive_);
+    if (ImGui::Button("Find Python environments")) StartEnvironmentAction("discover");
+    const std::string previousInterpreter = macroInterpreterPath_;
+    if (ImGui::BeginCombo("Writable environments", macroInterpreterPath_.empty()
+                          ? "Select an environment" : macroInterpreterPath_.c_str())) {
+        for (const auto& interpreter : pythonEnvironments_) {
+            if (ImGui::Selectable(interpreter.c_str(), interpreter == macroInterpreterPath_))
+                macroInterpreterPath_ = interpreter;
+        }
+        ImGui::EndCombo();
+    }
+    RenderPathInput("Environment Python path", macroInterpreterPath_, false);
+    ImGui::SameLine();
+    if (ImGui::Button("Save Python setting")) StartEnvironmentAction("inspect");
+    if (previousInterpreter != macroInterpreterPath_) {
+        macroInstallOffered_ = false;
+        macroInstallCommand_.clear();
+        macroError_.clear();
+        macroExitSummary_.clear();
+        macroOutput_.clear();
+    }
+    if (!pythonSettingsError_.empty()) ImGui::TextWrapped("%s", pythonSettingsError_.c_str());
+    if (ImGui::BeginCombo("Python for new environment", pythonCreatorPath_.empty()
+                          ? "Find interpreters first" : pythonCreatorPath_.c_str())) {
+        for (const auto& interpreter : pythonCreators_) {
+            if (ImGui::Selectable(interpreter.c_str(), interpreter == pythonCreatorPath_))
+                pythonCreatorPath_ = interpreter;
+        }
+        ImGui::EndCombo();
+    }
+    RenderPathInput("New environment path", pythonNewEnvironmentPath_, true, true);
+    if (ImGui::Button("Create environment")) StartEnvironmentAction("create");
+    ImGui::InputText("Package requirement", &pythonPackage_);
+    if (ImGui::Button("Install package")) StartEnvironmentAction("package");
+    ImGui::EndDisabled();
+}
+
 void UIManager::StartManagedMacro() {
     macroError_.clear();
     macroOutput_.clear();
@@ -5175,9 +5600,10 @@ void UIManager::StartManagedMacro() {
             throw std::invalid_argument("Select a trusted Python macro file.");
         }
 
-        std::filesystem::path interpreter = std::filesystem::absolute(
-            macroInterpreterPath_.empty() ? std::filesystem::path("python3")
-                                          : std::filesystem::path(macroInterpreterPath_));
+        if (macroInterpreterPath_.empty()) {
+            throw std::invalid_argument("Select an explicit Python interpreter executable.");
+        }
+        std::filesystem::path interpreter = std::filesystem::absolute(macroInterpreterPath_);
         std::filesystem::path script = std::filesystem::absolute(macroScriptPath_);
         if (!std::filesystem::is_regular_file(interpreter)) {
             throw std::invalid_argument("Select an explicit Python interpreter executable.");
@@ -5186,8 +5612,67 @@ void UIManager::StartManagedMacro() {
             throw std::invalid_argument("The macro script must be a regular file.");
         }
 
+        macroRunAfterCheck_ = true;
+        StartMacroSetup(false);
+    } catch (const std::exception& error) {
+        macroError_ = std::string("Could not start macro: ") + error.what();
+        macroExitSummary_ = "Startup failure";
+        macroActive_ = false;
+    }
+}
+
+void UIManager::StartMacroSetup(bool install) {
+    try {
+        const auto interpreter = std::filesystem::absolute(macroInterpreterPath_);
+        const auto script = std::filesystem::absolute(macroScriptPath_);
+        const auto package = std::filesystem::path(OSWALD_RESOURCE_DIR) / "python";
+        const auto helper = package / "managed_setup.py";
+        if (!std::filesystem::is_regular_file(interpreter)) {
+            throw std::invalid_argument("Select an explicit Python interpreter executable.");
+        }
+        if (!std::filesystem::is_regular_file(helper) ||
+            !std::filesystem::is_regular_file(package / "pyproject.toml")) {
+            throw std::runtime_error("The bundled Python client or setup helper is missing.");
+        }
+        macroInstallCommand_ = shellQuote(interpreter.string()) + " " + shellQuote(helper.string()) +
+                               " install " + shellQuote(package.string());
+        macroError_.clear();
+        macroOutput_.clear();
+        macroExitSummary_.clear();
+        macroInstallOffered_ = false;
+        macroProcess_ = install ? MacroProcess::Install : MacroProcess::Check;
+        managedRunner_ = std::make_unique<automation::ManagedRunner>(
+            interpreter, helper, automation::ManagedRunner::defaultOutputLimit,
+            automation::ManagedRunner::defaultOutputLimit,
+            std::vector<std::string>{install ? "install" : "check",
+                                     install ? package.string() : script.string()});
+        const auto snapshot = managedRunner_->StartWithoutCredentials();
+        macroActive_ = true;
+        macroCurrentOperation_ = install ? "Installing Python client" : "Checking Python client";
+        if (snapshot.state == automation::ManagedRunnerState::Failed) PollManagedMacro();
+    } catch (const std::exception& error) {
+        macroActive_ = false;
+        macroInstallOffered_ = install;
+        macroError_ = std::string("Could not start Python setup: ") + error.what();
+        macroExitSummary_ = "Setup failure";
+    }
+}
+
+void UIManager::LaunchManagedMacro() {
+    try {
+        if (!automationHost_ || automationEditActive_ || editFuture_.valid() || gpuFuture_.valid() ||
+            filterFuture_.valid() || selectionFuture_.valid() || stampFuture_.valid() ||
+            stroke_.has_value() || selectionStroke_.has_value()) {
+            throw std::runtime_error("The automation host is unavailable or a document operation is active.");
+        }
+        const auto interpreter = std::filesystem::absolute(macroInterpreterPath_);
+        const auto script = std::filesystem::absolute(macroScriptPath_);
+        if (!std::filesystem::is_regular_file(interpreter) || !std::filesystem::is_regular_file(script)) {
+            throw std::runtime_error("The selected interpreter or macro script is no longer available.");
+        }
         automation::CredentialPipe pipe = automationHost_->Start(
             "oswald-managed-macro", automation::Permission::Writer);
+        macroProcess_ = MacroProcess::Macro;
         managedRunner_ = std::make_unique<automation::ManagedRunner>(interpreter, script);
         const auto snapshot = managedRunner_->Start(std::move(pipe));
         if (snapshot.state == automation::ManagedRunnerState::Failed) {
@@ -5210,11 +5695,288 @@ void UIManager::StartManagedMacro() {
 }
 
 void UIManager::StopManagedMacro() {
-    if (automationHost_ && automationHost_->Running()) automationHost_->Stop();
+    if (macroProcess_ == MacroProcess::Macro && automationHost_ && automationHost_->Running()) automationHost_->Stop();
     if (managedRunner_) managedRunner_->Stop();
+    managedRunner_.reset();
     macroActive_ = false;
+    macroRunAfterCheck_ = false;
     macroCurrentOperation_ = "Macro stopped";
     if (macroExitSummary_.empty()) macroExitSummary_ = "Stopped by user";
+}
+
+bool UIManager::LoadMacroEditorFile(const std::filesystem::path& path) {
+    try {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) throw std::runtime_error("Cannot open script: " + path.string());
+        std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        if (input.bad()) throw std::runtime_error("Cannot read script: " + path.string());
+        if (text.find('\0') != std::string::npos) throw std::runtime_error("The script contains a NUL byte.");
+        const bool crlf = text.find("\r\n") != std::string::npos;
+        std::string normalized;
+        normalized.reserve(text.size());
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '\r') {
+                if (i + 1 >= text.size() || text[i + 1] != '\n')
+                    throw std::runtime_error("The script contains unsupported carriage returns.");
+                continue;
+            }
+            if (text[i] == '\n' && crlf && (i == 0 || text[i - 1] != '\r'))
+                throw std::runtime_error("The script has mixed line endings.");
+            normalized += text[i];
+        }
+        macroEditor_->SetText(normalized);
+        macroEditorSavedText_ = normalized;
+        macroEditorCrLf_ = crlf;
+        macroEditorPath_ = std::filesystem::absolute(path).string();
+        macroEditorDiskPath_ = macroEditorPath_;
+        macroEditorDiskText_ = text;
+        macroScriptPath_ = macroEditorPath_;
+        macroEditorError_.clear();
+        return true;
+    } catch (const std::exception& error) {
+        macroEditorError_ = error.what();
+        return false;
+    }
+}
+
+bool UIManager::SaveMacroEditor(bool force, bool replace) {
+    if (!macroEditor_) return true;
+    const auto text = editorText(*macroEditor_);
+    if (!force && text == macroEditorSavedText_) return true;
+    if (macroEditorPath_.empty()) {
+        macroEditorSaveAs_ = true;
+        macroEditorPathDialog_ = true;
+        macroEditorDialogPath_.clear();
+        return false;
+    }
+    try {
+        const auto path = std::filesystem::absolute(macroEditorPath_);
+        if (std::filesystem::is_symlink(path))
+            throw std::runtime_error("Cannot save through a symbolic link; use Save As.");
+        if (std::filesystem::exists(path)) {
+            if (path.string() != macroEditorDiskPath_ && !replace)
+                throw std::runtime_error("The destination already exists. Open it first or choose another name.");
+            if (path.string() == macroEditorDiskPath_) {
+                std::ifstream current(path, std::ios::binary);
+                if (!current) throw std::runtime_error("Cannot read the script before saving.");
+                const std::string disk((std::istreambuf_iterator<char>(current)), std::istreambuf_iterator<char>());
+                if (current.bad()) throw std::runtime_error("Cannot read the script before saving.");
+                if (disk != macroEditorDiskText_)
+                    throw std::runtime_error("The script changed on disk. Use Save As to preserve your edits.");
+            }
+        } else if (path.string() == macroEditorDiskPath_) {
+            throw std::runtime_error("The script was removed from disk. Use Save As to preserve your edits.");
+        }
+        const auto pattern = (path.parent_path() / (path.filename().string() + ".tmp.XXXXXX")).string();
+        std::vector<char> temporary(pattern.begin(), pattern.end());
+        temporary.push_back('\0');
+        const int fd = mkstemp(temporary.data());
+        if (fd < 0) throw std::system_error(errno, std::generic_category(), "Create script file");
+        int error = 0;
+        struct stat info{};
+        if (stat(path.c_str(), &info) == 0 && fchmod(fd, info.st_mode & 0777) != 0) error = errno;
+        std::string output;
+        if (macroEditorCrLf_) {
+            output.reserve(text.size());
+            for (const char ch : text) {
+                if (ch == '\n') output += '\r';
+                output += ch;
+            }
+        } else output = text;
+        std::size_t written = 0;
+        while (!error && written < output.size()) {
+            const auto count = write(fd, output.data() + written, output.size() - written);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) { error = count < 0 ? errno : EIO; break; }
+            written += static_cast<std::size_t>(count);
+        }
+        if (close(fd) != 0 && !error) error = errno;
+        if (!error && rename(temporary.data(), path.c_str()) != 0) error = errno;
+        if (error) {
+            unlink(temporary.data());
+            throw std::system_error(error, std::generic_category(), "Save script");
+        }
+        macroEditorSavedText_ = text;
+        macroEditorDiskText_ = output;
+        macroScriptPath_ = path.string();
+        macroEditorPath_ = macroScriptPath_;
+        macroEditorDiskPath_ = macroEditorPath_;
+        macroEditorError_.clear();
+        return true;
+    } catch (const std::exception& error) {
+        macroEditorError_ = error.what();
+        return false;
+    }
+}
+
+void UIManager::OpenMacroEditor() {
+    if (macroEditorOpen_) return;
+    macroEditor_ = std::make_unique<TextEditor>();
+    macroEditor_->SetLanguageDefinition(pythonLanguage());
+    macroEditor_->SetShowWhitespaces(false);
+    macroEditor_->SetPalette(pythonEditorPalette(pythonColorScheme_));
+    macroEditorPath_.clear();
+    macroEditorSavedText_.clear();
+    macroEditorDiskPath_.clear();
+    macroEditorDiskText_.clear();
+    macroEditorCrLf_ = false;
+    macroEditorError_.clear();
+    macroEditorOpen_ = true;
+    if (!macroScriptPath_.empty() && !LoadMacroEditorFile(macroScriptPath_)) return;
+}
+
+bool UIManager::CloseMacroEditor() {
+    if (!macroEditorOpen_) return true;
+    if (!SaveMacroEditor()) {
+        if (macroEditorPathDialog_) macroEditorCloseAfterSave_ = true;
+        return false;
+    }
+    macroEditorOpen_ = false;
+    return true;
+}
+
+void UIManager::RunMacroEditor() {
+    if (SaveMacroEditor() && !macroEditorPath_.empty()) StartManagedMacro();
+    else if (macroEditorPathDialog_) macroEditorRunAfterSave_ = true;
+    else if (macroEditorPath_.empty()) {
+        macroEditorSaveAs_ = true;
+        macroEditorPathDialog_ = true;
+        macroEditorRunAfterSave_ = true;
+    }
+}
+
+void UIManager::RenderMacroEditor() {
+    if (!macroEditorOpen_) return;
+    ImGui::SetNextWindowSize(ImVec2(900, 600), ImGuiCond_FirstUseEver);
+    bool open = true;
+    if (ImGui::Begin("Python Script Editor", &open, ImGuiWindowFlags_MenuBar)) {
+        if (ImGui::BeginMenuBar()) {
+            if (ImGui::BeginMenu("File")) {
+                if (ImGui::MenuItem("Open...")) {
+                    macroEditorOpenAfterSave_ = true;
+                    if (SaveMacroEditor()) {
+                        macroEditorOpenAfterSave_ = false;
+                        macroEditorSaveAs_ = false;
+                        macroEditorDialogPath_ = macroEditorPath_;
+                        macroEditorPathDialog_ = true;
+                    } else if (!macroEditorPathDialog_) macroEditorOpenAfterSave_ = false;
+                }
+                if (ImGui::MenuItem("Save")) SaveMacroEditor();
+                if (ImGui::MenuItem("Save As...")) {
+                    macroEditorSaveAs_ = true;
+                    macroEditorDialogPath_ = macroEditorPath_;
+                    macroEditorPathDialog_ = true;
+                }
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Edit")) {
+                if (ImGui::MenuItem("Undo", "Ctrl+Z", false, macroEditor_->CanUndo())) macroEditor_->Undo();
+                if (ImGui::MenuItem("Redo", "Ctrl+Y", false, macroEditor_->CanRedo())) macroEditor_->Redo();
+                ImGui::Separator();
+                if (ImGui::MenuItem("Cut", "Ctrl+X")) macroEditor_->Cut();
+                if (ImGui::MenuItem("Copy", "Ctrl+C")) macroEditor_->Copy();
+                if (ImGui::MenuItem("Paste", "Ctrl+V")) macroEditor_->Paste();
+                if (ImGui::MenuItem("Select All", "Ctrl+A")) macroEditor_->SelectAll();
+                ImGui::EndMenu();
+            }
+            if (ImGui::MenuItem("Run", nullptr, false, !macroActive_)) {
+                RunMacroEditor();
+            }
+            ImGui::EndMenuBar();
+        }
+        ImGui::TextWrapped("%s%s", macroEditorPath_.empty() ? "Untitled" : macroEditorPath_.c_str(),
+                           editorText(*macroEditor_) != macroEditorSavedText_ ? " *" : "");
+        if (!macroEditorError_.empty()) ImGui::TextWrapped("%s", macroEditorError_.c_str());
+        if (!macroError_.empty()) ImGui::TextWrapped("%s", macroError_.c_str());
+        if (!macroCurrentOperation_.empty()) ImGui::TextWrapped("%s", macroCurrentOperation_.c_str());
+        if (!macroOutput_.empty()) {
+            ImGui::BeginChild("Python output", ImVec2(0, 100), true);
+            ImGui::TextUnformatted(macroOutput_.c_str());
+            ImGui::EndChild();
+        }
+        if (macroActive_ && ImGui::Button("Stop")) StopManagedMacro();
+        auto& fonts = ImGui::GetIO().Fonts->Fonts;
+        const auto fontIndex = std::min(pythonFontIndex_, static_cast<int>(fonts.Size) - 1);
+        ImFont* font = fonts.Size > 0 ? fonts[fontIndex] : nullptr;
+        if (font) {
+            ImGui::PushFont(font);
+            ImGui::SetWindowFontScale(static_cast<float>(pythonFontSize_) / font->FontSize);
+        }
+        macroEditor_->Render("Python code");
+        if (font) {
+            ImGui::SetWindowFontScale(1.0F);
+            ImGui::PopFont();
+        }
+    }
+    if (!open) CloseMacroEditor();
+    if (macroEditorPathDialog_) {
+        ImGui::OpenPopup("Script file");
+        macroEditorPathDialog_ = false;
+    }
+    if (ImGui::BeginPopupModal("Script file")) {
+        RenderPathInput(macroEditorSaveAs_ ? "Save path" : "Open path",
+                        macroEditorDialogPath_, false, false, 0,
+                        macroEditorSaveAs_ ? nullptr : ".py");
+        bool saveRequested = false;
+        bool replace = false;
+        if (ImGui::Button(macroEditorSaveAs_ ? "Save" : "Open")) {
+            if (macroEditorDialogPath_.empty()) {
+                macroEditorError_ = "Select a script file.";
+            } else if (macroEditorSaveAs_) {
+                std::error_code error;
+                const auto path = std::filesystem::absolute(macroEditorDialogPath_, error);
+                if (error) macroEditorError_ = error.message();
+                else if (std::filesystem::exists(path, error) && path.string() != macroEditorDiskPath_) {
+                    ImGui::OpenPopup("Replace existing script?");
+                } else if (error) {
+                    macroEditorError_ = error.message();
+                } else {
+                    saveRequested = true;
+                }
+            } else if (!macroEditorSaveAs_ &&
+                       !hasFileExtension(macroEditorDialogPath_, ".py")) {
+                macroEditorError_ = "Select a .py file.";
+            } else if (LoadMacroEditorFile(macroEditorDialogPath_)) {
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            macroEditorCloseAfterSave_ = macroEditorRunAfterSave_ = macroEditorOpenAfterSave_ = false;
+            ImGui::CloseCurrentPopup();
+        }
+        if (!macroEditorError_.empty()) ImGui::TextWrapped("%s", macroEditorError_.c_str());
+        if (ImGui::BeginPopupModal("Replace existing script?")) {
+            ImGui::TextWrapped("Replace %s?", macroEditorDialogPath_.c_str());
+            if (ImGui::Button("Replace")) {
+                saveRequested = true;
+                replace = true;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        if (saveRequested) {
+            const auto oldPath = macroEditorPath_;
+            macroEditorPath_ = macroEditorDialogPath_;
+            if (SaveMacroEditor(true, replace)) {
+                ImGui::CloseCurrentPopup();
+                if (macroEditorCloseAfterSave_) { macroEditorOpen_ = false; macroEditorCloseAfterSave_ = false; }
+                if (macroEditorRunAfterSave_) { macroEditorRunAfterSave_ = false; StartManagedMacro(); }
+                if (macroEditorOpenAfterSave_) {
+                    macroEditorOpenAfterSave_ = false;
+                    macroEditorSaveAs_ = false;
+                    macroEditorDialogPath_ = macroEditorPath_;
+                    macroEditorPathDialog_ = true;
+                }
+            } else {
+                macroEditorPath_ = oldPath;
+            }
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::End();
 }
 
 void UIManager::RenderMacroDialog() {
@@ -5228,16 +5990,45 @@ void UIManager::RenderMacroDialog() {
 
     ImGui::TextUnformatted("Trusted script execution. The application never runs a script automatically when opening a project.");
     ImGui::Separator();
-    ImGui::InputText("Python interpreter", &macroInterpreterPath_);
-    ImGui::InputText("Macro script", &macroScriptPath_);
+    if (ImGui::Button("Python environment...")) {
+        settingsOpen_ = true;
+        settingsSelectPythonTab_ = true;
+        errorMessage_.clear();
+    }
+    ImGui::BeginDisabled(macroActive_);
+    ImGui::BeginDisabled(macroEditorOpen_);
+    const bool scriptChanged = RenderPathInput("Macro script", macroScriptPath_, false,
+                                               false, 0, ".py");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Edit")) OpenMacroEditor();
+    if (scriptChanged) {
+        macroInstallOffered_ = false;
+        macroInstallCommand_.clear();
+        macroError_.clear();
+        macroExitSummary_.clear();
+        macroOutput_.clear();
+    }
+    ImGui::EndDisabled();
 
     ImGui::BeginDisabled(macroActive_);
-    if (ImGui::Button("Run macro")) StartManagedMacro();
+    if (ImGui::Button("Run macro")) {
+        if (macroEditorOpen_) RunMacroEditor();
+        else StartManagedMacro();
+    }
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(!macroActive_);
     if (ImGui::Button("Stop")) StopManagedMacro();
     ImGui::EndDisabled();
+
+    if (macroInstallOffered_ && !macroActive_) {
+        ImGui::TextWrapped("Install the bundled Oswald client in the selected Python environment, or copy the command into a terminal.");
+        if (ImGui::Button("Install Oswald client")) StartMacroSetup(true);
+        ImGui::SameLine();
+        if (ImGui::Button("Copy install command")) ImGui::SetClipboardText(macroInstallCommand_.c_str());
+        ImGui::TextWrapped("%s", macroInstallCommand_.c_str());
+    }
 
     ImGui::Separator();
     ImGui::TextUnformatted("Current operation:");
@@ -5257,6 +6048,8 @@ void UIManager::RenderMacroDialog() {
         ImGui::TextUnformatted(macroOutput_.c_str());
         ImGui::EndChild();
     }
+    if (macroActive_ && macroProcess_ != MacroProcess::Macro &&
+        ImGui::Button("Stop Python setup")) StopManagedMacro();
     ImGui::End();
 }
 
@@ -6037,6 +6830,9 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
 
     if (settingsOpen_) {
         pendingRaiseLowerRate_ = brushTools_.GetSettings().raiseLowerRate;
+        pendingPythonColorScheme_ = pythonColorScheme_;
+        pendingPythonFontIndex_ = pythonFontIndex_;
+        pendingPythonFontSize_ = pythonFontSize_;
         pendingComputeBackend_ = computeBackendPreference_;
         pendingGraticuleColor_ = graticuleColor_;
         pendingHighlightedGraticuleColor_ = highlightedGraticuleColor_;
@@ -6046,25 +6842,70 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         settingsOpen_ = false;
     }
     if (ImGui::BeginPopupModal("Settings", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        float poissonVariability = static_cast<float>(options_.poissonVariability);
-        if (ImGui::SliderFloat("Poisson Variability (J)", &poissonVariability,
-                               0.0F, 1.0F, "%.2f")) {
-            options_.poissonVariability = poissonVariability;
+        if (ImGui::BeginTabBar("SettingsTabs")) {
+            if (ImGui::BeginTabItem("Application")) {
+                float poissonVariability = static_cast<float>(options_.poissonVariability);
+                if (ImGui::SliderFloat("Poisson Variability (J)", &poissonVariability,
+                                       0.0F, 1.0F, "%.2f")) {
+                    options_.poissonVariability = poissonVariability;
+                }
+                ImGui::InputDouble("Raise/Lower speed (units/s)", &pendingRaiseLowerRate_,
+                                   1.0, 1024.0, "%.0f");
+                int computeBackend = static_cast<int>(pendingComputeBackend_);
+                if (ImGui::Combo("Compute backend", &computeBackend, "Auto\0CPU\0GPU\0")) {
+                    pendingComputeBackend_ = static_cast<ComputeBackendPreference>(computeBackend);
+                }
+                ImGui::TextWrapped("GPU filters, value/polygon selection, and raster import/export run on background contexts. Brushes and radius selection use the CPU.");
+                ImGui::ColorEdit3("Graticule colour", glm::value_ptr(pendingGraticuleColor_));
+                ImGui::ColorEdit3("Highlighted graticule colour",
+                                  glm::value_ptr(pendingHighlightedGraticuleColor_));
+                ImGui::ColorEdit3("Wireframe colour (unselected)",
+                                  glm::value_ptr(pendingWireframeColor_));
+                ImGui::ColorEdit3("Wireframe colour (selected)",
+                                  glm::value_ptr(pendingWireframeSelectedColor_));
+                ImGui::EndTabItem();
+            }
+            const auto pythonTabFlags = settingsSelectPythonTab_
+                ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+            if (ImGui::BeginTabItem("Python", nullptr, pythonTabFlags)) {
+                settingsSelectPythonTab_ = false;
+                int colorScheme = pendingPythonColorScheme_;
+                if (ImGui::Combo("Colour scheme", &colorScheme,
+                                 "Dark\0Light\0Retro Blue\0")) {
+                    pendingPythonColorScheme_ = colorScheme;
+                }
+                auto& fonts = ImGui::GetIO().Fonts->Fonts;
+                if (fonts.Size > 0) {
+                    pendingPythonFontIndex_ = std::clamp(pendingPythonFontIndex_, 0,
+                                                         static_cast<int>(fonts.Size) - 1);
+                    const auto selectedFont = pythonFontName(fonts[pendingPythonFontIndex_]);
+                    if (ImGui::BeginCombo("Font typeface", selectedFont.c_str())) {
+                        for (int i = 0; i < fonts.Size; ++i) {
+                            const auto name = pythonFontName(fonts[i]);
+                            if (ImGui::Selectable(name.c_str(), i == pendingPythonFontIndex_)) {
+                                pendingPythonFontIndex_ = i;
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
+                ImGui::SliderInt("Font size", &pendingPythonFontSize_, 8, 32, "%d px");
+                ImGui::SeparatorText("Python environment");
+                RenderPythonEnvironmentSettings();
+                if (!macroCurrentOperation_.empty()) ImGui::TextWrapped("%s", macroCurrentOperation_.c_str());
+                if (!macroExitSummary_.empty()) ImGui::TextWrapped("%s", macroExitSummary_.c_str());
+                if (!macroError_.empty()) ImGui::TextWrapped("%s", macroError_.c_str());
+                if (!macroOutput_.empty()) {
+                    ImGui::BeginChild("SettingsPythonOutput", ImVec2(0, 100), true);
+                    ImGui::TextUnformatted(macroOutput_.c_str());
+                    ImGui::EndChild();
+                }
+                ImGui::EndTabItem();
+            } else {
+                settingsSelectPythonTab_ = false;
+            }
+            ImGui::EndTabBar();
         }
-        ImGui::InputDouble("Raise/Lower speed (units/s)", &pendingRaiseLowerRate_,
-                           1.0, 1024.0, "%.0f");
-        int computeBackend = static_cast<int>(pendingComputeBackend_);
-        if (ImGui::Combo("Compute backend", &computeBackend, "Auto\0CPU\0GPU\0")) {
-            pendingComputeBackend_ = static_cast<ComputeBackendPreference>(computeBackend);
-        }
-        ImGui::TextWrapped("GPU filters, value/polygon selection, and raster import/export run on background contexts. Brushes and radius selection use the CPU.");
-        ImGui::ColorEdit3("Graticule colour", glm::value_ptr(pendingGraticuleColor_));
-        ImGui::ColorEdit3("Highlighted graticule colour",
-                          glm::value_ptr(pendingHighlightedGraticuleColor_));
-        ImGui::ColorEdit3("Wireframe colour (unselected)",
-                          glm::value_ptr(pendingWireframeColor_));
-        ImGui::ColorEdit3("Wireframe colour (selected)",
-                          glm::value_ptr(pendingWireframeSelectedColor_));
         const auto currentOptions = grid.GetSnapshot()->GetOptions();
         const bool samplingChanged = options_.pointCount != currentOptions.pointCount ||
             options_.poissonVariability != currentOptions.poissonVariability ||
@@ -6082,6 +6923,10 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                     throw std::invalid_argument("Raise/Lower speed must be finite and positive.");
                 }
                 brushTools_.GetSettings().raiseLowerRate = pendingRaiseLowerRate_;
+                pythonColorScheme_ = pendingPythonColorScheme_;
+                pythonFontIndex_ = pendingPythonFontIndex_;
+                pythonFontSize_ = pendingPythonFontSize_;
+                if (macroEditor_) macroEditor_->SetPalette(pythonEditorPalette(pythonColorScheme_));
                 computeBackendPreference_ = pendingComputeBackend_;
                 renderer.SetGraticuleColors(pendingGraticuleColor_,
                                             pendingHighlightedGraticuleColor_);
@@ -6110,6 +6955,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         RenderProjectDialogs(grid, renderer);
     }
     RenderMacroDialog();
+    RenderMacroEditor();
     if (gpuFuture_.valid()) return requestExit;
     if (gridFuture_.valid()) {
         RenderGridProgressDialog();

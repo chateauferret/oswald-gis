@@ -23,6 +23,20 @@ int main() {
         info.credential = automation::GenerateCredential();
 
         {
+            automation::ManagedRunner runner(python, script, 1024, 1024, {"setup"});
+            runner.StartWithoutCredentials();
+            for (int i = 0; i < 500 && runner.Running(); ++i) {
+                runner.Pump();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            runner.Pump();
+            const auto snapshot = runner.Snapshot();
+            check(snapshot.exitCode == 0, "setup runner failed");
+            check(snapshot.stdoutText.find("setup-without-credential") != std::string::npos,
+                  "setup runner output was not captured");
+        }
+
+        {
             automation::ManagedRunner runner(python, script, 1024, 1024);
             automation::CredentialPipe pipe(info);
             auto started = runner.Start(std::move(pipe));
@@ -50,6 +64,21 @@ int main() {
             check(!runner.Running(), "stopped runner still reports running");
             check(!stopped.stopRequiredForce,
                   "short-lived fixture unexpectedly required forced termination");
+        }
+
+        {
+            automation::ManagedRunner runner(python, script, 256, 256, {"large"});
+            automation::CredentialPipe pipe(info);
+            runner.Start(std::move(pipe));
+            for (int i = 0; i < 500 && runner.Running(); ++i) {
+                runner.Pump();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            runner.Pump();
+            const auto snapshot = runner.Snapshot();
+            check(snapshot.exitCode == 7, "large-output runner failed to exit normally");
+            check(snapshot.stdoutTruncated && snapshot.stderrTruncated,
+                  "large-output runner did not capture and truncate both streams");
         }
 
         {

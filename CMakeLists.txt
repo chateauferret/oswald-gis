@@ -67,6 +67,16 @@ target_include_directories(imgui_lib PUBLIC
 target_link_libraries(imgui_lib PUBLIC glfw)
 
 FetchContent_Declare(
+    imgui_color_text_edit
+    GIT_REPOSITORY https://github.com/BalazsJako/ImGuiColorTextEdit.git
+    GIT_TAG ca2f9f1462e3b60e56351bc466acda448c5ea50d
+)
+FetchContent_MakeAvailable(imgui_color_text_edit)
+add_library(imgui_color_text_edit_lib STATIC src/ImGuiColorTextEditCompat.cpp)
+target_include_directories(imgui_color_text_edit_lib PUBLIC ${imgui_color_text_edit_SOURCE_DIR})
+target_link_libraries(imgui_color_text_edit_lib PUBLIC imgui_lib)
+
+FetchContent_Declare(
     qhull
     GIT_REPOSITORY https://github.com/qhull/qhull.git
     GIT_TAG v8.0.2
@@ -205,6 +215,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 set(OSWALD_RESOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/resources")
+configure_file("${imgui_color_text_edit_SOURCE_DIR}/LICENSE"
+               "${OSWALD_RESOURCE_DIR}/licenses/ImGuiColorTextEdit.txt" COPYONLY)
 foreach(resource shaders/globe.vert shaders/globe_vertex_only.vert shaders/globe.geom shaders/globe.frag shaders/wire.vert
                  shaders/wire.geom shaders/wire.frag shaders/elevation.comp)
     configure_file("${resource}" "${OSWALD_RESOURCE_DIR}/${resource}" COPYONLY)
@@ -224,8 +236,16 @@ foreach(colormap IN LISTS OSWALD_COLORMAP_FILES)
                    COPYONLY)
 endforeach()
 
+foreach(resource python/managed_setup.py python/pyproject.toml python/README.md
+                 python/oswald/__init__.py python/oswald/_transport.py
+                 python/oswald/client.py python/oswald/errors.py python/oswald/types.py
+                 python/oswald/py.typed)
+    configure_file("${resource}" "${OSWALD_RESOURCE_DIR}/${resource}" COPYONLY)
+endforeach()
+
 add_executable(oswald_gis src/main.cpp src/UIManager.cpp src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp
     src/MemoryStatusBar.cpp)
+target_link_libraries(oswald_gis PRIVATE imgui_color_text_edit_lib)
 target_compile_definitions(oswald_gis PRIVATE
     GLFW_INCLUDE_NONE
     OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}"
@@ -332,7 +352,7 @@ if(BUILD_TESTING)
     add_executable(cursor_latency_profile tests/CursorLatencyProfile.cpp src/UIManager.cpp
         src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
     target_link_libraries(cursor_latency_profile PRIVATE
-        oswald_graphics_startup oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
+        oswald_graphics_startup oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib imgui_color_text_edit_lib glfw Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(cursor_latency_profile PRIVATE oswald_automation_transport)
     endif()
@@ -487,7 +507,7 @@ if(BUILD_TESTING)
     add_executable(ui_manager_tests tests/UIManagerTests.cpp src/UIManager.cpp src/ViewportControls.cpp
         src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
     target_include_directories(ui_manager_tests PRIVATE src)
-    target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
+    target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib imgui_color_text_edit_lib glfw Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(ui_manager_tests PRIVATE oswald_automation_transport)
     endif()
@@ -498,6 +518,12 @@ if(BUILD_TESTING)
     )
     add_test(NAME raster_file_dialog COMMAND ui_manager_tests)
     set_tests_properties(raster_file_dialog PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME automation_macro_setup_ui COMMAND ui_manager_tests --macro-setup)
+    set_tests_properties(automation_macro_setup_ui PROPERTIES LABELS "cpu;automation" TIMEOUT 30)
+    add_test(NAME path_picker_ui COMMAND ui_manager_tests --path-picker)
+    set_tests_properties(path_picker_ui PROPERTIES LABELS cpu TIMEOUT 30)
+    add_test(NAME automation_python_editor COMMAND ui_manager_tests --python-editor)
+    set_tests_properties(automation_python_editor PROPERTIES LABELS "cpu;automation" TIMEOUT 30)
     add_test(NAME raster_stamp_ui COMMAND ui_manager_tests --raster-stamp)
     set_tests_properties(raster_stamp_ui PROPERTIES LABELS gpu TIMEOUT 120)
     add_test(NAME brush_scroll_ui COMMAND ui_manager_tests --brush-scroll)
@@ -572,6 +598,9 @@ if(BUILD_TESTING)
             LABELS "cpu;automation;python"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
             TIMEOUT 30)
+        add_test(NAME automation_python_setup
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/AutomationPythonSetupTests.py")
+        set_tests_properties(automation_python_setup PROPERTIES LABELS "cpu;automation;python" TIMEOUT 30)
     endif()
 endif()
 

@@ -53,6 +53,7 @@ public:
     // Starts one fresh process. The pipe is consumed and the child closes its
     // copy immediately after reading connection information.
     ManagedRunnerSnapshot Start(CredentialPipe&& credentialPipe);
+    ManagedRunnerSnapshot StartWithoutCredentials();
     void Pump();
     void Stop();
 
@@ -77,6 +78,7 @@ private:
     void CloseParentPipes() noexcept;
     void DrainPipes();
     void FinishWaitedProcess(bool stopping);
+    ManagedRunnerSnapshot StartProcess(int provisionRead);
 
     std::filesystem::path interpreter_;
     std::filesystem::path script_;
@@ -89,6 +91,7 @@ private:
     std::uint64_t stopElapsedMilliseconds_ = 0;
     bool stopRequiredForce_ = false;
     pid_t pid_ = -1;
+    bool processGroup_ = false;
     int stdoutRead_ = -1;
     int stderrRead_ = -1;
     int credentialRead_ = -1;

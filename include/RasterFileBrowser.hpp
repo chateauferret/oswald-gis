@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <string_view>
 #include <vector>
 
 class RasterFileBrowser {
@@ -11,7 +12,8 @@ public:
     };
 
     static bool IsSupportedFile(const std::filesystem::path& path);
-    void Navigate(const std::filesystem::path& directory, bool allFiles = false);
+    void Navigate(const std::filesystem::path& directory, bool allFiles = false,
+                  std::string_view extensionFilter = {});
 
     const std::filesystem::path& GetDirectory() const { return directory_; }
     const std::vector<Entry>& GetEntries() const { return entries_; }

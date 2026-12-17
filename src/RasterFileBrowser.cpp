@@ -17,16 +17,25 @@ bool RasterFileBrowser::IsSupportedFile(const std::filesystem::path& path) {
     return std::find(extensions.begin(), extensions.end(), extension) != extensions.end();
 }
 
-void RasterFileBrowser::Navigate(const std::filesystem::path& directory, bool allFiles) {
+void RasterFileBrowser::Navigate(const std::filesystem::path& directory, bool allFiles,
+                                 std::string_view extensionFilter) {
     auto absoluteDirectory = std::filesystem::canonical(directory);
     std::vector<Entry> entries;
+    std::string wantedExtension(extensionFilter);
+    std::transform(wantedExtension.begin(), wantedExtension.end(), wantedExtension.begin(),
+                   [](unsigned char character) { return std::tolower(character); });
     for (const auto& entry : std::filesystem::directory_iterator(absoluteDirectory)) {
         // A dangling symlink is not an available directory or raster.
         if (entry.is_symlink() && !std::filesystem::exists(entry.path())) {
             continue;
         }
         const bool isDirectory = entry.is_directory();
-        if (isDirectory || (entry.is_regular_file() && (allFiles || IsSupportedFile(entry.path())))) {
+        auto extension = entry.path().extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](unsigned char character) { return std::tolower(character); });
+        if (isDirectory || (entry.is_regular_file() &&
+                            (!extensionFilter.empty() ? extension == wantedExtension
+                             : allFiles || IsSupportedFile(entry.path())))) {
             entries.push_back({entry.path(), isDirectory});
         }
     }

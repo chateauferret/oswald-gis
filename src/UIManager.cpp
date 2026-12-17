@@ -2,6 +2,8 @@
 #include "PlanetDialog.hpp"
 #include "LatencyProfile.hpp"
 #include "ProjectFile.hpp"
+#include "AutomationHost.hpp"
+#include "AutomationManagedRunner.hpp"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -523,6 +525,7 @@ void UIManager::SetBrushScriptDirectory(std::filesystem::path directory) {
 }
 
 UIManager::~UIManager() {
+    StopManagedMacro();
     if (editFuture_.valid()) editFuture_.wait();
     if (editTextureFuture_.valid()) editTextureFuture_.wait();
     if (stampFuture_.valid()) stampFuture_.wait();
@@ -3982,19 +3985,7 @@ void UIManager::StartBrushStroke(SphericalGrid& grid) {
     auto future = std::async(std::launch::async,
         [snapshot, validityLayer, work]() mutable {
         Stroke state;
-        state.original.reserve(snapshot->GetVertices().size());
-        for (const auto& vertex : snapshot->GetVertices()) state.original.push_back(vertex.elevation);
-        state.working = state.original;
-        const auto& validity = validityLayer->GetValidity();
-        state.originalValidity.assign(validity.begin(), validity.end());
-        state.workingValidity = state.originalValidity;
-        if (state.originalValidity.size() != state.original.size()) {
-            throw std::runtime_error("Brush validity count does not match the terrain.");
-        }
-        {
-            std::lock_guard lock(work->mutex);
-            work->initial = state;
-        }
+        bool captured = false;
         for (;;) {
             BrushDab dab;
             {
@@ -4004,9 +3995,28 @@ void UIManager::StartBrushStroke(SphericalGrid& grid) {
                 dab = std::move(work->dabs.front());
                 work->dabs.pop_front();
             }
+            if (!captured) {
+                state.original.reserve(snapshot->GetVertices().size());
+                for (const auto& vertex : snapshot->GetVertices()) {
+                    state.original.push_back(vertex.elevation);
+                }
+                state.working = state.original;
+                const auto& validity = validityLayer->GetValidity();
+                state.originalValidity.assign(validity.begin(), validity.end());
+                state.workingValidity = state.originalValidity;
+                if (state.originalValidity.size() != state.original.size()) {
+                    throw std::runtime_error("Brush validity count does not match the terrain.");
+                }
+                {
+                    std::lock_guard lock(work->mutex);
+                    work->initial = state;
+                }
+                captured = true;
+            }
             const auto start = std::chrono::steady_clock::now();
             std::vector<std::size_t> changed;
             std::optional<std::string> error;
+            if (!dab.tool) throw std::logic_error("Brush dab does not have an owned tool.");
             const bool continuous = dab.tool->IsContinuous();
             dab.settings.validity = continuous ? std::span<const std::uint8_t>(state.workingValidity)
                                                : std::span<const std::uint8_t>(state.originalValidity);
@@ -4149,18 +4159,16 @@ void UIManager::PollBrushStroke(SphericalGrid& grid, GlobeRenderer& renderer) {
     if (!brushDiscard_ && !preview.empty()) {
         latencyProfileSynchronize(LatencyStage::SyncPrior);
         const LatencyProfileScope timing(LatencyStage::BrushUpload);
-        std::vector<std::size_t> changed;
         bool validityChanged = false;
         for (const auto& [index, value] : preview) {
             if (index >= stroke_->working.size() || index >= stroke_->workingValidity.size()) continue;
             stroke_->working[index] = value;
             validityChanged |= !stroke_->workingValidity[index];
             stroke_->workingValidity[index] = 1;
-            changed.push_back(index);
         }
-        if (!changed.empty() && stroke_->working.size() == grid.GetSnapshot()->GetVertices().size()) {
+        if (stroke_->working.size() == grid.GetSnapshot()->GetVertices().size()) {
             if (validityChanged) renderer.PreviewLayerValidity(grid.GetElevationLayer(), stroke_->workingValidity);
-            renderer.UpdateLayerElevations(grid.GetElevationLayer(), stroke_->working, changed);
+            renderer.UpdateLayerElevations(grid.GetElevationLayer(), stroke_->working);
         }
     }
     if (brushFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
@@ -5087,6 +5095,164 @@ void UIManager::RenderEditActions(SphericalGrid& grid, GlobeRenderer& renderer, 
     }
 }
 
+bool UIManager::IsManagedMacroActive() const {
+    return macroActive_;
+}
+
+void UIManager::PollManagedMacro() {
+    if (!managedRunner_) return;
+    managedRunner_->Pump();
+    const auto snapshot = managedRunner_->Snapshot();
+
+    if (snapshot.state == automation::ManagedRunnerState::Starting) {
+        macroActive_ = true;
+        macroCurrentOperation_ = "Starting managed Python process";
+    } else if (snapshot.state == automation::ManagedRunnerState::Running) {
+        macroActive_ = true;
+        macroCurrentOperation_ = "Running trusted macro";
+    } else if (snapshot.state == automation::ManagedRunnerState::Stopping) {
+        macroActive_ = true;
+        macroCurrentOperation_ = "Stopping managed Python process";
+    } else {
+        macroActive_ = false;
+    }
+
+    macroOutput_ = snapshot.stdoutText;
+    if (!snapshot.stderrText.empty()) {
+        if (!macroOutput_.empty()) macroOutput_ += "\n";
+        macroOutput_ += snapshot.stderrText;
+    }
+    if (!snapshot.startupError.empty()) {
+        macroError_ = snapshot.startupError;
+        macroExitSummary_ = "Startup or runner failure";
+    } else if (snapshot.exitCode) {
+        macroExitSummary_ = "Python process exited with code " + std::to_string(*snapshot.exitCode);
+        macroError_.clear();
+        if (*snapshot.exitCode != 0) {
+            macroError_ = macroExitSummary_;
+        }
+    } else if (snapshot.state == automation::ManagedRunnerState::Failed) {
+        macroExitSummary_ = "Managed Python runner failed";
+    }
+
+    if (snapshot.state == automation::ManagedRunnerState::Exited ||
+        snapshot.state == automation::ManagedRunnerState::Failed) {
+        macroCurrentOperation_ = "Macro finished";
+        if (automationHost_ && automationHost_->Running()) automationHost_->Stop();
+    }
+}
+
+void UIManager::StartManagedMacro() {
+    macroError_.clear();
+    macroOutput_.clear();
+    macroExitSummary_.clear();
+    macroCurrentOperation_.clear();
+
+    if (!automationHost_) {
+        macroError_ = "The automation host is not available.";
+        return;
+    }
+    if (macroActive_) {
+        macroError_ = "A managed macro is already running.";
+        return;
+    }
+    if (automationEditActive_ || editFuture_.valid() || gpuFuture_.valid() ||
+        filterFuture_.valid() || selectionFuture_.valid() || stampFuture_.valid() ||
+        stroke_.has_value() || selectionStroke_.has_value()) {
+        macroError_ = "Finish or discard the current document operation before running a macro.";
+        return;
+    }
+
+    try {
+        if (macroScriptPath_.empty()) {
+            throw std::invalid_argument("Select a trusted Python macro file.");
+        }
+
+        std::filesystem::path interpreter = std::filesystem::absolute(
+            macroInterpreterPath_.empty() ? std::filesystem::path("python3")
+                                          : std::filesystem::path(macroInterpreterPath_));
+        std::filesystem::path script = std::filesystem::absolute(macroScriptPath_);
+        if (!std::filesystem::is_regular_file(interpreter)) {
+            throw std::invalid_argument("Select an explicit Python interpreter executable.");
+        }
+        if (!std::filesystem::is_regular_file(script)) {
+            throw std::invalid_argument("The macro script must be a regular file.");
+        }
+
+        automation::CredentialPipe pipe = automationHost_->Start(
+            "oswald-managed-macro", automation::Permission::Writer);
+        managedRunner_ = std::make_unique<automation::ManagedRunner>(interpreter, script);
+        const auto snapshot = managedRunner_->Start(std::move(pipe));
+        if (snapshot.state == automation::ManagedRunnerState::Failed) {
+            if (automationHost_->Running()) automationHost_->Stop();
+            macroError_ = snapshot.startupError.empty()
+                ? "Could not start the managed Python process." : snapshot.startupError;
+            macroExitSummary_ = "Startup failure";
+            managedRunner_.reset();
+            macroActive_ = false;
+            return;
+        }
+        macroActive_ = true;
+        macroCurrentOperation_ = "Starting managed Python process";
+    } catch (const std::exception& error) {
+        if (automationHost_ && automationHost_->Running()) automationHost_->Stop();
+        macroError_ = std::string("Could not start macro: ") + error.what();
+        macroExitSummary_ = "Startup failure";
+        macroActive_ = false;
+    }
+}
+
+void UIManager::StopManagedMacro() {
+    if (automationHost_ && automationHost_->Running()) automationHost_->Stop();
+    if (managedRunner_) managedRunner_->Stop();
+    macroActive_ = false;
+    macroCurrentOperation_ = "Macro stopped";
+    if (macroExitSummary_.empty()) macroExitSummary_ = "Stopped by user";
+}
+
+void UIManager::RenderMacroDialog() {
+    if (!macroDialogOpen_) return;
+    ImGui::SetNextWindowSize(ImVec2(620.0F, 360.0F), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Managed Python Macro", &macroDialogOpen_,
+                      ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::End();
+        return;
+    }
+
+    ImGui::TextUnformatted("Trusted script execution. The application never runs a script automatically when opening a project.");
+    ImGui::Separator();
+    ImGui::InputText("Python interpreter", &macroInterpreterPath_);
+    ImGui::InputText("Macro script", &macroScriptPath_);
+
+    ImGui::BeginDisabled(macroActive_);
+    if (ImGui::Button("Run macro")) StartManagedMacro();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!macroActive_);
+    if (ImGui::Button("Stop")) StopManagedMacro();
+    ImGui::EndDisabled();
+
+    ImGui::Separator();
+    ImGui::TextUnformatted("Current operation:");
+    ImGui::SameLine();
+    ImGui::TextWrapped("%s", macroCurrentOperation_.empty() ? "Idle" : macroCurrentOperation_.c_str());
+    if (macroActive_) {
+        ImGui::ProgressBar(-1.0F, ImVec2(-1.0F, 0.0F), "running");
+    }
+    if (!macroExitSummary_.empty()) ImGui::TextWrapped("%s", macroExitSummary_.c_str());
+    if (!macroError_.empty()) {
+        ImGui::TextColored(ImVec4(1.0F, 0.35F, 0.35F, 1.0F), "Error:");
+        ImGui::TextWrapped("%s", macroError_.c_str());
+    }
+    if (!macroOutput_.empty()) {
+        ImGui::SeparatorText("Captured stdout/stderr");
+        ImGui::BeginChild("MacroOutput", ImVec2(0.0F, 160.0F), true);
+        ImGui::TextUnformatted(macroOutput_.c_str());
+        ImGui::EndChild();
+    }
+    ImGui::End();
+}
+
 bool UIManager::TryBeginAutomationEdit() {
     if (std::this_thread::get_id() != uiThread_) {
         throw std::logic_error("Automation UI gate must be acquired on the UI thread.");
@@ -5125,6 +5291,7 @@ void UIManager::EndAutomationEdit() {
 
 bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                        const glm::mat4& modelMatrix, float zoom) {
+    PollManagedMacro();
     renderer.SetEquirectangular(camera_ != nullptr &&
                                 camera_->GetProjection() == ViewProjection::Equirectangular);
     PollEditJob(grid, renderer);
@@ -5180,6 +5347,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     }
     if (brushFuture_.valid()) {
         RenderBrushPanel(grid, renderer);
+        RenderLayerPanel(grid, renderer);
         ProcessBrushInput(grid, renderer, modelMatrix, zoom);
         RenderHoverReadout(grid, modelMatrix, zoom);
         if (brushFuture_.valid() && brushFinishing_) {
@@ -5230,7 +5398,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     };
     const auto undo = [&] { runHistory(&UndoStack::Undo, "Undo"); };
     const auto redo = [&] { runHistory(&UndoStack::Redo, "Redo"); };
-    const bool projectBusy = automationEditActive_ || stroke_.has_value() ||
+    const bool projectBusy = automationEditActive_ || macroActive_ || stroke_.has_value() ||
                              selectionStroke_.has_value() || pasteActive_;
     if (!projectBusy && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
         ImGui::GetIO().KeyCtrl && !ImGui::GetIO().WantTextInput) {
@@ -5323,6 +5491,12 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             }
             ImGui::Separator();
             requestExit = ImGui::MenuItem("Exit");
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Automation", !automationEditActive_ && !macroActive_)) {
+            if (ImGui::MenuItem("Managed Python Macro...")) {
+                macroDialogOpen_ = true;
+            }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Edit", !automationEditActive_)) {
@@ -5928,6 +6102,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     if (!gridFuture_.valid()) {
         RenderProjectDialogs(grid, renderer);
     }
+    RenderMacroDialog();
     if (gpuFuture_.valid()) return requestExit;
     if (gridFuture_.valid()) {
         RenderGridProgressDialog();

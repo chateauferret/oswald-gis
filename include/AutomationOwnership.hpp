@@ -71,6 +71,9 @@ public:
     Permission GrantedPermission() const { return permission_; }
     void Disconnect(Session session);
     bool DisconnectIfPresent(Session session);
+    // Host shutdown/replacement: revoke every session and writer lease, and
+    // mark outstanding work cancelled without waiting for native cleanup.
+    void DisconnectAll();
     Lease AcquireWriter(Session session, std::string_view documentId);
     void ReleaseWriter(Session session, Lease lease);
     bool IsWriterActive() const;

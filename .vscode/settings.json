@@ -4,5 +4,12 @@
     "git.repositoryScanMaxDepth": 0,
     "git.repositoryScanIgnoredFolders": [
         "build"
+    ],
+    "python-envs.pythonProjects": [
+        {
+            "path": "python",
+            "envManager": "ms-python.python:venv",
+            "packageManager": "ms-python.python:pip"
+        }
     ]
 }

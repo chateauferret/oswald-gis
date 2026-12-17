@@ -597,16 +597,12 @@ void GlobeRenderer::UpdateLayerElevations(const ElevationLayer& layer,
     }
     const auto found = resources_.layerElevationBuffers.find(&layer);
     GLuint targetBuffer = resources_.elevationBuffer;
-    if (found != resources_.layerElevationBuffers.end()) {
-        targetBuffer = found->second;
-    } else if (layerStackEnabled_) {
-        throw std::logic_error("Layer elevation buffer has not been initialized.");
-    }
+    if (found != resources_.layerElevationBuffers.end()) targetBuffer = found->second;
+    else if (layerStackEnabled_) throw std::logic_error("Layer elevation buffer has not been initialized.");
+
     if (changedIndices.empty()) {
-        for (const float elevation : elevations) {
-            if (!std::isfinite(elevation)) {
-                throw std::invalid_argument("Layer elevation update contains a non-finite value.");
-            }
+        if (std::any_of(elevations.begin(), elevations.end(), [](float value) { return !std::isfinite(value); })) {
+            throw std::invalid_argument("Layer elevation update contains a non-finite value.");
         }
         glNamedBufferSubData(targetBuffer, 0, bufferSize(elevations), elevations.data());
     } else {
@@ -618,21 +614,25 @@ void GlobeRenderer::UpdateLayerElevations(const ElevationLayer& layer,
             })) {
             throw std::invalid_argument("Changed layer elevation index is invalid.");
         }
-        for (std::size_t cursor = 0; cursor < ordered.size();) {
-            const std::size_t start = ordered[cursor];
-            std::size_t end = cursor + 1;
-            while (end < ordered.size() && ordered[end] == ordered[end - 1] + 1) {
-                ++end;
+        const bool scattered = ordered.size() > 64 && ordered.size() * 8 > elevations.size();
+        if (scattered) {
+            glNamedBufferSubData(targetBuffer, 0, bufferSize(elevations), elevations.data());
+        } else {
+            for (std::size_t cursor = 0; cursor < ordered.size();) {
+                const std::size_t start = ordered[cursor];
+                std::size_t end = cursor + 1;
+                while (end < ordered.size() && ordered[end] == ordered[end - 1] + 1) ++end;
+                const std::size_t count = end - cursor;
+                glNamedBufferSubData(targetBuffer,
+                                     static_cast<GLintptr>(start * sizeof(float)),
+                                     bufferSize(elevations.subspan(start, count)),
+                                     elevations.data() + start);
+                cursor = end;
             }
-            const std::size_t count = end - cursor;
-            glNamedBufferSubData(targetBuffer,
-                                 static_cast<GLintptr>(start * sizeof(float)),
-                                 bufferSize(elevations.subspan(start, count)),
-                                 elevations.data() + start);
-            cursor = end;
         }
     }
     compositeDirty_ = true;
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     checkGl("Updating layer elevations");
 }
 
@@ -1036,10 +1036,6 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
 
     if (wireframeEnabled_ && wireVertexCount_ > 0 &&
         (!layerStackEnabled_ || renderedLayer)) {
-        if (wireWeightsDirty_) {
-            UploadWireWeights();
-        }
-        const LatencyGpuProfileScope timing(LatencyGpuStage::Wireframe);
         glUseProgram(resources_.wireProgram);
         glProgramUniformMatrix4fv(resources_.wireProgram, wireMatrixLocation_, 1, GL_FALSE,
                                   glm::value_ptr(matrix));

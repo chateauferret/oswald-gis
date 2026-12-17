@@ -133,6 +133,7 @@ void Host::Pump(ServerHandshake::Clock::time_point now) {
 void Host::Stop() {
     CheckOwner();
     const bool running = Running();
+    if (running && owner_) owner_->DisconnectAll();
     if (running) diagnostics_.Append("run stopping reason=stop");
     connections_.clear();
     mutations_.reset();

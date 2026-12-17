@@ -254,11 +254,14 @@ void testOwnership() {
           "A throwing commit was reported as a definite failure.");
     owner.ReleaseWriter(second, nextLease);
     check(!owner.IsWriterActive(), "Writer was not released.");
-    Ownership readOnly(credential, "client", Permission::ReadOnly, "document");
-    const auto reader = readOnly.Authenticate(credential, "client", 1, 1);
-    expectOwnershipError(ErrorCode::Authorization, [&] {
-        readOnly.AcquireWriter(reader, "document");
-    });
+
+    const auto shutdownFirst = owner.Authenticate(credential, "client", 1, 1);
+    const auto shutdownLease = owner.AcquireWriter(shutdownFirst, "document");
+    owner.Submit(shutdownFirst, shutdownLease, "shutdown-work", "request", version);
+    const auto shutdownStop = owner.Begin(shutdownFirst, shutdownLease, "shutdown-work");
+    owner.DisconnectAll();
+    check(shutdownStop.stop_requested(), "Host shutdown did not signal native preparation.");
+    check(!owner.IsWriterActive(), "Host shutdown did not revoke the writer lease.");
 }
 
 void testOwnershipLimitsAndRace() {

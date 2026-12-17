@@ -99,6 +99,11 @@ void ServerHandshake::Process(std::string_view message) {
         if (queriesAvailable_) {
             capabilities.push_back("project.info");
             capabilities.push_back("layers.list");
+            capabilities.push_back("selection.info");
+            capabilities.push_back("brushes.list");
+            capabilities.push_back("brushes.describe");
+            capabilities.push_back("filters.list");
+            capabilities.push_back("filters.describe");
         }
         if (mutationsAvailable_ && ownership_.GrantedPermission() == Permission::Writer) {
             for (const auto* capability : {"writer.acquire", "writer.release", "selection.clear",

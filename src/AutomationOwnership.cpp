@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <limits>
 #include <utility>
+#include <vector>
 
 namespace automation {
 namespace {
@@ -322,6 +323,29 @@ RequestStatus Ownership::FinishPreparation(Session session, Lease lease, std::st
     preparing_.reset();
     setTerminal(entry, RequestState::Committed, std::move(result));
     return entry.status;
+}
+
+void Ownership::DisconnectAll() {
+    std::vector<std::stop_source> stops;
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto session : sessions_) {
+            for (auto& [id, entry] : entries_) {
+                if (entry.session == session &&
+                    (entry.status.state == RequestState::Queued ||
+                     entry.status.state == RequestState::Preparing)) {
+                    if (entry.status.state == RequestState::Preparing) {
+                        stops.push_back(entry.stop);
+                    }
+                    setTerminal(entry, RequestState::Cancelled, {});
+                }
+            }
+        }
+        writer_.reset();
+        lease_ = 0;
+        sessions_.clear();
+    }
+    for (auto& stop : stops) stop.request_stop();
 }
 
 } // namespace automation

@@ -1,0 +1,18 @@
+Metadata-Version: 2.4
+Name: oswald
+Version: 1.0.0
+Summary: Pure-Python automation client for Oswald GIS
+License: MIT
+Requires-Python: <3.15,>=3.11
+Description-Content-Type: text/markdown
+
+# Oswald Python client
+
+Pure-Python automation client for Oswald GIS protocol 1.0.
+
+```python
+import oswald
+
+with oswald.connect(endpoint="/tmp/endpoint", credential="64-character-hex-credential") as session:
+    project = session.project.info()
+```

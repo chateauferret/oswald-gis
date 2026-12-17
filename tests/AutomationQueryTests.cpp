@@ -100,7 +100,9 @@ void testQueries() {
     check(connection.Pump() == ConnectionState::Ready, "Handshake failed.");
     const auto hello = io->Receive();
     check(hello["capabilities"] ==
-              Json::array({"request.status", "request.cancel", "project.info", "layers.list"}),
+              Json::array({"request.status", "request.cancel", "project.info", "layers.list",
+                           "selection.info", "brushes.list", "brushes.describe",
+                           "filters.list", "filters.describe"}),
           "Query capabilities were not advertised.");
     auto query = [&](const char* method, Json params = Json::object()) {
         io->Send({{"type", "request"}, {"id", "query"}, {"method", method}, {"params", params}});
@@ -207,6 +209,19 @@ void testQueries() {
     top.SetDescription("restored");
     check(query("layers.list")["result"][0]["description"] == "restored",
           "Connection did not recover after an oversized query.");
+    check(query("selection.info")["result"]["active"] == false &&
+          query("selection.info")["result"]["coverage"] == 0.0,
+          "Selection discovery returned incorrect initial state.");
+    check(query("brushes.list")["result"][0]["id"] == "elevation" &&
+          query("brushes.describe", {{"id", "elevation"}})["result"]["id"] == "elevation",
+          "Elevation brush discovery failed.");
+    check(query("filters.list")["result"][0]["id"] == "fill" &&
+          query("filters.describe", {{"id", "fill"}})["result"]["operations"]
+              == Json::array({"replace", "raise", "lower", "minimum", "maximum"}),
+          "Fill filter discovery failed.");
+    check(query("brushes.describe", {{"id", "unknown"}})["error"]["code"] == "capability" &&
+          query("filters.describe", {{"id", "unknown"}})["error"]["code"] == "capability",
+          "Unknown stable automation IDs were accepted.");
 }
 
 void testHost() {
@@ -338,7 +353,7 @@ void testHost() {
           diagnostics.find("request method=selection.clear outcome=capability\n") != std::string::npos &&
           diagnostics.find("connection error=invalid_input\n") != std::string::npos &&
           diagnostics.find("handshake failed reason=timeout\n") != std::string::npos &&
-          diagnostics.ends_with("run stopped\n"), "Host lifecycle diagnostics are incomplete.");
+          diagnostics.ends_with("run stopped\n"), "Host lifecycle diagnostics are complete.");
     host.Stop();
     check(host.Diagnostics().Snapshot() == diagnostics, "Repeated Stop changed completed diagnostics.");
     bool invalidStartRejected = false;

@@ -238,6 +238,7 @@ int runApplication() {
         std::cerr << "Automation: " << message << '\n';
     }, [&ui] { return ui.TryBeginAutomationEdit(); }, [&ui] { ui.EndAutomationEdit(); },
        std::filesystem::canonical("/proc/self/exe").parent_path() / "oswald_native_worker");
+    ui.SetAutomationHost(&automationHost);
 #endif
     MemoryStatusBar memoryStatusBar;
     double previousTime = glfwGetTime();

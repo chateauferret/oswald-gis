@@ -117,6 +117,29 @@ Json errorReply(const Json& id, const char* code, const char* message) {
                                                         {"details", Json::object()}}}};
 }
 
+Json selectionInfo(const OperationsService& operations) {
+    const auto [active, coverage] = operations.DescribeSelection();
+    return {{"active", active}, {"coverage", coverage}};
+}
+
+Json brushList() {
+    return Json::array({{
+        {"id", "elevation"},
+        {"name", "Elevation Brush"},
+        {"description", "Paint a fixed elevation using Replace, Minimum, or Maximum."},
+        {"application", "elevation"}
+    }});
+}
+
+Json filterList() {
+    return Json::array({{
+        {"id", "fill"},
+        {"name", "Fill"},
+        {"description", "Replace, raise, lower, minimum, or maximum the elevation."},
+        {"operations", Json::array({"replace", "raise", "lower", "minimum", "maximum"})}
+    }});
+}
+
 } // namespace
 
 ServerConnection::ServerConnection(std::unique_ptr<ByteStream> stream, Ownership& ownership,
@@ -192,20 +215,41 @@ void ServerConnection::Process(std::string_view payload) {
                 const auto& method = request["method"].get_ref<const std::string&>();
                 const auto& params = request["params"];
                 // Log only known method names, never arbitrary client text.
-                for (const auto known : {"project.info", "layers.list", "request.status",
-                        "request.cancel", "writer.acquire", "writer.release", "selection.clear",
-                        "selection.by_value", "brushes.fill", "filters.apply"}) {
+                for (const auto known : {"project.info", "layers.list", "selection.info",
+                        "brushes.list", "brushes.describe", "filters.list", "filters.describe",
+                        "request.status", "request.cancel", "writer.acquire", "writer.release",
+                        "selection.clear", "selection.by_value", "brushes.fill", "filters.apply"}) {
                     if (method == known) diagnosticMethod = known;
                 }
                 if (diagnosticMethod == "invalid") diagnosticMethod = "unsupported";
-                if ((method == "project.info" || method == "layers.list") && operations_) {
-                    if (!params.empty()) {
+                if ((method == "project.info" || method == "layers.list" ||
+                     method == "selection.info" || method == "brushes.list" ||
+                     method == "brushes.describe" || method == "filters.list" ||
+                     method == "filters.describe") && operations_) {
+                    if ((method == "project.info" || method == "layers.list" ||
+                         method == "selection.info" || method == "brushes.list" ||
+                         method == "filters.list") && !params.empty()) {
+                        response = errorReply(id, "validation", "Invalid request parameters.");
+                    } else if ((method == "brushes.describe" || method == "filters.describe") &&
+                               (!detail::ExactFields(params, {"id"}) || !params["id"].is_string())) {
                         response = errorReply(id, "validation", "Invalid request parameters.");
                     } else {
-                        response = {{"type", "reply"}, {"id", id},
-                                    {"result", method == "project.info"
-                                                   ? projectInfo(*operations_)
-                                                   : layerList(*operations_)}};
+                        Json result;
+                        if (method == "project.info") result = projectInfo(*operations_);
+                        else if (method == "layers.list") result = layerList(*operations_);
+                        else if (method == "selection.info") result = selectionInfo(*operations_);
+                        else if (method == "brushes.list") result = brushList();
+                        else if (method == "filters.list") result = filterList();
+                        else if (method == "brushes.describe" && params["id"] == "elevation") {
+                            result = brushList()[0];
+                        } else if (method == "filters.describe" && params["id"] == "fill") {
+                            result = filterList()[0];
+                        } else {
+                            response = errorReply(id, "capability", "Unknown stable automation ID.");
+                        }
+                        if (!response.contains("error")) {
+                            response = {{"type", "reply"}, {"id", id}, {"result", std::move(result)}};
+                        }
                     }
                 } else if (method == "request.status" || method == "request.cancel") {
                     if (!detail::ExactFields(params, {"request_id"}) ||

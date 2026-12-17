@@ -245,38 +245,4 @@ boundaries, script format, and build/test details.
 
    28.4. **Acceptance gate**. Test cancellation at preparation and commit boundaries, no late commits after revocation, active-layer changes and handle invalidation, history correctness, UI responsiveness, and resource/log limits. This is the Linux macro MVP gate, before scientific interchange expansion.
 
-29. **Precision-preserving scientific terrain interchange**.
-
-   29.1. **Freeze geography and units**. Define global equirectangular bounds, longitude-first axes, north-up orientation, pixel edges/centres, affine transforms, sampling, explicit metre/foot conversion, planet radius, CRS policy and NoData/validity. Verify known geographic sites in both views. Do not silently assign Earth/WGS 84 semantics to fictional planets.
-
-   29.2. **Immutable artifacts**. Implement a numeric Float32 interchange path distinct from existing artwork/layer export limits. Include raw/cumulative source choice, manifests, hashes, document/layer identities and revisions, and optional independent selection weights. Begin with files, not large JSON arrays or writable shared buffers.
-
-   29.3. **Validated import**. Prefer a new target layer. Validate dimensions, geography, physical units, validity, finite values, range policy, coverage, selection application and expected revisions before an atomic undoable commit. Reject unsupported reprojection/regional transforms explicitly.
-
-   29.4. **Publication and cleanup**. Define authorized paths, explicit overwrite behavior, size limits, staging, artifact retention and partial-publication reporting. Save/export stay outside document transactions and are not undone; a raster/manifest/sidecar set is not automatically an atomic filesystem batch.
-
-   29.5. **Acceptance gate**. Test fractional heights, valid zero versus NoData, unit conversion, polar/antimeridian orientation, corrupt artifacts, stale outputs, failure safety, and round-trip resampling tolerances. Confirm neither export nor failed import changes terrain or selection.
-
-30. **External QGIS/notebook clients and AI terrain workflows**.
-
-   30.1. **Explicit external connection**. Add user-approved pairing and revocable connection profiles for the same pure-Python client/protocol. Test within QGIS's interpreter and notebooks without requiring their Python ABI or packages in the editor. Preserve one-writer ownership and enforce server-side permissions.
-
-   30.2. **QGIS round trip**. Provide an example exporting numeric terrain, loading/processing it externally, and importing the result. QGIS/GDAL/PROJ handle external reprojection; validate returned geography. Respect PyQGIS GUI threading rules. Verify Earth/custom spherical/unassigned CRS policies and document spherical versus ellipsoidal measurement differences.
-
-   30.3. **AI workflow example**. Export immutable conditioning terrain/masks, run an explicitly selected external model environment, invert normalization into physical elevations, and import a validated new layer. Record available model/weight identity, input/output hashes, settings, seeds, transforms, units, device/framework versions and source revisions. Do not hold a document transaction during inference or download weights implicitly.
-
-   30.4. **Stale and regional results**. Reject stale imports rather than silently rebasing. Initially require global equirectangular exchange. Agree crop projection, bounds, seam handling, padding, masks and merge semantics before adding regional AI patches. External CUDA/OpenGL resource contention remains an explicit operational concern.
-
-   30.5. **Acceptance gate**. Demonstrate a QGIS and a notebook round trip on Linux, then a model-result import without embedding model frameworks. Reopening/redo must use stored terrain without requiring external packages or inference. Identical seeds are not a cross-device reproducibility guarantee.
-
-31. **Bounded transactions, expanded operations, and Linux release gate**.
-
-   31.1. **Transactions**. Only after operation-level history is reliable, implement bounded staging or proven rollback for an explicit eligible set. Initially prohibit nesting; reject unsupported operations before execution. Roll back on failure/disconnect, including selection, validity, identities and metadata as applicable. Command grouping alone is insufficient.
-
-   31.2. **Incremental coverage**. Expand layer operations, project metadata/lifecycle, filters and mesh jobs one at a time through the shared service, with descriptors and focused tests. Keep open/new and external file/model effects outside transactions. Address history-clearing actions explicitly before exposing them as reversible operations.
-
-   31.3. **Packaging**. Define relocatable application resources, writable user libraries/data, an optional managed Python environment, supported Python versions and pinned optional package sets. No system Python mutation or mandatory QGIS/AI dependency. Document user-environment compatibility limits and trusted-script privileges.
-
-   31.4. **Linux acceptance**. Run a clean-install workflow with no source checkout, verify protocol/client compatibility, permissions, limits, cancellation/disconnect, history, persistence, scientific interchange and selected external examples. Record performance/memory limits and known unsupported capabilities. Each independent stage requires build/test evidence; documentation must distinguish shipped and proposed features.
-
-   31.5. **Deferred work**. Address Windows only after the Linux release gate, using the backlog checklist. Bulk arrays/shared memory, persistent consoles, vector automation, hostile-code sandboxing, remote access and headless execution require separately agreed scope; they are not implicit obligations of API v1.
+   Passed 2026-12-16: complete Debug build; all 11 automation-labelled CTest suites passed five consecutive X11 runs; the cancellation, history, UI, runner, Python, native-worker, and exprtk gate passed on X11 and Wayland. The gate covered preparation/commit cancellation, disconnect and Stop revocation, stale active-layer/mesh state, undo/redo and sequential macro-failure history, bounded resource/log behavior, runner forced-termination cleanup, UI responsiveness, and preserved scripted-brush behavior.

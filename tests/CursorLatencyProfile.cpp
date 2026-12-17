@@ -730,6 +730,7 @@ int main(int argc, char** argv) {
         gridOptions.pointCount = options.vertices;
         gridOptions.relaxationIterations = 5;
         SphericalGrid grid(gridOptions);
+        grid.AddElevationLayer("Profile", "default.map", "grayscale.map");
         for (std::size_t repetition = 1; repetition <= options.repetitions; ++repetition) {
           if (options.strokeSuite) {
             struct Case { std::string_view scenario; double radius; };

@@ -1,0 +1,12 @@
+README.md
+pyproject.toml
+oswald/__init__.py
+oswald/_transport.py
+oswald/client.py
+oswald/errors.py
+oswald/py.typed
+oswald/types.py
+oswald.egg-info/PKG-INFO
+oswald.egg-info/SOURCES.txt
+oswald.egg-info/dependency_links.txt
+oswald.egg-info/top_level.txt

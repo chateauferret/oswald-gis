@@ -835,6 +835,36 @@ void testProgressDoesNotHoldGateForReader() {
     check(fixture.peer->events.size() == count, "Terminal request continued to publish progress.");
 }
 
+void testMacroHistoryPreservesEarlierSuccess() {
+    WorkerFixture worker;
+    Fixture fixture({1024 * mib, 2048ULL * mib}, worker.executable);
+
+    worker.Mode("normal");
+    check(fixture.Request("success", "filters.apply", fillParameters(fixture, 88))["result"]["state"]
+              == "preparing",
+          "First successful macro operation was not admitted.");
+    check(fixture.Wait("success")["state"] == "committed",
+          "First successful macro operation did not commit.");
+    check(fixture.history.Size() == 1 && fixture.grid.GetElevationLayer().GetValues()[0] == 88,
+          "First successful macro operation lacked exactly one history entry.");
+
+    worker.Mode("crash");
+    check(fixture.Request("failure", "filters.apply", fillParameters(fixture, 99))["result"]["state"]
+              == "preparing",
+          "Later failing macro operation was not admitted.");
+    check(fixture.Wait("failure")["state"] == "failed",
+          "Later macro operation did not fail atomically.");
+    check(fixture.history.Size() == 1 && fixture.history.AutomationRetainedBytes() > 0,
+          "Later failure damaged earlier macro history accounting.");
+    check(fixture.grid.GetElevationLayer().GetValues()[0] == 88,
+          "Later failure changed the successful macro result.");
+
+    check(fixture.history.Undo() && fixture.grid.GetElevationLayer().GetValues()[0] == 0,
+          "Macro history undo did not restore the earlier state.");
+    check(fixture.history.Redo() && fixture.grid.GetElevationLayer().GetValues()[0] == 88,
+          "Macro history redo reread or recomputed instead of restoring the recorded result.");
+}
+
 } // namespace
 
 int main() {
@@ -866,6 +896,7 @@ int main() {
         testNoopMutations();
         testProtocolAcceptance();
         testSocketRequestBurst();
+        testMacroHistoryPreservesEarlierSuccess();
         std::cout << "Native mutation tests passed.\n";
         result = 0;
     } catch (const std::exception& error) {

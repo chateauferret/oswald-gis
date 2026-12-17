@@ -609,3 +609,20 @@ OperationResult OperationsService::ApplyFillFilter(const FillFilter& filter,
     }
     return {};
 }
+
+std::pair<bool, float> OperationsService::DescribeSelection() const {
+    const auto snapshot = grid_.GetSnapshot();
+    if (!snapshot->HasSelection()) return {false, 0.0F};
+    double sum = 0.0;
+    std::size_t count = 0;
+    for (const auto& vertex : snapshot->GetVertices()) {
+        if (!std::isfinite(vertex.selectionWeight)) {
+            throw std::runtime_error("Invalid selection weight.");
+        }
+        sum += std::clamp(static_cast<double>(vertex.selectionWeight), 0.0, 1.0);
+        ++count;
+    }
+    const float coverage = count == 0 ? 0.0F
+                                      : static_cast<float>(sum / static_cast<double>(count));
+    return {true, coverage};
+}

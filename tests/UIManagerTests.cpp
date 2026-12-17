@@ -5266,6 +5266,9 @@ void testBackgroundBrushes() {
         for (int i = 0; i < 10; ++i) {
             ImGui::NewFrame();
             check(!ui.Render(grid, renderer), "Background brush requested exit.");
+            const auto* layersWindow = ImGui::FindWindowByName("Layers");
+            check(layersWindow != nullptr && layersWindow->Active,
+                  "Layers panel disappeared while a brush stroke was active.");
             ImGui::Render();
         }
         check(std::chrono::steady_clock::now() - start < std::chrono::seconds(1),

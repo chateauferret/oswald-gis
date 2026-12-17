@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 class GlobeRenderer;
@@ -95,6 +96,7 @@ public:
     std::vector<SphericalGrid::LayerDescription> DescribeLayers() const;
     std::vector<SphericalGrid::LayerDescription> DescribeLayers(
         std::size_t maxLayers, std::size_t maxTextBytes) const;
+    std::pair<bool, float> DescribeSelection() const;
     // Capture and commit on the model thread; preparation uses only the captured input.
     std::size_t SelectionPreparationBytes(std::string_view targetId = {}) const;
     AutomationOperationCapture CaptureAutomation(std::string_view targetId = {}) const;

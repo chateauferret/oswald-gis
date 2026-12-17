@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <mutex>
 
 namespace {
 class EmptyGaussianNeighbourhood final : public ScriptError {
@@ -12,28 +13,42 @@ public:
 
 // Capture script text/parameters cheaply on the UI thread; compile and bind a
 // private engine only when the worker actually evaluates this dab.
+struct CapturedScriptCache {
+    std::once_flag compiled;
+    std::shared_ptr<ScriptedBrushTool> tool;
+};
+
 class CapturedScriptedBrush final : public BrushTool {
 public:
     CapturedScriptedBrush(std::string name, ScriptedBrushSettings settings, std::string source,
                          std::vector<ScriptParameter> parameters,
                          std::vector<ScriptParameterValue> values)
         : name_(std::move(name)), settings_(settings), source_(std::move(source)),
-          parameters_(std::move(parameters)), values_(std::move(values)) {}
+          parameters_(std::move(parameters)), values_(std::move(values)),
+          cache_(std::make_shared<CapturedScriptCache>()) {}
+    CapturedScriptedBrush(std::string name, ScriptedBrushSettings settings, std::string source,
+                         std::vector<ScriptParameter> parameters,
+                         std::vector<ScriptParameterValue> values,
+                         std::shared_ptr<CapturedScriptCache> cache)
+        : name_(std::move(name)), settings_(settings), source_(std::move(source)),
+          parameters_(std::move(parameters)), values_(std::move(values)), cache_(std::move(cache)) {}
     std::unique_ptr<BrushTool> Clone() const override {
-        return std::make_unique<CapturedScriptedBrush>(name_, settings_, source_, parameters_, values_);
+        return std::make_unique<CapturedScriptedBrush>(name_, settings_, source_, parameters_, values_, cache_);
     }
     std::string_view GetName() const override { return name_; }
     bool IsContinuous() const override { return settings_.continuous; }
     std::vector<std::size_t> Apply(const SphericalGridSnapshot& grid, glm::dvec3 center,
                                   std::vector<float>& elevations, const BrushSettings& settings,
                                   double elapsedSeconds) const override {
-        if (!tool_) {
-            auto tool = std::make_unique<ScriptedBrushTool>(name_);
-            tool->SetScript(source_, parameters_, values_);
-            tool->GetSettings() = settings_;
-            tool_ = std::move(tool);
+        std::call_once(cache_->compiled, [&] {
+            cache_->tool = std::make_shared<ScriptedBrushTool>(name_);
+            cache_->tool->SetScript(source_, parameters_, values_);
+            cache_->tool->GetSettings() = settings_;
+        });
+        for (std::size_t i = 0; i < parameters_.size(); ++i) {
+            cache_->tool->SetParameterValue(i, values_[i]);
         }
-        return tool_->Apply(grid, center, elevations, settings, elapsedSeconds);
+        return cache_->tool->Apply(grid, center, elevations, settings, elapsedSeconds);
     }
 private:
     std::string name_;
@@ -41,7 +56,7 @@ private:
     std::string source_;
     std::vector<ScriptParameter> parameters_;
     std::vector<ScriptParameterValue> values_;
-    mutable std::unique_ptr<ScriptedBrushTool> tool_;
+    std::shared_ptr<CapturedScriptCache> cache_;
 };
 }
 

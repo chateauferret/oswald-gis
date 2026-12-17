@@ -35,6 +35,11 @@
 #include <vector>
 
 class SphericalGrid;
+namespace automation {
+class Host;
+class ManagedRunner;
+}
+
 class RasterImportCommand;
 struct GLFWwindow;
 
@@ -57,6 +62,8 @@ public:
     bool TryBeginAutomationEdit();
     void EndAutomationEdit();
     bool IsAutomationEditActive() const { return automationEditActive_; }
+    void SetAutomationHost(automation::Host* host) { automationHost_ = host; }
+    bool IsManagedMacroActive() const;
     const UndoStack& GetUndoStack() const { return undoStack_; }
     OperationsService CreateOperationsService(SphericalGrid& grid, GlobeRenderer& renderer) {
         return OperationsService(grid, renderer, undoStack_);
@@ -293,6 +300,11 @@ private:
                               const std::filesystem::path& path);
     void SaveProject(SphericalGrid& grid);
 
+    void RenderMacroDialog();
+    void PollManagedMacro();
+    void StartManagedMacro();
+    void StopManagedMacro();
+
     std::filesystem::path projectPath_;
     RasterFileBrowser projectBrowser_;
     ProjectAction projectAction_ = ProjectAction::Open;
@@ -322,6 +334,16 @@ private:
     UndoStack undoStack_;
     const std::thread::id uiThread_ = std::this_thread::get_id();
     bool automationEditActive_ = false;
+    bool macroDialogOpen_ = false;
+    bool macroActive_ = false;
+    std::string macroInterpreterPath_ = "/usr/bin/python3";
+    std::string macroScriptPath_;
+    std::string macroError_;
+    std::string macroOutput_;
+    std::string macroCurrentOperation_;
+    std::string macroExitSummary_;
+    automation::Host* automationHost_ = nullptr;
+    std::unique_ptr<automation::ManagedRunner> managedRunner_;
     BrushToolManager brushTools_;
     unsigned int selectedBrushControl_ = 0;
     bool selectedBrushControlIsSpin_ = false;

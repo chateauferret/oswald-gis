@@ -189,14 +189,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/AutomationTransport.cpp src/AutomationUnixTransport.cpp src/AutomationOwnership.cpp
         src/AutomationHandshake.cpp src/AutomationConnection.cpp src/AutomationWorker.cpp
         src/AutomationHost.cpp src/AutomationMutation.cpp src/AutomationNativeProcess.cpp
-        src/AutomationRunLog.cpp)
+        src/AutomationRunLog.cpp src/AutomationManagedRunner.cpp)
     target_include_directories(oswald_automation_transport PUBLIC include)
     target_link_libraries(oswald_automation_transport PUBLIC oswald_operations
         PRIVATE nlohmann_json::nlohmann_json oswald_scripting)
     target_compile_definitions(oswald_automation_transport PRIVATE
         OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes")
     add_executable(oswald_native_worker src/NativePreparationMain.cpp)
-    target_link_libraries(oswald_native_worker PRIVATE oswald_automation_transport)
+    target_link_libraries(oswald_native_worker PRIVATE oswald_automation_transport oswald_model oswald_view)
 endif()
 
 set(OSWALD_RESOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/resources")
@@ -327,6 +327,9 @@ if(BUILD_TESTING)
         src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
     target_link_libraries(cursor_latency_profile PRIVATE
         oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_libraries(cursor_latency_profile PRIVATE oswald_automation_transport)
+    endif()
     target_compile_definitions(cursor_latency_profile PRIVATE
         GLFW_INCLUDE_NONE
         OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes"
@@ -463,6 +466,9 @@ if(BUILD_TESTING)
         src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
     target_include_directories(ui_manager_tests PRIVATE src)
     target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib glfw Threads::Threads)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_libraries(ui_manager_tests PRIVATE oswald_automation_transport)
+    endif()
     target_compile_definitions(ui_manager_tests PRIVATE
         GLFW_INCLUDE_NONE
         OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes"
@@ -534,3 +540,22 @@ if(BUILD_TESTING)
     add_test(NAME automation_baseline_ui COMMAND automation_baseline_tests)
     set_tests_properties(automation_baseline_ui PROPERTIES LABELS "cpu;automation" TIMEOUT 60)
 endif()
+
+if(BUILD_TESTING)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME automation_python_client
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/AutomationPythonClientTests.py")
+        set_tests_properties(automation_python_client PROPERTIES
+            LABELS "cpu;automation;python"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            TIMEOUT 30)
+    endif()
+endif()
+
+add_executable(automation_managed_runner_tests tests/AutomationManagedRunnerTests.cpp)
+        target_link_libraries(automation_managed_runner_tests PRIVATE oswald_automation_transport)
+        target_compile_definitions(automation_managed_runner_tests PRIVATE
+            OSWALD_PYTHON_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/managed_runner_fixture.py")
+        add_test(NAME automation_managed_runner COMMAND automation_managed_runner_tests)
+        set_tests_properties(automation_managed_runner PROPERTIES LABELS "cpu;automation" TIMEOUT 30)

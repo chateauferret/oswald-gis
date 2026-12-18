@@ -5,6 +5,7 @@
 #include "AutomationHost.hpp"
 #include "AutomationManagedRunner.hpp"
 #include <TextEditor.h>
+#include <imcurve_editor.hpp>
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -35,6 +36,14 @@
 #include <vector>
 #include <unistd.h>
 #include <sys/stat.h>
+
+struct ValueMappingEditor {
+    ImCurveEditor<double> editor{ValueMappingFilter::IdentityCurve()};
+    ValueMappingEditor() {
+        editor.SetFixedViewport({{-32767.0, -32767.0}, {32767.0, 32767.0}});
+        editor.SetPersistence(false);
+    }
+};
 
 namespace {
 
@@ -1846,7 +1855,7 @@ void UIManager::SetTransformCursor() const {
 }
 
 bool UIManager::HandleBrushParameterScroll(double offset, bool captureMouse) {
-    if (automationEditActive_ || editFuture_.valid() || filterFuture_.valid() || gpuFuture_.valid() || stampFuture_.valid()) return false;
+    if (valueMappingOpen_ || automationEditActive_ || editFuture_.valid() || filterFuture_.valid() || gpuFuture_.valid() || stampFuture_.valid()) return false;
     if (!brushTools_.IsActive()) return false;
     if (captureMouse && ImGui::GetCurrentContext() != nullptr) {
         const auto* hovered = ImGui::GetCurrentContext()->HoveredWindow;
@@ -1871,7 +1880,7 @@ bool UIManager::HandleBrushParameterScroll(double offset, bool captureMouse) {
 
 bool UIManager::HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown,
                                   bool captureMouse, bool altDown) {
-    if (automationEditActive_ || editFuture_.valid() || filterFuture_.valid() || gpuFuture_.valid() || stampFuture_.valid()) return false;
+    if (valueMappingOpen_ || automationEditActive_ || editFuture_.valid() || filterFuture_.valid() || gpuFuture_.valid() || stampFuture_.valid()) return false;
     const bool sizeModifier = brushTools_.IsActive() ? altDown : shiftDown;
     if (captureMouse || (!sizeModifier && !ctrlDown) ||
         (!pasteActive_ && !stampActive_ && !brushTools_.IsActive() &&
@@ -1915,7 +1924,7 @@ bool UIManager::HandleBrushScroll(double yOffset, bool shiftDown, bool ctrlDown,
 }
 
 bool UIManager::HandleStampScroll(double yOffset, bool altDown, bool captureMouse) {
-    if (automationEditActive_ || editFuture_.valid() || filterFuture_.valid() || gpuFuture_.valid() || stampFuture_.valid()) return false;
+    if (valueMappingOpen_ || automationEditActive_ || editFuture_.valid() || filterFuture_.valid() || gpuFuture_.valid() || stampFuture_.valid()) return false;
     if ((!stampActive_ && !pasteActive_) || !altDown || captureMouse) return false;
     if (pasteActive_) return true;
     if (std::isfinite(yOffset) && stampSettings_.projection != StampProjection::Equirectangular) {
@@ -2734,6 +2743,9 @@ void UIManager::PollFilter(SphericalGrid& grid, GlobeRenderer& renderer) {
         } else if (filterName_ == "Fill") {
             fillFilterError_ = error.what();
             fillFilterOpen_ = true;
+        } else if (filterName_ == "Map values") {
+            valueMappingError_ = error.what();
+            valueMappingOpen_ = true;
         } else if (filterName_ == "Incise flow") {
             inciseFlowError_ = error.what();
             inciseFlowOpen_ = true;
@@ -2770,6 +2782,42 @@ void UIManager::RenderFilterProgress() {
     if (ImGui::Button("Cancel filter")) filterDiscard_ = true;
     ImGui::EndDisabled();
     ImGui::End();
+}
+
+void UIManager::RenderValueMappingDialog(SphericalGrid& grid, GlobeRenderer& renderer) {
+    if (!valueMappingOpen_) return;
+    if (!valueMappingEditor_) valueMappingEditor_ = std::make_unique<ValueMappingEditor>();
+    bool open = true;
+    ImGui::SetNextWindowSize(ImVec2(560.0F, 0.0F), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Map values", &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("Input (horizontal) and output (vertical): -32767 to +32767");
+        ImGui::TextWrapped("Click the curve to edit. Double-click to add a point; drag points, right-click for interpolation, and Delete to remove points. Close the curve window when finished.");
+        valueMappingEditor_->editor.Draw("Value mapping curve", ImVec2(520.0F, 160.0F));
+        ImGui::TextWrapped("Outside the first and last points, the nearest endpoint is used. Selection weights blend the mapped values.");
+        if (!valueMappingError_.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0F, 0.35F, 0.3F, 1.0F));
+            ImGui::TextWrapped("%s", valueMappingError_.c_str());
+            ImGui::PopStyleColor();
+        }
+        if (ImGui::Button("Apply")) {
+            try {
+                ValueMappingFilter filter(valueMappingEditor_->editor.GetCurve());
+                ApplyTerrainFilter(filter, grid, renderer);
+                valueMappingError_.clear();
+                open = false;
+            } catch (const std::exception& error) {
+                valueMappingError_ = error.what();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel") ||
+            (ImGui::IsKeyPressed(ImGuiKey_Escape) &&
+             !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))) {
+            open = false;
+        }
+    }
+    ImGui::End();
+    if (!open) valueMappingOpen_ = false;
 }
 
 void UIManager::RenderFillFilterDialog(SphericalGrid& grid,
@@ -3490,15 +3538,8 @@ void UIManager::RenderLayerPanel(SphericalGrid& grid, GlobeRenderer& renderer) {
                                   grid.GetActiveLayer().GetName() == layer.GetName();
             bool visible = layer.IsVisible();
             if (ImGui::Checkbox("##visible", &visible)) {
-                if (isActive && !visible) {
-                    if (stroke_ || selectionStroke_) {
-                        layerError_ = "Finish the current stroke before hiding the active layer.";
-                    } else {
-                        grid.SetLayerVisible(layer.GetName(), false);
-                        brushTools_.SetActive(false);
-                        stampActive_ = false;
-                        undoStack_.Clear();
-                    }
+                if (isActive && !visible && (stroke_ || selectionStroke_)) {
+                    layerError_ = "Finish the current stroke before hiding the active layer.";
                 } else {
                     grid.SetLayerVisible(layer.GetName(), visible);
                 }
@@ -4937,7 +4978,9 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
             }
         };
         const bool go = RenderPathInput("Folder", projectDirectory_, true, false,
-                                        ImGuiInputTextFlags_EnterReturnsTrue);
+                                        ImGuiInputTextFlags_EnterReturnsTrue, nullptr,
+                                        ImGui::CalcTextSize("Go").x +
+                                            ImGui::GetStyle().FramePadding.x * 2.0F);
         ImGui::SameLine();
         if (ImGui::Button("Go") || go) {
             navigate(projectDirectory_);
@@ -5218,6 +5261,138 @@ bool UIManager::IsManagedMacroActive() const {
     return macroActive_;
 }
 
+void UIManager::RenderAutomationDataValue() {
+    const auto prompt = automationHost_ ? automationHost_->PendingDataValue() : std::nullopt;
+    if (!dataValuePromptToken_ && prompt) {
+        dataValuePromptToken_ = prompt->token;
+        dataValuePromptValue_ = 0;
+        inputIntegerValue_ = static_cast<std::int64_t>(std::clamp(0.0, prompt->minimum, prompt->maximum));
+        inputFloatValue_ = std::clamp(0.0, prompt->minimum, prompt->maximum);
+        inputSelected_.assign(prompt->options.size(), 0);
+        if (!prompt->multiple && !inputSelected_.empty()) inputSelected_[0] = 1;
+        inputError_.clear();
+        inputComboOpen_ = false;
+        ImGui::OpenPopup("Macro input");
+    }
+    if (ImGui::BeginPopupModal("Macro input", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (!prompt || prompt->token != dataValuePromptToken_) {
+            ImGui::CloseCurrentPopup();
+            dataValuePromptToken_.reset();
+        } else {
+            using automation::InputKind;
+            const bool childPopupOpen = inputComboOpen_ ||
+                ImGui::GetCurrentContext()->OpenPopupStack.Size > ImGui::GetCurrentContext()->BeginPopupStack.Size;
+            inputComboOpen_ = false;
+            if (prompt->kind == InputKind::DataValue) {
+                ImGui::TextUnformatted("Select an elevation or data value.");
+                ImGuiSliderFlags flags = ImGuiSliderFlags_AlwaysClamp;
+                if (prompt->logarithmic) flags |= ImGuiSliderFlags_Logarithmic;
+                ImGui::SliderInt("Value", &dataValuePromptValue_, -32767, 32767, "%d", flags);
+            } else if (prompt->kind == InputKind::FloatSlider) {
+                if (prompt->minimum != prompt->maximum) {
+                    const long double scale = std::max(std::abs(static_cast<long double>(prompt->minimum)),
+                                                       std::abs(static_cast<long double>(prompt->maximum))) * 1e-6L;
+                    const auto transform = [scale, logarithmic = prompt->logarithmic](long double value) {
+                        return logarithmic ? std::copysign(std::log1p(std::abs(value) / scale), value) : value;
+                    };
+                    const long double lower = transform(prompt->minimum);
+                    const long double upper = transform(prompt->maximum);
+                    double fraction = static_cast<double>((transform(inputFloatValue_) - lower) / (upper - lower));
+                    const double zero = 0, one = 1;
+                    if (ImGui::SliderScalar("Value", ImGuiDataType_Double, &fraction,
+                                            &zero, &one, "", ImGuiSliderFlags_AlwaysClamp |
+                                                              ImGuiSliderFlags_NoRoundToFormat)) {
+                        if (fraction <= 0) inputFloatValue_ = prompt->minimum;
+                        else if (fraction >= 1) inputFloatValue_ = prompt->maximum;
+                        else {
+                            const long double mapped = lower + (upper - lower) * fraction;
+                            inputFloatValue_ = std::clamp(static_cast<double>(prompt->logarithmic
+                                ? std::copysign(scale * std::expm1(std::abs(mapped)), mapped) : mapped),
+                                prompt->minimum, prompt->maximum);
+                        }
+                    }
+                    ImGui::Text("Selected: %.17g", inputFloatValue_);
+                } else {
+                    double fraction = 0;
+                    const double zero = 0, one = 1;
+                    ImGui::BeginDisabled();
+                    ImGui::SliderScalar("Value", ImGuiDataType_Double, &fraction, &zero, &one, "");
+                    ImGui::EndDisabled();
+                    ImGui::Text("Selected: %.17g", inputFloatValue_);
+                }
+            } else if (prompt->kind == InputKind::IntegerSlider) {
+                const auto minimum = static_cast<std::int64_t>(prompt->minimum);
+                const auto maximum = static_cast<std::int64_t>(prompt->maximum);
+                ImGuiSliderFlags flags = ImGuiSliderFlags_AlwaysClamp;
+                if (prompt->logarithmic) flags |= ImGuiSliderFlags_Logarithmic;
+                ImGui::SliderScalar("Value", ImGuiDataType_S64, &inputIntegerValue_,
+                                    &minimum, &maximum, "%lld", flags);
+            } else if (prompt->kind == InputKind::IntegerSpin) {
+                const std::int64_t step = 1;
+                ImGui::InputScalar("Value", ImGuiDataType_S64, &inputIntegerValue_, &step, nullptr, "%lld");
+                inputIntegerValue_ = std::clamp(inputIntegerValue_,
+                    static_cast<std::int64_t>(prompt->minimum), static_cast<std::int64_t>(prompt->maximum));
+            } else {
+                std::string preview;
+                for (std::size_t i = 0; i < inputSelected_.size(); ++i) {
+                    if (inputSelected_[i]) {
+                        if (!preview.empty()) preview += ", ";
+                        preview += prompt->options[i].label;
+                    }
+                }
+                if (preview.empty()) preview = "(none)";
+                if (ImGui::BeginCombo("Selection", preview.c_str())) {
+                    inputComboOpen_ = true;
+                    for (std::size_t i = 0; i < prompt->options.size(); ++i) {
+                        ImGui::PushID(static_cast<int>(i));
+                        const bool selected = inputSelected_[i] != 0;
+                        if (ImGui::Selectable("##option", selected,
+                                prompt->multiple ? ImGuiSelectableFlags_DontClosePopups : ImGuiSelectableFlags_None)) {
+                            if (!prompt->multiple) std::fill(inputSelected_.begin(), inputSelected_.end(), 0);
+                            inputSelected_[i] = prompt->multiple ? !selected : 1;
+                        }
+                        ImGui::GetWindowDrawList()->AddText(ImGui::GetItemRectMin(),
+                            ImGui::GetColorU32(ImGuiCol_Text), prompt->options[i].label.c_str());
+                        ImGui::PopID();
+                    }
+                    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+                    ImGui::EndCombo();
+                }
+            }
+            if (!inputError_.empty()) ImGui::TextWrapped("%s", inputError_.c_str());
+            const bool accepted = ImGui::Button("OK");
+            ImGui::SameLine();
+            const bool cancelled = ImGui::Button("Cancel") ||
+                                   (!childPopupOpen && ImGui::IsKeyPressed(ImGuiKey_Escape));
+            if (accepted) {
+                automation::InputValue value;
+                if (prompt->kind == InputKind::DataValue) value = std::int64_t(dataValuePromptValue_);
+                else if (prompt->kind == InputKind::FloatSlider) value = inputFloatValue_;
+                else if (prompt->kind == InputKind::IntegerSlider || prompt->kind == InputKind::IntegerSpin)
+                    value = inputIntegerValue_;
+                else {
+                    std::vector<std::string> selected;
+                    for (std::size_t i = 0; i < inputSelected_.size(); ++i)
+                        if (inputSelected_[i]) selected.push_back(prompt->options[i].value);
+                    value = std::move(selected);
+                }
+                try {
+                    automationHost_->CompleteInput(prompt->token, std::move(value));
+                    ImGui::CloseCurrentPopup();
+                    dataValuePromptToken_.reset();
+                } catch (const std::invalid_argument& error) {
+                    inputError_ = error.what();
+                }
+            } else if (cancelled) {
+                automationHost_->CompleteInput(prompt->token, std::nullopt);
+                ImGui::CloseCurrentPopup();
+                dataValuePromptToken_.reset();
+            }
+        }
+        ImGui::EndPopup();
+    }
+}
+
 void UIManager::PollManagedMacro() {
     if (!managedRunner_) return;
     managedRunner_->Pump();
@@ -5421,11 +5596,14 @@ void UIManager::StartEnvironmentAction(const std::string& action) {
 
 bool UIManager::RenderPathInput(const char* label, std::string& value, bool directory,
                                 bool allowNewDirectory, int flags,
-                                const char* extensionFilter) {
+                                const char* extensionFilter, float trailingItemWidth) {
     ImGui::PushID(label);
     ImGui::TextUnformatted(label);
     ImGui::SetNextItemWidth(std::max(
-        80.0F, ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeightWithSpacing()));
+        80.0F, ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeightWithSpacing() -
+                   trailingItemWidth - (trailingItemWidth > 0.0F
+                                            ? ImGui::GetStyle().ItemSpacing.x
+                                            : 0.0F)));
     bool changed = ImGui::InputText("##path", &value, flags);
     ImGui::SameLine();
     if (ImGui::Button("...")) {
@@ -5548,7 +5726,9 @@ void UIManager::RenderPythonEnvironmentSettings() {
         }
         ImGui::EndCombo();
     }
-    RenderPathInput("Environment Python path", macroInterpreterPath_, false);
+    RenderPathInput("Environment Python path", macroInterpreterPath_, false, false, 0,
+                    nullptr, ImGui::CalcTextSize("Save Python setting").x +
+                                 ImGui::GetStyle().FramePadding.x * 2.0F);
     ImGui::SameLine();
     if (ImGui::Button("Save Python setting")) StartEnvironmentAction("inspect");
     if (previousInterpreter != macroInterpreterPath_) {
@@ -5981,9 +6161,8 @@ void UIManager::RenderMacroEditor() {
 
 void UIManager::RenderMacroDialog() {
     if (!macroDialogOpen_) return;
-    ImGui::SetNextWindowSize(ImVec2(620.0F, 360.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Managed Python Macro", &macroDialogOpen_,
-                      ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::SetNextWindowSize(ImVec2(620.0F, 420.0F), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Managed Python Macro", &macroDialogOpen_)) {
         ImGui::End();
         return;
     }
@@ -5998,7 +6177,9 @@ void UIManager::RenderMacroDialog() {
     ImGui::BeginDisabled(macroActive_);
     ImGui::BeginDisabled(macroEditorOpen_);
     const bool scriptChanged = RenderPathInput("Macro script", macroScriptPath_, false,
-                                               false, 0, ".py");
+                                               false, 0, ".py",
+                                               ImGui::CalcTextSize("Edit").x +
+                                                   ImGui::GetStyle().FramePadding.x * 2.0F);
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (ImGui::Button("Edit")) OpenMacroEditor();
@@ -6067,7 +6248,7 @@ bool UIManager::TryBeginAutomationEdit() {
         context->ActiveId != 0 || !context->OpenPopupStack.empty() ||
         projectDialogOpen_ || planetDialog_.IsOpen() || projectErrorOpen_ || rasterOpen_ ||
         settingsOpen_ || layerDialogOpen_ || deleteLayerDialogOpen_ || layerPropertiesOpen_ ||
-        valueSelectionOpen_ || fillFilterOpen_ || inciseFlowOpen_ || precipitonOpen_ ||
+        valueSelectionOpen_ || fillFilterOpen_ || valueMappingOpen_ || inciseFlowOpen_ || precipitonOpen_ ||
         thermalWeatheringOpen_ || glacialErosionOpen_ || cratonicGroovingOpen_ ||
         cratonicScourOpen_ || absoluteMagnitudeNoiseOpen_ || optimiseGridOpen_ ||
         legendErrorOpen_ || meshErrorOpen_ || fillBasinsErrorOpen_ || gridProgressOpen_) {
@@ -6092,6 +6273,7 @@ void UIManager::EndAutomationEdit() {
 bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                        const glm::mat4& modelMatrix, float zoom) {
     PollManagedMacro();
+    RenderAutomationDataValue();
     renderer.SetEquirectangular(camera_ != nullptr &&
                                 camera_->GetProjection() == ViewProjection::Equirectangular);
     PollEditJob(grid, renderer);
@@ -6164,6 +6346,11 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     if (filterFuture_.valid()) {
         if (filterPreview_) RenderGlacialErosionDialog(grid, renderer);
         else RenderFilterProgress();
+        return false;
+    }
+    if (valueMappingOpen_) {
+        RenderValueMappingDialog(grid, renderer);
+        RenderHoverReadout(grid, modelMatrix, zoom);
         return false;
     }
     renderer.SetWireframeEnabled(viewportWireframe_);
@@ -6401,6 +6588,11 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Filter", !automationEditActive_)) {
+            if (ImGui::MenuItem("Map values...", nullptr, false, grid.HasActiveLayer() && !projectBusy)) {
+                valueMappingEditor_ = std::make_unique<ValueMappingEditor>();
+                valueMappingError_.clear();
+                valueMappingOpen_ = true;
+            }
             if (ImGui::MenuItem("Fill...")) {
                 const auto& filter = dynamic_cast<const FillFilter&>(
                     filters_.GetFilter("Fill"));
@@ -6967,6 +7159,10 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     RenderValueSelectionDialog(grid, renderer);
     const bool fillFilterDialog = fillFilterOpen_ || ImGui::IsPopupOpen("Fill Filter");
     RenderFillFilterDialog(grid, renderer);
+    if (valueMappingOpen_) {
+        RenderValueMappingDialog(grid, renderer);
+        return requestExit;
+    }
     const bool inciseFlowDialog = inciseFlowOpen_ || ImGui::IsPopupOpen("Incise Flow");
     RenderInciseFlowDialog(grid, renderer);
     const bool precipitonDialog = precipitonOpen_ || ImGui::IsPopupOpen("Precipiton Diffusion");

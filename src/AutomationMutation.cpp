@@ -4,6 +4,7 @@
 #include <charconv>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 
 namespace automation {
@@ -123,6 +124,17 @@ std::string MutationDispatcher::Dispatch(Ownership::Session session, std::string
         settings.value = number(params["minimum_ft"], -32767, 32767);
         settings.maximum = number(params["maximum_ft"], settings.value, 32767);
         settings.feather = number(params["feather_percent"], 0, 100);
+    } else if (method == "selection.by_radius") {
+        if (!detail::ExactFields(operationParams,
+                {"longitude_deg", "latitude_deg", "radius_km", "falloff_percent"})) {
+            reject(ErrorCode::Validation, "Invalid radius selection parameters.");
+        }
+        settings.operation = NativeOperation::SelectByRadius;
+        settings.longitude = number(params["longitude_deg"], -180, 180);
+        settings.latitude = number(params["latitude_deg"], -90, 90);
+        settings.radius = number(params["radius_km"], 0, std::numeric_limits<double>::max());
+        if (settings.radius == 0) reject(ErrorCode::Validation, "Selection radius must be positive.");
+        settings.feather = number(params["falloff_percent"], 0, 100);
     } else if (method == "brushes.fill") {
         if (!detail::ExactFields(operationParams, {"layer", "brush", "parameters"}) ||
             !detail::ExactFields(params["parameters"], {"Operation", "Elevation"})) {
@@ -177,7 +189,7 @@ std::string MutationDispatcher::Dispatch(Ownership::Session session, std::string
         try {
             if (terrain) job->terrain.emplace(operations_.CaptureTerrain(budget_, std::move(capture)));
             else job->selection.emplace(operations_.CaptureSelection(budget_, std::move(capture)));
-            if (terrain || settings.operation == NativeOperation::SelectByValue ||
+            if (terrain || settings.operation != NativeOperation::ClearSelection ||
                 job->selection->snapshot->HasSelection()) {
                 operations_.CheckHistoryBudget(operations_.HistoryBytesUpperBound(terrain), historyLimit_);
             }
@@ -201,7 +213,7 @@ std::string MutationDispatcher::Dispatch(Ownership::Session session, std::string
                 job->painted.emplace(PreparedTerrainOperation{std::move(*job->terrain), std::move(before),
                     std::move(job->native->values), std::move(job->native->validity), changed});
             } else {
-                const bool active = settings.operation == NativeOperation::SelectByValue;
+                const bool active = settings.operation != NativeOperation::ClearSelection;
                 const bool history = active || snapshot->HasSelection();
                 changed = history && (snapshot->HasSelection() != active || before != job->native->values);
                 job->selected.emplace(PreparedSelectionOperation{std::move(*job->selection), std::move(before),

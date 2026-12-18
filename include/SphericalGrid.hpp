@@ -243,6 +243,7 @@ public:
     ElevationLayer& MergeDown(std::string_view name);
     ElevationLayer& MergeDown();
     std::vector<ElevationLayerState> GetLayerStates() const;
+    // Foreign layer identities are reassigned; state data must match this grid's vertex count.
     void RestoreLayerStates(std::vector<ElevationLayerState> states,
                             std::string_view activeName);
     void RemoveLayer(std::string_view name);

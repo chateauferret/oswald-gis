@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -140,6 +141,109 @@ Json filterList() {
     }});
 }
 
+double mappingNumber(const Json& value) {
+    if (!value.is_number()) throw OwnershipError(ErrorCode::Validation, "Mapping values must be numbers.");
+    const double result = value.get<double>();
+    if (!std::isfinite(result) || result < -32767 || result > 32767)
+        throw OwnershipError(ErrorCode::Validation, "Mapping values must be finite and in [-32767, 32767].");
+    return result;
+}
+
+double sampleMapping(const Json& params) {
+    if (!detail::ExactFields(params, {"points", "value"}) || !params["points"].is_array() ||
+        params["points"].empty() || params["points"].size() > 256)
+        throw OwnershipError(ErrorCode::Validation, "Mapping requires between 1 and 256 points.");
+    const double value = mappingNumber(params["value"]);
+    ImCurve<double> curve;
+    curve.Points.reserve(params["points"].size());
+    for (const auto& item : params["points"]) {
+        if (!detail::ExactFields(item, {"input", "output", "interpolation", "control"}) ||
+            !item["interpolation"].is_string())
+            throw OwnershipError(ErrorCode::Validation, "Invalid mapping point.");
+        ImCurvePoint<double> point;
+        point.Points[ImCurvePointType_Start] = {mappingNumber(item["input"]), mappingNumber(item["output"])};
+        const auto& interpolation = item["interpolation"].get_ref<const std::string&>();
+        if (interpolation == "linear") point.InterpolationType = ImCurveInterpolationType_Linear;
+        else if (interpolation == "square") point.InterpolationType = ImCurveInterpolationType_Square;
+        else if (interpolation == "quadratic") point.InterpolationType = ImCurveInterpolationType_Quadratic;
+        else throw OwnershipError(ErrorCode::Validation, "Invalid mapping interpolation.");
+        const auto& control = item["control"];
+        if (interpolation == "quadratic") {
+            if (!control.is_array() || control.size() != 2)
+                throw OwnershipError(ErrorCode::Validation, "Quadratic mapping needs a control point.");
+            point.Points[ImCurvePointType_Control] = {mappingNumber(control[0]), mappingNumber(control[1])};
+        } else if (!control.is_null()) {
+            throw OwnershipError(ErrorCode::Validation, "Only quadratic mapping accepts a control point.");
+        }
+        curve.Points.push_back(point);
+    }
+    try {
+        return ValueMappingFilter(std::move(curve)).Sample(value);
+    } catch (const std::invalid_argument& error) {
+        throw OwnershipError(ErrorCode::Validation, error.what());
+    }
+}
+
+InputPrompt parseInput(std::string_view method, const Json& params) {
+    InputPrompt prompt;
+    if (method == "input.data_value") {
+        if (!detail::ExactFields(params, {"logarithmic"}) || !params["logarithmic"].is_boolean())
+            throw OwnershipError(ErrorCode::Validation, "Invalid data value input parameters.");
+        prompt.logarithmic = params["logarithmic"].get<bool>();
+    } else if (method == "input.float_slider" || method == "input.integer_slider" ||
+               method == "input.integer_spin") {
+        const bool slider = method != "input.integer_spin";
+        if (!(slider ? detail::ExactFields(params, {"minimum", "maximum", "logarithmic"})
+                     : detail::ExactFields(params, {"minimum", "maximum"})) ||
+            !params["minimum"].is_number() || !params["maximum"].is_number())
+            throw OwnershipError(ErrorCode::Validation, "Invalid input bounds.");
+        if (slider) {
+            if (!params["logarithmic"].is_boolean())
+                throw OwnershipError(ErrorCode::Validation, "Logarithmic setting must be boolean.");
+            prompt.logarithmic = params["logarithmic"].get<bool>();
+        }
+        const bool floating = method == "input.float_slider";
+        if (!floating && (!params["minimum"].is_number_integer() || !params["maximum"].is_number_integer()))
+            throw OwnershipError(ErrorCode::Validation, "Integer bounds must be integers.");
+        prompt.minimum = params["minimum"].get<double>();
+        prompt.maximum = params["maximum"].get<double>();
+        const double lower = floating ? -maxInputFloat : static_cast<double>(minInputInteger);
+        const double upper = floating ? maxInputFloat : static_cast<double>(maxInputInteger);
+        if (!std::isfinite(prompt.minimum) || !std::isfinite(prompt.maximum) ||
+            prompt.minimum < lower || prompt.maximum > upper || prompt.minimum > prompt.maximum)
+            throw OwnershipError(ErrorCode::Validation, "Input bounds are outside the supported range.");
+        prompt.kind = floating ? InputKind::FloatSlider : method == "input.integer_slider"
+            ? InputKind::IntegerSlider : InputKind::IntegerSpin;
+    } else if (method == "input.choice" || method == "input.layers") {
+        const bool choice = method == "input.choice";
+        if (!(choice ? detail::ExactFields(params, {"choices", "multiple"})
+                     : detail::ExactFields(params, {"multiple"})) ||
+            !params["multiple"].is_boolean())
+            throw OwnershipError(ErrorCode::Validation, "Invalid selection input parameters.");
+        prompt.kind = choice ? InputKind::Choice : InputKind::Layers;
+        prompt.multiple = params["multiple"].get<bool>();
+        if (choice) {
+            const auto& choices = params["choices"];
+            if (!choices.is_array() || choices.empty() || choices.size() > maxInputOptions)
+                throw OwnershipError(ErrorCode::Validation, "Invalid number of input choices.");
+            std::size_t bytes = 0;
+            std::set<std::string> seen;
+            for (const auto& entry : choices) {
+                if (!entry.is_string()) throw OwnershipError(ErrorCode::Validation, "Input choices must be strings.");
+                const auto& text = entry.get_ref<const std::string&>();
+                bytes += text.size();
+                if (text.empty() || text.find('\0') != std::string::npos ||
+                    bytes > maxInputTextBytes || !seen.insert(text).second)
+                    throw OwnershipError(ErrorCode::Validation, "Input choices must be unique nonempty strings within limits.");
+                prompt.options.push_back({text, text});
+            }
+        }
+    } else {
+        throw OwnershipError(ErrorCode::Capability, "Unsupported input method.");
+    }
+    return prompt;
+}
+
 } // namespace
 
 ServerConnection::ServerConnection(std::unique_ptr<ByteStream> stream, Ownership& ownership,
@@ -153,12 +257,15 @@ ServerConnection::ServerConnection(std::unique_ptr<ByteStream> stream, Ownership
                                    const OperationsService& operations,
                                    ServerHandshake::Clock::time_point acceptedAt,
                                    MutationDispatch dispatch, std::optional<ApplicationConfig> config,
-                                   RunLog* diagnostics)
+                                   RunLog* diagnostics, DataValueDispatch input,
+                                   GeolocationQuery geolocation)
     : ownership_(ownership),
       handshake_(std::make_unique<ServerHandshake>(std::move(stream), ownership, acceptedAt, true,
                                                    static_cast<bool>(dispatch), config,
-                                                   diagnostics != nullptr)),
-      operations_(&operations), dispatch_(std::move(dispatch)), diagnostics_(diagnostics) {}
+                                                   diagnostics != nullptr, static_cast<bool>(input),
+                                                   static_cast<bool>(geolocation))),
+      operations_(&operations), dispatch_(std::move(dispatch)), input_(std::move(input)),
+      geolocation_(std::move(geolocation)), diagnostics_(diagnostics) {}
 
 ServerConnection::~ServerConnection() = default;
 
@@ -218,7 +325,11 @@ void ServerConnection::Process(std::string_view payload) {
                 for (const auto known : {"project.info", "layers.list", "selection.info",
                         "brushes.list", "brushes.describe", "filters.list", "filters.describe",
                         "request.status", "request.cancel", "writer.acquire", "writer.release",
-                        "selection.clear", "selection.by_value", "brushes.fill", "filters.apply"}) {
+                        "input.data_value", "input.float_slider", "input.integer_slider",
+                        "input.integer_spin", "input.choice", "input.layers",
+                        "input.geolocation", "mapper.sample",
+                        "selection.clear", "selection.by_value", "selection.by_radius",
+                        "brushes.fill", "filters.apply"}) {
                     if (method == known) diagnosticMethod = known;
                 }
                 if (diagnosticMethod == "invalid") diagnosticMethod = "unsupported";
@@ -251,6 +362,28 @@ void ServerConnection::Process(std::string_view payload) {
                             response = {{"type", "reply"}, {"id", id}, {"result", std::move(result)}};
                         }
                     }
+                } else if (method == "mapper.sample" && operations_) {
+                    response = {{"type", "reply"}, {"id", id}, {"result", sampleMapping(params)}};
+                } else if (method == "input.geolocation" && geolocation_) {
+                    if (!params.empty()) {
+                        response = errorReply(id, "validation", "Invalid geolocation parameters.");
+                    } else {
+                        const auto [longitude, latitude] = geolocation_();
+                        if (!std::isfinite(longitude) || longitude < -180 || longitude > 180 ||
+                            !std::isfinite(latitude) || latitude < -90 || latitude > 90) {
+                            throw std::runtime_error("Invalid camera geolocation.");
+                        }
+                        response = {{"type", "reply"}, {"id", id},
+                                    {"result", {{"longitude_deg", longitude}, {"latitude_deg", latitude}}}};
+                    }
+                } else if (input_ && (method == "input.data_value" || method == "input.float_slider" ||
+                           method == "input.integer_slider" || method == "input.integer_spin" ||
+                           method == "input.choice" || method == "input.layers")) {
+                    input_(*handshake_->Session(), idText, parseInput(method, params));
+                    pendingIds_.insert(trackedId);
+                    if (diagnostics_) diagnostics_->Append(std::string("request method=") +
+                                                          std::string(diagnosticMethod) + " outcome=pending");
+                    return;
                 } else if (method == "request.status" || method == "request.cancel") {
                     if (!detail::ExactFields(params, {"request_id"}) ||
                         !params["request_id"].is_string() ||
@@ -267,6 +400,7 @@ void ServerConnection::Process(std::string_view payload) {
                     }
                 } else if (dispatch_ && (method == "writer.acquire" || method == "writer.release" ||
                            method == "selection.clear" || method == "selection.by_value" ||
+                           method == "selection.by_radius" ||
                            method == "brushes.fill" || method == "filters.apply")) {
                     response = {{"type", "reply"}, {"id", id},
                                 {"result", Json::parse(dispatch_(*handshake_->Session(), idText,
@@ -307,6 +441,26 @@ void ServerConnection::Process(std::string_view payload) {
         if (response.contains("error")) outcome = response["error"]["code"].get<std::string>();
         diagnostics_->Append(std::string("request method=") + std::string(diagnosticMethod) +
                              " outcome=" + outcome);
+    }
+}
+
+void ServerConnection::CompleteDataValue(std::string_view requestId, std::optional<int> value) {
+    CompleteInput(requestId, value ? std::optional<InputValue>(std::int64_t(*value)) : std::nullopt);
+}
+
+void ServerConnection::CompleteInput(std::string_view requestId, const std::optional<InputValue>& value) {
+    if (state_ != ConnectionState::Ready || !pendingIds_.contains(requestId)) {
+        throw std::logic_error("Data value request is not pending.");
+    }
+    const Json id(requestId);
+    Json reply = errorReply(id, "cancelled", "Input was cancelled.");
+    if (value) {
+        Json result;
+        std::visit([&](const auto& item) { result = item; }, *value);
+        reply = Json{{"type", "reply"}, {"id", id}, {"result", std::move(result)}};
+    }
+    if (!Enqueue(reply.dump(), std::string(requestId))) {
+        throw std::runtime_error("Data value reply exceeded its reserved queue capacity.");
     }
 }
 

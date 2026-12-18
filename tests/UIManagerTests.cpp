@@ -1,4 +1,5 @@
 #include "UIManager.hpp"
+#include "AutomationHost.hpp"
 #include "BrushScriptFile.hpp"
 #include "MemoryStatusBar.hpp"
 #include "ProjectFile.hpp"
@@ -28,6 +29,8 @@
 #include <utility>
 #include <vector>
 #include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 class UIManagerTestAccess {
@@ -56,6 +59,8 @@ public:
     static void openMacroEditor(UIManager& ui) { ui.OpenMacroEditor(); }
     static TextEditor& macroEditor(UIManager& ui) { return *ui.macroEditor_; }
     static void renderMacroEditor(UIManager& ui) { ui.RenderMacroEditor(); }
+    static void renderDataValue(UIManager& ui) { ui.RenderAutomationDataValue(); }
+    static int dataValue(const UIManager& ui) { return ui.dataValuePromptValue_; }
     static bool saveMacroEditor(UIManager& ui, bool force = false, bool replace = false) {
         return ui.SaveMacroEditor(force, replace);
     }
@@ -260,6 +265,8 @@ public:
     static void startFilter(UIManager& ui, const Filter& filter, SphericalGrid& grid,
                             GlobeRenderer& renderer) { ui.ApplyTerrainFilter(filter, grid, renderer); }
     static bool filterBusy(const UIManager& ui) { return ui.filterFuture_.valid(); }
+    static void openValueMapping(UIManager& ui) { ui.valueMappingOpen_ = true; }
+    static bool valueMappingOpen(const UIManager& ui) { return ui.valueMappingOpen_; }
     static bool gpuBusy(const UIManager& ui) { return ui.gpuFuture_.valid(); }
     static void gpuSelection(UIManager& ui, SphericalGrid& grid, SelectionComputeOperation operation,
                              double lower = 0, double upper = 0, float feather = 0,
@@ -601,6 +608,228 @@ void testPythonEditor() {
           "Untitled edits did not request a save path.");
 }
 
+std::unique_ptr<GLFWwindow, decltype(&glfwDestroyWindow)> createTestWindow();
+
+void testAutomationDataValue() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    const ImGuiSession imgui;
+    SphericalGrid grid(GridOptions{1000, 0.0, 43});
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    UndoStack history;
+    OperationsService operations(grid, renderer, history);
+    automation::Host host(operations, {1024ULL * 1024 * 1024, 1024ULL * 1024 * 1024},
+                          [](std::string_view message) { throw std::runtime_error(std::string(message)); },
+                          [] { return true; }, [] {}, "/bin/false");
+    host.EnableDataValueInput();
+    const auto pipe = host.Start("runner", automation::Permission::ReadOnly);
+    const auto info = automation::ReadConnectionInfo(pipe.ReadFd());
+    UIManager ui(GridOptions{1000, 0.0, 43});
+    ui.SetAutomationHost(&host);
+
+    struct Socket {
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        ~Socket() { if (fd >= 0) close(fd); }
+    } client;
+    check(client.fd >= 0, "Could not create input UI test socket.");
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    check(info.endpoint.size() < sizeof(address.sun_path), "Input test socket path too long.");
+    std::copy(info.endpoint.begin(), info.endpoint.end(), address.sun_path);
+    check(connect(client.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0,
+          "Could not connect input UI test socket.");
+    auto sendFrame = [&](const std::string& text) {
+        const auto frame = automation::EncodeFrame(text);
+        check(send(client.fd, frame.data(), frame.size(), MSG_NOSIGNAL) ==
+                  static_cast<ssize_t>(frame.size()), "Could not send input UI request.");
+    };
+    auto receive = [&] {
+        automation::FrameDecoder decoder;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            host.Pump();
+            std::array<std::byte, 4096> bytes{};
+            const auto count = recv(client.fd, bytes.data(), bytes.size(), MSG_DONTWAIT);
+            if (count > 0) {
+                decoder.Feed(std::span(bytes).first(static_cast<std::size_t>(count)));
+                if (const auto message = decoder.Pop()) return *message;
+            }
+        }
+        throw std::runtime_error("Input UI response timed out.");
+    };
+    constexpr char digits[] = "0123456789abcdef";
+    std::string credential;
+    for (auto byte : info.credential) {
+        const auto value = std::to_integer<unsigned>(byte);
+        credential += digits[value >> 4];
+        credential += digits[value & 15];
+    }
+    sendFrame(R"({"type":"handshake","protocol":{"major":1,"minor":0},"api":{"major":1,"minor":0},"client":"runner","credential":")" +
+              credential + R"("})");
+    check(receive().find("handshake_ok") != std::string::npos, "Input UI handshake failed.");
+    auto requestInput = [&](const char* id, const char* method, const std::string& params) {
+        sendFrame(std::string(R"({"type":"request","id":")") + id +
+                  R"(","method":")" + method + R"(","params":)" + params + "}");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!host.PendingInput() && std::chrono::steady_clock::now() < deadline) host.Pump();
+        check(host.PendingInput().has_value(), "Input UI prompt was not received.");
+    };
+    auto request = [&](const char* id, bool logarithmic) {
+        requestInput(id, "input.data_value",
+                     logarithmic ? R"({"logarithmic":true})" : R"({"logarithmic":false})");
+    };
+    auto frame = [&] {
+        ImGui::NewFrame();
+        UIManagerTestAccess::renderDataValue(ui);
+        ImGui::Render();
+    };
+    auto& io = ImGui::GetIO();
+    auto findItem = [&](ImGuiID id, const ImRect& rect) {
+        for (float y = rect.Min.y + 2; y < rect.Max.y; y += 4) {
+            for (float x = rect.Min.x + 2; x < rect.Max.x; x += 4) {
+                io.AddMousePosEvent(x, y);
+                frame();
+                if (ImGui::GetCurrentContext()->HoveredId == id) return ImVec2(x, y);
+            }
+        }
+        throw std::runtime_error("Could not locate input dialog control.");
+    };
+    auto click = [&](ImVec2 position) {
+        io.AddMousePosEvent(position.x, position.y);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+    };
+    std::array<int, 2> selected{};
+    for (const bool logarithmic : {false, true}) {
+        request(logarithmic ? "log" : "linear", logarithmic);
+        frame();
+        frame();
+        auto* popup = ImGui::FindWindowByName("Macro input");
+        check(popup && !ImGui::GetCurrentContext()->OpenPopupStack.empty(),
+              "Input dialog did not open.");
+        const auto id = popup->GetID("Value");
+        const auto slider = findItem(id, popup->InnerRect);
+        float right = slider.x;
+        for (float x = slider.x; x < popup->InnerRect.Max.x; x += 2) {
+            io.AddMousePosEvent(x, slider.y);
+            frame();
+            if (ImGui::GetCurrentContext()->HoveredId == id) right = x;
+        }
+        check(right > slider.x + 20, "Input slider is too narrow.");
+        if (!logarithmic) {
+            click(slider);
+            check(UIManagerTestAccess::dataValue(ui) == -32767,
+                  "Input slider did not reach its minimum.");
+            click(ImVec2(right, slider.y));
+            check(UIManagerTestAccess::dataValue(ui) == 32767,
+                  "Input slider did not reach its maximum.");
+        }
+        click(ImVec2(slider.x + (right - slider.x) * 0.25F, slider.y));
+        const int chosen = UIManagerTestAccess::dataValue(ui);
+        check(chosen >= -32767 && chosen < 0,
+              "Input slider did not change its value.");
+        selected[logarithmic ? 1 : 0] = chosen;
+        const auto ok = findItem(popup->GetID("OK"), popup->InnerRect);
+        click(ok);
+        const auto reply = receive();
+        check(reply.find("\"result\":" + std::to_string(chosen)) != std::string::npos,
+              "Input dialog did not return its selected integer.");
+    }
+    check(selected[1] > selected[0] + 1000,
+          "Logarithmic slider did not differ from linear scaling.");
+    for (const auto* method : {"input.float_slider", "input.integer_slider", "input.integer_spin"}) {
+        requestInput("numeric", method, std::string_view(method) == "input.integer_spin"
+            ? R"({"minimum":10,"maximum":20})"
+            : R"({"minimum":10,"maximum":20,"logarithmic":false})");
+        frame();
+        frame();
+        auto* popup = ImGui::FindWindowByName("Macro input");
+        check(popup != nullptr, "Numeric input dialog missing.");
+        if (std::string_view(method) == "input.integer_spin") {
+            const auto plus = ImHashStr("+", 0, popup->GetID("Value"));
+            click(findItem(plus, popup->InnerRect));
+        } else {
+            const auto slider = findItem(popup->GetID("Value"), popup->InnerRect);
+            click(slider);
+        }
+        click(findItem(popup->GetID("OK"), popup->InnerRect));
+        const auto reply = receive();
+        const auto expected = std::string_view(method) == "input.integer_spin" ? "\"result\":11" : "\"result\":10";
+        check(reply.find(expected) != std::string::npos, "Numeric dialog returned an incorrect value.");
+    }
+    requestInput("tiny-log", "input.float_slider",
+                 R"({"minimum":1e-100,"maximum":1e-99,"logarithmic":true})");
+    frame();
+    frame();
+    auto* tinyPopup = ImGui::FindWindowByName("Macro input");
+    const auto tinySlider = findItem(tinyPopup->GetID("Value"), tinyPopup->InnerRect);
+    click(tinySlider);
+    click(findItem(tinyPopup->GetID("OK"), tinyPopup->InnerRect));
+    check(receive().find("\"result\":1e-100") != std::string::npos,
+          "Tiny logarithmic float range did not reach its lower endpoint.");
+    requestInput("extreme", "input.float_slider",
+                 R"({"minimum":-1.7976931348623157e308,"maximum":1.7976931348623157e308,"logarithmic":false})");
+    frame();
+    frame();
+    auto* extremePopup = ImGui::FindWindowByName("Macro input");
+    const auto extremeId = extremePopup->GetID("Value");
+    const auto extremeSlider = findItem(extremeId, extremePopup->InnerRect);
+    float extremeRight = extremeSlider.x;
+    for (float x = extremeSlider.x; x < extremePopup->InnerRect.Max.x; x += 2) {
+        io.AddMousePosEvent(x, extremeSlider.y);
+        frame();
+        if (ImGui::GetCurrentContext()->HoveredId == extremeId) extremeRight = x;
+    }
+    click(ImVec2(extremeRight, extremeSlider.y));
+    click(findItem(extremePopup->GetID("OK"), extremePopup->InnerRect));
+    check(receive().find("1.7976931348623157e+308") != std::string::npos,
+          "Extreme finite float range did not reach its upper endpoint.");
+    requestInput("choices", "input.choice", R"({"choices":["Alpha","Beta"],"multiple":true})");
+    frame();
+    frame();
+    auto* popup = ImGui::FindWindowByName("Macro input");
+    const auto combo = findItem(popup->GetID("Selection"), popup->InnerRect);
+    click(combo);
+    frame();
+    auto* list = ImGui::GetCurrentContext()->OpenPopupStack.back().Window;
+    check(list != nullptr, "Choice combo did not open.");
+    const int first = 0;
+    const int second = 1;
+    const auto firstId = ImHashStr("##option", 0, ImHashData(&first, sizeof(first), list->IDStack.back()));
+    const auto secondId = ImHashStr("##option", 0, ImHashData(&second, sizeof(second), list->IDStack.back()));
+    click(findItem(firstId, list->InnerRect));
+    click(findItem(secondId, list->InnerRect));
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    frame();
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    frame();
+    click(findItem(popup->GetID("OK"), popup->InnerRect));
+    check(receive().find(R"("result":["Alpha","Beta"])") != std::string::npos,
+          "Multi-choice dialog did not return both selected choices.");
+    requestInput("layer", "input.layers", R"({"multiple":false})");
+    frame();
+    frame();
+    popup = ImGui::FindWindowByName("Macro input");
+    click(findItem(popup->GetID("OK"), popup->InnerRect));
+    check(receive().find(grid.GetActiveLayer().GetIdentity()->value) != std::string::npos,
+          "Layer dialog did not return the layer ID.");
+    request("cancel", false);
+    frame();
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    frame();
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    frame();
+    check(receive().find("\"code\":\"cancelled\"") != std::string::npos,
+          "Escape did not cancel the input dialog.");
+    request("stop", false);
+    frame();
+    host.Stop();
+    frame();
+    check(ImGui::GetCurrentContext()->OpenPopupStack.empty(), "Stopping left the input dialog open.");
+}
+
 void testPathPicker() {
     TemporaryDirectory temporary;
     std::ofstream(temporary.path / "macro##file.py") << "# fixture\n";
@@ -794,7 +1023,7 @@ void testMacroSetup() {
           "Invalid system Python replaced the saved environment.");
 }
 
-auto createTestWindow() {
+std::unique_ptr<GLFWwindow, decltype(&glfwDestroyWindow)> createTestWindow() {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
@@ -1469,13 +1698,14 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     auto selectMenuItem = [&](int menu, int row, const char* label) {
         auto* bar = ImGui::FindWindowByName("##MainMenuBar");
         check(bar != nullptr && bar->Active, "Main menu bar was not rendered.");
-        constexpr std::array names{"File", "Edit", "Select", "Brushes", "Filter", "Mesh",
+        constexpr std::array names{"File", "Automation", "Edit", "Select", "Brushes", "Filter", "Mesh",
                                    "View", "Layer"};
+        const int menuIndex = menu == 0 ? 0 : menu + 1;
         float x = bar->DC.CursorStartPos.x + ImGui::GetStyle().ItemSpacing.x * 0.5F;
-        for (int i = 0; i < menu; ++i) {
+        for (int i = 0; i < menuIndex; ++i) {
             x += ImGui::CalcTextSize(names[i]).x + ImGui::GetStyle().ItemSpacing.x * 2.0F;
         }
-        click(x + ImGui::CalcTextSize(names[menu]).x * 0.5F,
+        click(x + ImGui::CalcTextSize(names[menuIndex]).x * 0.5F,
               bar->Pos.y + bar->Size.y * 0.5F);
         frame();
         auto& popups = ImGui::GetCurrentContext()->OpenPopupStack;
@@ -1491,7 +1721,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
             }
         } else {
             ImGui::GetIO().AddMousePosEvent(popup->DC.CursorStartPos.x + 20.0F,
-                popup->DC.CursorStartPos.y + row * ImGui::GetTextLineHeightWithSpacing() +
+                popup->DC.CursorStartPos.y + (row + (menu == 4 ? 1 : 0)) * ImGui::GetTextLineHeightWithSpacing() +
                 (menu == 0 && row >= 5 ? ImGui::GetStyle().ItemSpacing.y : 0.0F) +
                 ImGui::GetTextLineHeight() * 0.5F);
             frame();
@@ -5863,9 +6093,112 @@ void testBackgroundFilters() {
     UIManagerTestAccess::applyFilter(ui, fill, grid, renderer);
     check(glfwGetCurrentContext() == context && grid.GetElevationLayer().GetValues()[0] == 75,
           "GPU filter changed the UI context binding or produced incorrect output.");
+    auto curve = ValueMappingFilter::IdentityCurve();
+    curve.Points[0].Points[ImCurvePointType_Start].Y = 100;
+    curve.Points[1].Points[ImCurvePointType_Start].Y = 100;
+    const auto historySize = history.Size();
+    UIManagerTestAccess::applyFilter(ui, ValueMappingFilter(curve), grid, renderer);
+    check(grid.GetElevationLayer().GetValues()[0] == 100 && history.Size() == historySize + 1,
+          "Mapping failed with the GPU backend or did not record one history entry.");
+    check(history.Undo() && grid.GetElevationLayer().GetValues()[0] == 75 &&
+          history.Redo() && grid.GetElevationLayer().GetValues()[0] == 100,
+          "Mapping undo/redo failed.");
     UIManagerTestAccess::syncLayers(ui, grid, renderer);
     renderer.Draw(640, 480);
     check(glGetError() == GL_NO_ERROR, "Worker context damaged UI rendering state.");
+}
+
+void testValueMappingDialog() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    const ImGuiSession imgui;
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    SphericalGrid grid({1000, 0.0, 43});
+    renderer.UploadGrid(*grid.GetSnapshot());
+    UIManager ui(grid.GetSnapshot()->GetOptions(),
+                 std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps");
+    auto& io = ImGui::GetIO();
+    const auto frame = [&] {
+        ImGui::NewFrame();
+        check(!ui.Render(grid, renderer), "Mapping dialog requested exit.");
+        ImGui::Render();
+    };
+    const auto findItem = [&](ImGuiID id, const ImRect& rect, const char* name) {
+        for (float y = rect.Min.y + 2; y < rect.Max.y; y += 4) {
+            for (float x = rect.Min.x + 2; x < rect.Max.x; x += 4) {
+                io.AddMousePosEvent(x, y);
+                frame();
+                if (ImGui::GetCurrentContext()->HoveredId == id) return ImVec2(x, y);
+            }
+        }
+        throw std::runtime_error(std::string("Could not locate mapping dialog control: ") + name);
+    };
+    const auto click = [&](ImVec2 position) {
+        io.AddMousePosEvent(position.x, position.y);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+    };
+    frame();
+    frame();
+    auto* menuBar = ImGui::FindWindowByName("##MainMenuBar");
+    check(menuBar && menuBar->Active, "Main menu bar was not rendered.");
+    float menuX = menuBar->DC.CursorStartPos.x + ImGui::GetStyle().ItemSpacing.x * 0.5F;
+    for (const auto* name : {"File", "Automation", "Edit", "Select", "Brushes"}) {
+        menuX += ImGui::CalcTextSize(name).x + ImGui::GetStyle().ItemSpacing.x * 2.0F;
+    }
+    click(ImVec2(menuX + ImGui::CalcTextSize("Filter").x * 0.5F,
+                 menuBar->Pos.y + menuBar->Size.y * 0.5F));
+    frame();
+    auto& popups = ImGui::GetCurrentContext()->OpenPopupStack;
+    check(!popups.empty() && popups.back().Window, "Filter menu did not open.");
+    auto* menu = popups.back().Window;
+    const ImVec2 menuItem(menu->DC.CursorStartPos.x + 20.0F,
+                          menu->DC.CursorStartPos.y + ImGui::GetTextLineHeight() * 0.5F);
+    io.AddMousePosEvent(menuItem.x, menuItem.y);
+    frame();
+    check(ImGui::GetCurrentContext()->HoveredId == menu->GetID("Map values..."),
+          "Map values menu item was not available.");
+    click(menuItem);
+    check(UIManagerTestAccess::valueMappingOpen(ui), "Map values menu item did not open the dialog.");
+    check(!ui.TryBeginAutomationEdit(), "Mapping dialog did not block automation edits.");
+    frame();
+    frame();
+    auto* dialog = ImGui::FindWindowByName("Map values");
+    check(dialog && dialog->Active, "Mapping dialog was not rendered.");
+    const auto previewId = ImHashStr("Canvas", 0, dialog->GetID("Value mapping curve"));
+    click(findItem(previewId, dialog->InnerRect, "curve preview"));
+    frame();
+    auto* editor = ImGui::FindWindowByName("Value mapping curve");
+    check(editor && editor->Active, "ImCurve editor did not open.");
+    for (int i = 0; i < 25; ++i) frame();
+    const ImVec2 point((editor->InnerRect.Min.x + editor->InnerRect.Max.x) * 0.5F,
+                       editor->InnerRect.Min.y + editor->InnerRect.GetHeight() * 0.25F);
+    io.AddMousePosEvent(point.x, point.y);
+    io.AddMouseWheelEvent(0, 4);
+    frame();
+    click(point);
+    click(point);
+    click(findItem(editor->GetID("#CLOSE"), editor->OuterRectClipped, "curve close"));
+    frame();
+    click(findItem(dialog->GetID("Apply"), dialog->InnerRect, "Apply"));
+    UIManagerTestAccess::awaitFilter(ui, grid, renderer);
+    const auto mapped = grid.GetElevationLayer().GetValues()[0];
+    check(mapped > 12000 && mapped < 22000 && ui.GetUndoStack().Size() == 1,
+          "Curve editing or fixed axis scaling did not map the active layer correctly.");
+    auto& history = UIManagerTestAccess::history(ui);
+    check(history.Undo() && grid.GetElevationLayer().GetValues()[0] == 0 &&
+          history.Redo() && grid.GetElevationLayer().GetValues()[0] > 1000,
+          "Interactive mapping undo/redo failed.");
+
+    UIManagerTestAccess::openValueMapping(ui);
+    frame();
+    frame();
+    const auto revision = grid.GetDocumentRevision();
+    click(findItem(dialog->GetID("Cancel"), dialog->InnerRect, "Cancel"));
+    check(!UIManagerTestAccess::valueMappingOpen(ui) && grid.GetDocumentRevision() == revision &&
+          ui.GetUndoStack().Size() == 1, "Cancel changed the document or history.");
 }
 
 void testAutomationUiGate() {
@@ -6320,6 +6653,7 @@ void testOperationsService() {
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool dataValueOnly = argc == 2 && std::string_view(argv[1]) == "--data-value";
     const bool pythonEditorOnly = argc == 2 && std::string_view(argv[1]) == "--python-editor";
     const bool pathPickerOnly = argc == 2 && std::string_view(argv[1]) == "--path-picker";
     const bool macroSetupOnly = argc == 2 && std::string_view(argv[1]) == "--macro-setup";
@@ -6333,6 +6667,7 @@ int main(int argc, char** argv) {
     const bool operationsOnly = argc == 2 && std::string_view(argv[1]) == "--operations-service";
     const bool automationGateOnly = argc == 2 && std::string_view(argv[1]) == "--automation-gate";
     const bool backgroundFiltersOnly = argc == 2 && std::string_view(argv[1]) == "--background-filters";
+    const bool valueMappingOnly = argc == 2 && std::string_view(argv[1]) == "--value-mapping";
     const bool backgroundBrushesOnly = argc == 2 && std::string_view(argv[1]) == "--background-brushes";
     const bool backgroundSelectionOnly = argc == 2 && std::string_view(argv[1]) == "--background-selection";
     const bool backgroundStampsOnly = argc == 2 && std::string_view(argv[1]) == "--background-stamps";
@@ -6357,7 +6692,11 @@ int main(int argc, char** argv) {
                         layerNamesOnly ? "Layer names" :
                         layerControlsOnly ? "Layer controls" : "Raster file dialog";
     try {
-        if (pythonEditorOnly) {
+        if (valueMappingOnly) {
+            testValueMappingDialog();
+        } else if (dataValueOnly) {
+            testAutomationDataValue();
+        } else if (pythonEditorOnly) {
             testPythonEditor();
         } else if (pathPickerOnly) {
             testPathPicker();

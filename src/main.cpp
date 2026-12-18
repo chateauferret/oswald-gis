@@ -277,6 +277,11 @@ int runApplication() {
         std::cerr << "Automation: " << message << '\n';
     }, [&ui] { return ui.TryBeginAutomationEdit(); }, [&ui] { ui.EndAutomationEdit(); },
        std::filesystem::canonical("/proc/self/exe").parent_path() / "oswald_native_worker");
+    automationHost.EnableDataValueInput();
+    automationHost.SetGeolocationQuery([&camera] {
+        const auto location = camera.GetCenterGeolocation();
+        return std::pair{location.x, location.y};
+    });
     ui.SetAutomationHost(&automationHost);
 #endif
     MemoryStatusBar memoryStatusBar;

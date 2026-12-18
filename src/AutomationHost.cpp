@@ -4,6 +4,9 @@
 #include "AutomationMutation.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -38,6 +41,96 @@ void Host::CheckOwner() const {
 const RunLog& Host::Diagnostics() const {
     CheckOwner();
     return diagnostics_;
+}
+
+void Host::EnableDataValueInput() {
+    CheckOwner();
+    if (Running()) throw std::logic_error("Configure input before starting an automation run.");
+    if (!acquire_) throw std::logic_error("Data value input requires UI gate callbacks.");
+    dataValueEnabled_ = true;
+}
+
+void Host::SetGeolocationQuery(ServerConnection::GeolocationQuery query) {
+    CheckOwner();
+    if (Running()) throw std::logic_error("Configure geolocation before starting an automation run.");
+    if (!query) throw std::invalid_argument("Geolocation query must not be empty.");
+    geolocation_ = std::move(query);
+}
+
+std::optional<Host::DataValuePrompt> Host::PendingDataValue() const {
+    return PendingInput();
+}
+
+std::optional<InputPrompt> Host::PendingInput() const {
+    CheckOwner();
+    if (!dataValue_ || dataValue_->completed) return std::nullopt;
+    return dataValue_->prompt;
+}
+
+void Host::BeginDataValue(Ownership::Session session, std::string_view id, InputPrompt prompt) {
+    if (dataValue_) throw OwnershipError(ErrorCode::Conflict, "An input dialog is already pending.");
+    if (prompt.kind == InputKind::Layers) {
+        const auto layers = operations_.DescribeLayers(maxInputOptions, maxFrameBytes);
+        std::size_t bytes = 0;
+        for (const auto& layer : layers) {
+            bytes += layer.name.size() + layer.id.size();
+            if (bytes > maxInputTextBytes)
+                throw OwnershipError(ErrorCode::Limit, "Layer choices exceed input limits.");
+            prompt.options.push_back({layer.name, layer.id});
+        }
+        if (prompt.options.empty())
+            throw OwnershipError(ErrorCode::Validation, "No layers are available.");
+    }
+    if (!acquire_()) throw OwnershipError(ErrorCode::Conflict, "The editor cannot currently open an input dialog.");
+    release_();
+    if (nextDataValueToken_ == std::numeric_limits<std::uint64_t>::max()) {
+        throw OwnershipError(ErrorCode::Limit, "Input request limit reached.");
+    }
+    prompt.token = ++nextDataValueToken_;
+    dataValue_ = DataValueRequest{session, std::string(id), std::move(prompt)};
+}
+
+void Host::CompleteDataValue(std::uint64_t token, std::optional<int> value) {
+    CompleteInput(token, value ? std::optional<InputValue>(std::int64_t(*value)) : std::nullopt);
+}
+
+void Host::CompleteInput(std::uint64_t token, std::optional<InputValue> value) {
+    CheckOwner();
+    if (!dataValue_ || dataValue_->completed || dataValue_->prompt.token != token) {
+        throw std::logic_error("Data value input is no longer pending.");
+    }
+    const auto& prompt = dataValue_->prompt;
+    if (value) {
+        if (prompt.kind == InputKind::FloatSlider) {
+            const auto* number = std::get_if<double>(&*value);
+            if (!number || !std::isfinite(*number) || *number < prompt.minimum || *number > prompt.maximum)
+                throw std::invalid_argument("Input float is outside the supported range.");
+        } else if (prompt.kind == InputKind::Choice || prompt.kind == InputKind::Layers) {
+            const auto* selected = std::get_if<std::vector<std::string>>(&*value);
+            if (!selected || (!prompt.multiple && selected->size() != 1) ||
+                selected->size() > prompt.options.size())
+                throw std::invalid_argument("Invalid input selection.");
+            std::set<std::string> seen;
+            const auto layers = prompt.kind == InputKind::Layers
+                ? operations_.DescribeLayers(maxInputOptions, maxFrameBytes)
+                : std::vector<SphericalGrid::LayerDescription>{};
+            for (const auto& item : *selected) {
+                if (!seen.insert(item).second || std::none_of(prompt.options.begin(), prompt.options.end(),
+                    [&](const auto& option) { return option.value == item; }))
+                    throw std::invalid_argument("Invalid input selection.");
+                if (prompt.kind == InputKind::Layers) {
+                    if (std::none_of(layers.begin(), layers.end(), [&](const auto& layer) { return layer.id == item; }))
+                        throw std::invalid_argument("Selected layer no longer exists.");
+                }
+            }
+        } else {
+            const auto* number = std::get_if<std::int64_t>(&*value);
+            if (!number || *number < prompt.minimum || *number > prompt.maximum)
+                throw std::invalid_argument("Input integer is outside the supported range.");
+        }
+    }
+    dataValue_->value = value;
+    dataValue_->completed = true;
 }
 
 CredentialPipe Host::Start(std::string client, Permission permission) {
@@ -79,12 +172,22 @@ void Host::Pump(ServerHandshake::Clock::time_point now) {
             ServerConnection::MutationDispatch dispatch;
             if (mutations_) {
                 dispatch = [this](auto session, auto id, auto method, auto params) {
+                    if (dataValue_ && method != "writer.release") {
+                        throw OwnershipError(ErrorCode::Conflict, "An input dialog is pending.");
+                    }
                     return mutations_->Dispatch(session, id, method, params);
+                };
+            }
+            ServerConnection::DataValueDispatch input;
+            if (dataValueEnabled_) {
+                input = [this](auto session, auto id, InputPrompt prompt) {
+                    BeginDataValue(session, id, std::move(prompt));
                 };
             }
             connections_.push_back(std::make_unique<ServerConnection>(
                 std::move(stream), *owner_, operations_, now, std::move(dispatch),
-                ApplicationConfig{preparationBudget_.Limit(), historyLimitBytes_}, &diagnostics_));
+                ApplicationConfig{preparationBudget_.Limit(), historyLimitBytes_}, &diagnostics_,
+                std::move(input), geolocation_));
             diagnostics_.Append("connection accepted");
         }
     } catch (const std::runtime_error& error) {
@@ -113,6 +216,22 @@ void Host::Pump(ServerHandshake::Clock::time_point now) {
     std::erase_if(connections_, [](const auto& connection) {
         return connection->State() == ConnectionState::Closed;
     });
+    if (dataValue_) {
+        const auto connection = std::find_if(connections_.begin(), connections_.end(), [this](const auto& item) {
+            return item->Session() == dataValue_->session;
+        });
+        if (connection == connections_.end()) {
+            dataValue_.reset();
+        } else if (dataValue_->completed) {
+            try {
+                (*connection)->CompleteInput(dataValue_->id, dataValue_->value);
+            } catch (const std::runtime_error& error) {
+                (*connection)->Close();
+                reporter_(std::string("Automation input reply failed: ") + error.what());
+            }
+            dataValue_.reset();
+        }
+    }
     if (mutations_) {
         try {
             mutations_->Poll([this](auto session, auto id, const auto& progress) {
@@ -136,6 +255,7 @@ void Host::Stop() {
     if (running && owner_) owner_->DisconnectAll();
     if (running) diagnostics_.Append("run stopping reason=stop");
     connections_.clear();
+    dataValue_.reset();
     mutations_.reset();
     owner_.reset();
     listener_.reset();

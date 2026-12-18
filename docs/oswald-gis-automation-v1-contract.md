@@ -26,8 +26,17 @@ dependency is introduced into the editor by this contract.
 | --- | --- | --- |
 | `project.info` | `session.project.info()` | No settings; document ID/revision, mesh revision, radius_km, metadata, active layer ID or null. |
 | `layers.list` | `session.layers.list()` | No settings; ordered immutable layer descriptions with ID, name, description, visibility, opacity, blend and palette names, datatype and site count. Order is explicitly top-to-bottom. |
+| `input.data_value` | `session.input.data_value(logarithmic=False)` | Interactive integer slider, [-32767, 32767], linear or logarithmic; cancel returns a `cancelled` error. |
+| `input.float_slider` | `session.input.float_slider(minimum, maximum, logarithmic=False)` | Floating-point slider with inclusive finite bounds. |
+| `input.integer_slider` | `session.input.integer_slider(minimum, maximum, logarithmic=False)` | Integer slider with inclusive signed 32-bit bounds. |
+| `input.integer_spin` | `session.input.integer_spin(minimum, maximum)` | Integer spin box with inclusive signed 32-bit bounds. |
+| `input.choice` | `session.input.choice(choices, multiple=False)` | Choose one or more provided strings, returned as a list. |
+| `input.layers` | `session.input.layers(multiple=False)` | Choose document layers, returned as a list of IDs. |
+| `input.geolocation` | `session.input.geolocation()` | Current view centre as geographic longitude and latitude in degrees; no dialog. |
+| `mapper.sample` | `session.mapper().sample(value)` | Evaluate a bounded native value-mapping curve without changing the document. |
 | `selection.clear` | `session.selection.clear(...)` | Mutation preconditions; zero all weights and set active=false, without changing layers. |
 | `selection.by_value` | `session.selection.by_value(...)` | `layer`, `minimum_ft`, `maximum_ft`, `feather_percent`; raw target values only; replace selection. |
+| `selection.by_radius` | `session.selection.by_radius(...)` | `longitude_deg`, `latitude_deg`, `radius_km`, `falloff_percent`; replace selection with one selection-brush dab. |
 | `brushes.fill` | `session.brushes.fill(...)` | `layer`, `brush="elevation"`, `parameters={Operation, Elevation}`; document selection only. |
 | `filters.apply` | `session.filters.apply(...)` | `layer`, `id="fill"`, `operation`, `value_ft`; document selection only. |
 
@@ -41,6 +50,44 @@ Project files retain numeric layer identities, but each load allocates a fresh
 document identity and fresh document-scoped handles. Handles from another open
 document or a previous load must not resolve. Live document IDs include a random
 process prefix so handles from earlier application runs are not reused.
+
+`input.data_value` is advertised only when the editor enables interactive input,
+including for read-only sessions. Its wire parameters are exactly
+`{"logarithmic": boolean}`. The response is deferred until the user accepts
+or cancels; the successful `result` is an integer. Only one input dialog may
+be pending per host, and a busy editor rejects it with `conflict`. Disconnect,
+document replacement, or stopping the run discards the pending dialog. Input
+does not mutate the document or require a writer lease.
+
+The other input operations share this lifecycle and are advertised with the
+same interactive-host capability. Slider wire parameters are exactly
+`minimum`, `maximum`, and boolean `logarithmic`; the spin box omits
+`logarithmic`. Bounds are inclusive and ordered; the initial value is zero
+clamped to the range. Choice parameters are exactly `choices` (a nonempty
+array of unique nonempty strings, no NUL) and boolean `multiple`; layer
+parameters contain only `multiple`. There are at most 256 options and 16384
+UTF-8 bytes of option text. Single selection starts with the first option;
+multiple selection starts empty. Responses contain a JSON number or array of
+selected strings, respectively. Layer choices are captured from the current
+document and return IDs rather than displayed names.
+
+`input.geolocation` is advertised independently when a camera provider is
+available, including to read-only sessions. It takes no parameters and returns
+`{"longitude_deg": number, "latitude_deg": number}`. Longitude is in
+[-180, 180), latitude is in [-90, 90], and coordinates match raster and
+selection APIs. The result is a snapshot of the live camera centre in the
+current globe or equirectangular view; it is not a document mutation.
+
+`mapper.sample` is advertised with query services, including to read-only
+sessions. It requires exactly `{"points": [...], "value": number}`. Each of
+1–256 points has exactly `input`, `output`, `interpolation`, and `control`.
+Coordinates and the sampled value are finite numbers in [-32767, 32767]; point
+inputs must be strictly increasing. Interpolation is `linear`, `square`, or
+`quadratic`; only quadratic points have a two-number `control`, whose input
+lies between the point and its successor. Other controls are null; the last
+point cannot have a control. The result is a number sampled by the same native
+ImCurve implementation used by the UI. No writer lease is needed, and no
+document state or history changes.
 
 All mutation settings include `document_id`, `expected_revision`,
 `expected_mesh_revision`, and `writer_lease_id` in their wire preconditions.
@@ -81,6 +128,7 @@ are nonempty opaque strings returned by queries.
 | --- | --- |
 | `selection.clear` | None. |
 | `selection.by_value` | `layer`, `minimum_ft`, `maximum_ft`, `feather_percent`. |
+| `selection.by_radius` | `longitude_deg`, `latitude_deg`, `radius_km`, `falloff_percent`. |
 | `brushes.fill` | `layer`, `brush` (exactly `"elevation"`), `parameters` (exactly `Operation`, `Elevation`). |
 | `filters.apply` | `layer`, `id` (exactly `"fill"`), `operation`, `value_ft`. |
 

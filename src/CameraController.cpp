@@ -160,6 +160,14 @@ glm::mat4 CameraController::GetModelMatrix() const {
     return pitch * yaw;
 }
 
+glm::dvec2 CameraController::GetCenterGeolocation() const {
+    const double longitude = projection_ == ViewProjection::Equirectangular
+        ? mapCenterLongitude_ - pi / 2.0 : -pi / 2.0 - static_cast<double>(yaw_);
+    const double latitude = projection_ == ViewProjection::Equirectangular
+        ? mapCenterLatitude_ : static_cast<double>(pitch_);
+    return {wrapLongitude(longitude) * 180.0 / pi, latitude * 180.0 / pi};
+}
+
 bool CameraController::Recenter(double cursorX, double cursorY,
                                 int viewportWidth, int viewportHeight) {
     if (viewportWidth <= 0 || viewportHeight <= 0 || !std::isfinite(cursorX) ||

@@ -1,0 +1,113 @@
+diff --git a/imcurve_editor.hpp b/imcurve_editor.hpp
+--- a/imcurve_editor.hpp
++++ b/imcurve_editor.hpp
+@@ -151,3 +151,13 @@ public:
++    void SetFixedViewport(ImCurveRect<T> viewport)
++    {
++        FixedViewport = viewport;
++    }
++
++    void SetPersistence(bool enabled)
++    {
++        Persistence = enabled;
++    }
++
+     void Draw(const char* label, ImVec2 size = {-1.0f, -1.0f}, const std::vector<T>& highlightedPoints = {})
+     {
+         if (!ImGui::FindSettingsHandler("ImCurve"))
+@@ -193,7 +203,7 @@ public:
+         {
+             IsLoaded = true;
+             auto settings = ImCurveEditorSettings.find(label);
+-            if (settings != ImCurveEditorSettings.end())
++            if (Persistence && settings != ImCurveEditorSettings.end())
+             {
+                 std::istringstream input{settings->second};
+                 ImCurve<T> curve;
+@@ -229,6 +239,10 @@ public:
+                 Viewport.Max.Y += T{1};
+             }
+         }
++        if (FixedViewport)
++        {
++            Viewport = *FixedViewport;
++        }
+         if (size.x < 0.0f || size.y < 0.0f)
+         {
+             size = {ImGui::GetContentRegionAvail().x, 72.0f};
+@@ -282,7 +296,7 @@ public:
+         if (editor)
+         {
+             ImCurve<T> curve = GetCurve();
+-            if (isHovered && io.MouseWheel != 0.0f)
++            if (!FixedViewport && isHovered && io.MouseWheel != 0.0f)
+             {
+                 ImCurveVec2<T> cursor = Unproject(io.MousePos, canvasMin, plotSize);
+                 T zoom = std::pow(1.1f, -io.MouseWheel);
+@@ -299,7 +313,7 @@ public:
+                     References = {hoveredReference};
+                     ImGui::OpenPopup("Point");
+                 }
+-                else
++                else if (!FixedViewport)
+                 {
+                     Edit = EditType_MoveCanvas;
+                     IsEditStarted = true;
+@@ -310,6 +324,11 @@ public:
+                 IsEditStarted = true;
+                 ImCurvePoint<T> point;
+                 point.Points[ImCurvePointType_Start] = Unproject(io.MousePos, canvasMin, plotSize);
++                if (FixedViewport)
++                {
++                    point.Points[ImCurvePointType_Start].X = std::clamp(point.Points[ImCurvePointType_Start].X, Viewport.Min.X, Viewport.Max.X);
++                    point.Points[ImCurvePointType_Start].Y = std::clamp(point.Points[ImCurvePointType_Start].Y, Viewport.Min.Y, Viewport.Max.Y);
++                }
+                 curve.Points.insert(std::lower_bound(curve.Points.begin(), curve.Points.end(), point), point);
+                 References.clear();
+                 Edit = EditType_None;
+@@ -360,6 +379,11 @@ public:
+                     ImCurveVec2<T>& value = curve.Points[point.Index].Points[point.Type];
+                     value.X += mouseDelta.X;
+                     value.Y += mouseDelta.Y;
++                    if (FixedViewport)
++                    {
++                        value.X = std::clamp(value.X, Viewport.Min.X, Viewport.Max.X);
++                        value.Y = std::clamp(value.Y, Viewport.Min.Y, Viewport.Max.Y);
++                    }
+                 }
+                 break;
+             }
+@@ -516,10 +540,13 @@ public:
+                 {
+                     History[HistoryIndex] = curve;
+                 }
+-                std::ostringstream output;
+-                output << GetCurve();
+-                ImCurveEditorSettings[label] = output.str();
+-                ImGui::MarkIniSettingsDirty();
++                if (Persistence)
++                {
++                    std::ostringstream output;
++                    output << GetCurve();
++                    ImCurveEditorSettings[label] = output.str();
++                    ImGui::MarkIniSettingsDirty();
++                }
+             }
+         }
+         ImDrawList* drawList = ImGui::GetWindowDrawList();
+@@ -682,5 +709,5 @@ private:
+     {
+         T x = (value.X - Viewport.Min.X) / Viewport.GetWidth();
+         T y = (value.Y - Viewport.Min.Y) / Viewport.GetHeight();
+-        return {canvasMin.x + kPadding + x * plotSize.x, canvasMin.y + kPadding + (1.0f - y) * plotSize.y};
++        return {static_cast<float>(canvasMin.x + kPadding + x * plotSize.x), static_cast<float>(canvasMin.y + kPadding + (1.0f - y) * plotSize.y)};
+     }
+@@ -696,6 +723,8 @@ private:
+     size_t HistoryIndex;
+     std::vector<Reference> References;
+     ImCurveRect<T> Viewport;
++    std::optional<ImCurveRect<T>> FixedViewport;
++    bool Persistence = true;
+     ImVec2 EditStart;
+     EditType Edit;
+     bool IsEditStarted;

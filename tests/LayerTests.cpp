@@ -77,8 +77,8 @@ void testLayerMetadataAndGridSynchronization() {
               grid.GetSnapshot()->GetVertices()[0].selectionWeight == 1.0F,
           "Selection data was stored in or changed the elevation layer.");
 
-    expectFailure<std::out_of_range>([&] { grid.SetActiveLayer("Missing"); },
-                                     "Grid accepted a layer name that does not exist.");
+    expectFailure<std::invalid_argument>([&] { grid.SetActiveLayer("Missing"); },
+                                         "Grid accepted a layer name that does not exist.");
 
     grid.InstallSnapshot(std::make_shared<const SphericalGridSnapshot>(
         GridOptions{1000, 0.0, 102}));
@@ -86,8 +86,11 @@ void testLayerMetadataAndGridSynchronization() {
               grid.GetElevationLayer().GetValues()[0] == 0.0F,
           "Installing a new mesh snapshot did not synchronize the elevation layer.");
     grid.SetLayerVisible("Elevation", false);
-    check(!grid.HasActiveLayer() && !grid.GetLayers()[0]->IsVisible(),
-          "Hiding the active layer did not deactivate it.");
+    check(grid.HasActiveLayer() && !grid.GetLayers()[0]->IsVisible(),
+          "Hiding the active layer changed its edit target.");
+    grid.SetElevations(std::vector<float>(grid.GetElevationLayer().GetValueCount(), 7.0F));
+    check(grid.GetElevationLayer().GetValues()[0] == 7.0F,
+          "The hidden active layer could not be edited.");
     grid.SetActiveLayer("Elevation");
     check(grid.HasActiveLayer() && grid.GetLayers()[0]->IsVisible(),
           "Activating a hidden layer did not make it visible.");
@@ -101,10 +104,20 @@ void testLayerMetadataAndGridSynchronization() {
     check(grid.GetDocumentId() != other.GetDocumentId() &&
               !other.IsLayerIdValid(descriptions[0].id),
           "A layer identity was accepted by a different document.");
-    expectFailure([&] { grid.RestoreLayerStates(other.GetLayerStates(), "Elevation"); },
-                  "A layer stack from another document was accepted.");
-    check(grid.IsLayerIdValid(descriptions[0].id),
-          "Rejecting a foreign layer stack changed the current document.");
+    const auto targetLayerId = descriptions[0].id;
+    const auto sourceLayerId = other.GetLayerDescriptions()[0].id;
+    other.SetElevations(std::vector<float>(other.GetElevationLayer().GetValueCount(), 42.0F));
+    other.GetElevationLayer().SetValidity(
+        std::vector<std::uint8_t>(other.GetElevationLayer().GetValueCount(), 0));
+    grid.RestoreLayerStates(other.GetLayerStates(), "Elevation");
+    const auto transferredLayerId = grid.GetLayerDescriptions()[0].id;
+    check(grid.GetElevationLayer().GetValues()[0] == 42.0F &&
+              !grid.IsLayerIdValid(targetLayerId) &&
+              !grid.IsLayerIdValid(sourceLayerId) &&
+              grid.IsLayerIdValid(transferredLayerId) &&
+              transferredLayerId != sourceLayerId &&
+              transferredLayerId.starts_with(grid.GetDocumentId() + ":L"),
+          "Cross-grid layer restore did not copy data with destination-owned identities.");
     auto& extra = grid.AddElevationLayer("Extra", "relief.map", "grayscale.map");
     check(grid.GetLayerDescriptions()[0].validityCount == 0 &&
               grid.GetLayerDescriptions()[0].siteCount == count,
@@ -176,7 +189,7 @@ void testDocumentRevisions() {
             "Layer visibility did not advance revision.");
     changed([&] { grid.DuplicateLayer("Terrain"); },
             "Layer duplication did not advance revision.");
-    changed([&] { grid.RemoveLayer("Terrain copy"); },
+    changed([&] { grid.RemoveLayer("Terrain Copy"); },
             "Layer removal did not advance revision.");
     changed([&] { grid.DeactivateActiveLayer(); }, "Deactivation did not advance revision.");
     const auto meshRevision = grid.GetMeshRevision();

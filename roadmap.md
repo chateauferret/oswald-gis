@@ -225,8 +225,6 @@ boundaries, script format, and build/test details.
 
    26.5. **Acceptance gate**. Use a small protocol test client to verify incompatible versions, malformed/oversized messages, unauthorized requests, queue limits, duplicate requests, and disconnect before/during/after commit. Confirm the UI does not block waiting for a client.
 
-   Passed 2026-12-15: full Debug build; all nine `automation`-labelled CTest suites passed five consecutive runs on X11 (45 successful executions). Real-socket clients exercise protocol/API major-version rejection, credentials, malformed/duplicate-field JSON, oversized/empty/truncated framing, a 128-request burst, and disconnect reconciliation; exact bounded queue/backpressure assertions also use deterministic streams. A client closes its socket inside an owner-thread commit callback; status after reconnect remains committed exactly once. One hundred pumps with a partial handshake took 272 microseconds against a one-second guard, with another authenticated client still serviceable. All 24 selected configuration/native/UI regressions passed on both X11 and the alternate Wayland/EGL path. The initial X11 `globe_renderer` failures were traced to asynchronous resize notifications: the test now waits for the requested window size before using framebuffer dimensions, preserving all pixel assertions. The renderer test then passed 20 consecutive X11 runs and 10 alternate-backend runs. See the [gate evidence and reproduction commands](./docs/oswald-gis-automation-v1-contract.md#requirement-265-acceptance-gate--passed-2026-12-15) for scope and limitations.
-
 27. **Python client, managed runner, and first end-to-end macro**.
 
    27.1. **Typed client**. Create a pure-Python `oswald` package with connection/session management, immutable descriptions, layer references, strict keyword settings, typed errors, and capability discovery. Default calls wait in the Python process, not the UI thread. Ship typing information and version compatibility tests.
@@ -249,4 +247,24 @@ boundaries, script format, and build/test details.
 
    28.4. **Acceptance gate**. Test cancellation at preparation and commit boundaries, no late commits after revocation, active-layer changes and handle invalidation, history correctness, UI responsiveness, and resource/log limits. This is the Linux macro MVP gate, before scientific interchange expansion.
 
-   Passed 2026-12-16: complete Debug build; all 11 automation-labelled CTest suites passed five consecutive X11 runs; the cancellation, history, UI, runner, Python, native-worker, and exprtk gate passed on X11 and Wayland. The gate covered preparation/commit cancellation, disconnect and Stop revocation, stale active-layer/mesh state, undo/redo and sequential macro-failure history, bounded resource/log behavior, runner forced-termination cleanup, UI responsiveness, and preserved scripted-brush behavior.
+29. **API methods for user input capture**
+
+   29.1. **Data value slider**. Brings up a dialog with a value slider which holds an elevation or data value in the range -32767 to +32767. Takes an optional boolean parameter which if TRUE presents a logarithmic instead of a linear scale. On OK returns that as an integer (it gets converted to float when sent to the GPU).
+
+   29.2. **Float slider**. Similar to the data value control (29.1) but takes a minimum and a maximum value and brings up a value slider covering the given range, On OK returns the selected value as a float.
+
+   29.3. **Integer slider**. Same as a float control (29.2), but captures and returns an integer.
+
+   29.4. **Integer spin box**. Same as an integer slider (29.3), but uses a spin box control instead of a slider.
+
+   29.5. **Choice selector**. Takes a list of string values and presents them as a list in a combo box. Takes an optional boolean parameter which if TRUE allows the selection of multiple items. Returns list of the selected string(s).
+
+   29.6. **Layer selector**. Same as 29.5, but doesn't take a list of strings; instead, combo box is populated with the names of layers in the document, and the control returns a list of the layer IDs selected.
+
+   29.7. **Geolocation selector**. An API call which returns the longitude and latitude of the geolocation at the centre of the globe.
+
+30. **Value mapping**. Add a menu item "Map values..." to the Filter menu. When invoked, it brings up a value mapping dialog which defines a mapping of input values to output values, and on OK applies that mapping to the active layer.
+
+   30.1. Onboard the ImCurve library (https://github.com/jsoulier/imcurve). Set input values on the horizontal, output values on the vertical access. Scale each access from -32767 to +32767.
+
+   30.2. Expose the value mapper function to the Python API for use in automation scripts. Have a function "mapper" which returns a mapper object, allow the script to add points to the mapper by calling a function on it with input and output values and optionally Bezier characteristics, and one more function that returns an output value for a given input value.

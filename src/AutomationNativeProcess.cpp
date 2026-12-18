@@ -217,14 +217,21 @@ void prepareChild() {
     MemoryBudget unused(std::numeric_limits<std::size_t>::max());
     const auto& settings = header.settings;
     const bool selection = settings.operation == NativeOperation::ClearSelection ||
-                           settings.operation == NativeOperation::SelectByValue;
+                           settings.operation == NativeOperation::SelectByValue ||
+                           settings.operation == NativeOperation::SelectByRadius;
     sendMessage(controlFd, {Outcome::Progress, 0, {}, NativeStage::Preparing});
     if (selection) {
         SelectionOperationInput input{unused.Reserve(0), snapshot, std::move(validity), {}, {}, 0, 0};
-        auto result = settings.operation == NativeOperation::ClearSelection
-            ? OperationsService::PrepareClearSelection(std::move(input))
-            : OperationsService::PrepareSelectionByValue(
+        auto result = [&]() {
+            if (settings.operation == NativeOperation::ClearSelection)
+                return OperationsService::PrepareClearSelection(std::move(input));
+            if (settings.operation == NativeOperation::SelectByRadius)
+                return OperationsService::PrepareSelectionByRadius(
+                    std::move(input), settings.longitude, settings.latitude,
+                    settings.radius, settings.feather);
+            return OperationsService::PrepareSelectionByValue(
                 std::move(input), settings.value, settings.maximum, settings.feather);
+        }();
         // A no-op clear still returns a fixed-size, validated result.
         if (result.after.empty()) result.after.resize(header.vertices, 0);
         sendMessage(controlFd, {Outcome::Progress, 0, {}, NativeStage::WritingOutput});
@@ -315,7 +322,8 @@ NativeResult PrepareInNativeProcess(
         throw std::invalid_argument("Invalid native process input validity.");
     }
     const bool selection = settings.operation == NativeOperation::ClearSelection ||
-                           settings.operation == NativeOperation::SelectByValue;
+                           settings.operation == NativeOperation::SelectByValue ||
+                           settings.operation == NativeOperation::SelectByRadius;
     const auto brushPath = std::filesystem::path(OSWALD_BRUSH_SCRIPT_DIR) / "elevation.toml";
     const auto scriptBytes = settings.operation == NativeOperation::Elevation
         ? std::filesystem::file_size(brushPath) : 0;

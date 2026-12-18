@@ -4,6 +4,7 @@ import math
 import os
 import secrets
 import string
+import sys
 import time
 from typing import Any, Mapping
 
@@ -39,7 +40,10 @@ def _decimal(value: object, field: str) -> str:
 def _number(value: object, field: str, minimum: float, maximum: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValidationError(f"{field} must be a number")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise ValidationError(f"{field} must be finite and in [{minimum:g}, {maximum:g}]") from exc
     if not math.isfinite(result) or result < minimum or result > maximum:
         raise ValidationError(f"{field} must be finite and in [{minimum:g}, {maximum:g}]")
     return result
@@ -141,6 +145,10 @@ class Session:
 
     def capabilities(self) -> tuple[str, ...]:
         return self.handshake.capabilities
+
+    def mapper(self) -> "Mapper":
+        self._require("mapper.sample")
+        return Mapper(self)
 
     def _require(self, capability: str) -> None:
         if capability not in self.handshake.capabilities:
@@ -294,6 +302,10 @@ class Session:
     def filters(self) -> "FiltersNamespace":
         return FiltersNamespace(self)
 
+    @property
+    def input(self) -> "InputNamespace":
+        return InputNamespace(self)
+
     def _record_progress_reply(self, reply: Mapping[str, Any]) -> bool:
         if reply.get("type") != "event" or reply.get("event") != "progress":
             return False
@@ -314,6 +326,153 @@ class Session:
                 )
                 self._progress_events.setdefault(target, []).append(event)
         return True
+
+
+class Mapper:
+    """A read-only value curve evaluated by the connected Oswald host."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+        self._points: list[dict[str, Any]] = []
+
+    def add_point(self, input_value: float, output_value: float, *,
+                  control: tuple[float, float] | None = None,
+                  interpolation: str = "linear") -> None:
+        x = _number(input_value, "input_value", -32767, 32767)
+        y = _number(output_value, "output_value", -32767, 32767)
+        if not isinstance(interpolation, str) or interpolation not in ("linear", "square", "quadratic"):
+            raise ValidationError("interpolation must be linear, square, or quadratic")
+        if len(self._points) >= 256:
+            raise ValidationError("a mapper may have at most 256 points")
+        if any(point["input"] == x for point in self._points):
+            raise ValidationError("mapping input values must be distinct")
+        wire_control = None
+        if control is not None:
+            if not isinstance(control, (tuple, list)) or len(control) != 2:
+                raise ValidationError("control must be an (input, output) pair")
+            if interpolation == "square":
+                raise ValidationError("square interpolation cannot have a control point")
+            wire_control = [_number(control[0], "control input", -32767, 32767),
+                            _number(control[1], "control output", -32767, 32767)]
+            interpolation = "quadratic"
+        elif interpolation == "quadratic":
+            raise ValidationError("quadratic interpolation requires a control point")
+        self._points.append({"input": x, "output": y, "interpolation": interpolation,
+                             "control": wire_control})
+        self._points.sort(key=lambda point: point["input"])
+
+    def sample(self, input_value: float) -> float:
+        value = _number(input_value, "input_value", -32767, 32767)
+        if not self._points:
+            raise ValidationError("the mapper needs at least one point")
+        for i, point in enumerate(self._points):
+            control = point["control"]
+            if control is not None and (i + 1 == len(self._points) or
+                                        not point["input"] <= control[0] <= self._points[i + 1]["input"]):
+                raise ValidationError("a control input must be between its point and the next point")
+        self._session._require("mapper.sample")
+        result = self._session._request("mapper.sample", {"points": self._points, "value": value})
+        if (isinstance(result, bool) or not isinstance(result, (int, float)) or
+                not -32767 <= result <= 32767):
+            raise ConnectionError("malformed mapper.sample reply")
+        return float(result)
+
+
+class InputNamespace:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def geolocation(self) -> tuple[float, float]:
+        self._session._require("input.geolocation")
+        result = self._session._request("input.geolocation", {})
+        if not isinstance(result, dict) or set(result) != {"longitude_deg", "latitude_deg"}:
+            raise ConnectionError("malformed input.geolocation reply")
+        longitude, latitude = result["longitude_deg"], result["latitude_deg"]
+        if (isinstance(longitude, bool) or not isinstance(longitude, (int, float)) or
+                not -180 <= longitude <= 180 or
+                isinstance(latitude, bool) or not isinstance(latitude, (int, float)) or
+                not -90 <= latitude <= 90):
+            raise ConnectionError("malformed input.geolocation reply")
+        return float(longitude), float(latitude)
+
+    def data_value(self, logarithmic: bool = False) -> int:
+        self._session._require("input.data_value")
+        if not isinstance(logarithmic, bool):
+            raise ValidationError("logarithmic must be a boolean")
+        result = self._session._request("input.data_value", {"logarithmic": logarithmic})
+        if isinstance(result, bool) or not isinstance(result, int) or not -32767 <= result <= 32767:
+            raise ConnectionError("malformed input.data_value reply")
+        return result
+
+    def float_slider(self, minimum: float, maximum: float, logarithmic: bool = False) -> float:
+        self._session._require("input.float_slider")
+        if not isinstance(logarithmic, bool):
+            raise ValidationError("logarithmic must be a boolean")
+        lower = _number(minimum, "minimum", -sys.float_info.max, sys.float_info.max)
+        upper = _number(maximum, "maximum", -sys.float_info.max, sys.float_info.max)
+        if lower > upper:
+            raise ValidationError("minimum must not exceed maximum")
+        result = self._session._request("input.float_slider", {
+            "minimum": lower, "maximum": upper, "logarithmic": logarithmic})
+        if (isinstance(result, bool) or not isinstance(result, (int, float)) or
+                not lower <= result <= upper or not math.isfinite(result)):
+            raise ConnectionError("malformed input.float_slider reply")
+        return float(result)
+
+    def _integer(self, method: str, minimum: int, maximum: int,
+                 logarithmic: bool | None = None) -> int:
+        self._session._require(method)
+        for value in (minimum, maximum):
+            if isinstance(value, bool) or not isinstance(value, int) or not -2147483648 <= value <= 2147483647:
+                raise ValidationError("integer bounds must be in [-2147483648, 2147483647]")
+        if minimum > maximum:
+            raise ValidationError("minimum must not exceed maximum")
+        params: dict[str, object] = {"minimum": minimum, "maximum": maximum}
+        if logarithmic is not None:
+            if not isinstance(logarithmic, bool):
+                raise ValidationError("logarithmic must be a boolean")
+            params["logarithmic"] = logarithmic
+        result = self._session._request(method, params)
+        if isinstance(result, bool) or not isinstance(result, int) or not minimum <= result <= maximum:
+            raise ConnectionError(f"malformed {method} reply")
+        return result
+
+    def integer_slider(self, minimum: int, maximum: int, logarithmic: bool = False) -> int:
+        if not isinstance(logarithmic, bool):
+            raise ValidationError("logarithmic must be a boolean")
+        return self._integer("input.integer_slider", minimum, maximum, logarithmic)
+
+    def integer_spin(self, minimum: int, maximum: int) -> int:
+        return self._integer("input.integer_spin", minimum, maximum)
+
+    def _selection(self, method: str, params: dict[str, object], multiple: bool,
+                   choices: list[str] | None = None) -> list[str]:
+        self._session._require(method)
+        if not isinstance(multiple, bool):
+            raise ValidationError("multiple must be a boolean")
+        result = self._session._request(method, params)
+        if (not isinstance(result, list) or len(result) > 256 or
+                any(not isinstance(item, str) or not item for item in result) or
+                len(set(result)) != len(result) or (not multiple and len(result) != 1) or
+                (choices is not None and any(item not in choices for item in result))):
+            raise ConnectionError(f"malformed {method} reply")
+        return result
+
+    def choice(self, choices: list[str], multiple: bool = False) -> list[str]:
+        self._session._require("input.choice")
+        if (not isinstance(choices, list) or not 1 <= len(choices) <= 256 or
+                any(not isinstance(item, str) or not item or "\0" in item for item in choices)):
+            raise ValidationError("choices must be a nonempty list of up to 256 nonempty strings")
+        try:
+            size = sum(len(item.encode("utf-8")) for item in choices)
+        except UnicodeEncodeError as exc:
+            raise ValidationError("choices must contain valid UTF-8") from exc
+        if size > 16 * 1024 or len(set(choices)) != len(choices):
+            raise ValidationError("choices must be unique and total at most 16384 UTF-8 bytes")
+        return self._selection("input.choice", {"choices": choices, "multiple": multiple}, multiple, choices)
+
+    def layers(self, multiple: bool = False) -> list[str]:
+        return self._selection("input.layers", {"multiple": multiple}, multiple)
 
 
 class ProjectNamespace:
@@ -405,6 +564,20 @@ class SelectionNamespace:
         return self._session._mutation("selection.by_value", {
             "layer": layer_id, "minimum_ft": minimum,
             "maximum_ft": maximum, "feather_percent": feather,
+        }, wait)
+
+    def by_radius(self, *, longitude_deg: float, latitude_deg: float, radius_km: float,
+                  falloff_percent: float, wait: bool = True) -> MutationResult | Job:
+        self._session._require("selection.by_radius")
+        longitude = _number(longitude_deg, "longitude_deg", -180.0, 180.0)
+        latitude = _number(latitude_deg, "latitude_deg", -90.0, 90.0)
+        radius = _number(radius_km, "radius_km", 0.0, math.inf)
+        if radius == 0:
+            raise ValidationError("radius_km must be positive")
+        falloff = _number(falloff_percent, "falloff_percent", 0.0, 100.0)
+        return self._session._mutation("selection.by_radius", {
+            "longitude_deg": longitude, "latitude_deg": latitude,
+            "radius_km": radius, "falloff_percent": falloff,
         }, wait)
 
     def info(self) -> SelectionInfo:

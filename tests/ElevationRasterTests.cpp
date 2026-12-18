@@ -11,9 +11,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -230,19 +232,34 @@ void testExport() {
     grid.AddElevationLayer("Excluded upper layer", "default.map", "grayscale.map");
     grid.SetElevations(std::vector<float>(values.size(), -32767));
     grid.SetActiveLayer("Offset");
+    std::vector<std::string> sampleMismatches;
     for (const auto* extension : {".png", ".bmp", ".tga", ".tif", ".tiff", ".TIF", ".TIFF"}) {
         const auto path = temporary.path / (std::string("export") + extension);
         ElevationRaster::Export(path, grid, 64, 32);
         const auto image = ElevationRaster::Load(path);
-        const auto checkSample = [&](double u, double v, float elevation) {
+        const auto checkSample = [&](double u, double v, float elevation,
+                                     const char* sampleName) {
             const float expected = (elevation + 32767) / 65534;
-            check(std::abs(image.SampleLuminosity(u, v) - expected) <= 1.0F / 255,
-                  "Export orientation, signed mapping or cumulative elevation was incorrect.");
+            const float actual = image.SampleLuminosity(u, v);
+            constexpr float tolerance = 1.0F / 255;
+            if (std::abs(actual - expected) > tolerance) {
+                std::ostringstream message;
+                const float actualElevation = actual * 65534.0F - 32767.0F;
+                message << "Export sample mismatch for " << path.filename().string()
+                        << " at " << sampleName << " (u=" << u << ", v=" << v
+                        << "): source elevation=" << std::setprecision(9) << elevation
+                        << ", expected luminosity=" << expected
+                        << ", actual luminosity=" << actual
+                        << ", elevation error=" << actualElevation - elevation
+                        << ", normalized scale=" << actual / expected
+                        << ", tolerance=" << tolerance;
+                sampleMismatches.push_back(message.str());
+            }
         };
-        checkSample(0.25, 0.25, 11000);
-        checkSample(0.75, 0.25, 31000);
-        checkSample(0.25, 0.75, -31000);
-        checkSample(0.75, 0.75, -9000);
+        checkSample(0.25, 0.25, 11000, "north-west");
+        checkSample(0.75, 0.25, 31000, "north-east");
+        checkSample(0.25, 0.75, -31000, "south-west");
+        checkSample(0.75, 0.75, -9000, "south-east");
         const auto paths = ElevationRaster::ExportPaths(path);
         if (paths.size() > 1) {
             check(paths.size() == 3 && paths[1].extension() == ".tfw" &&
@@ -262,6 +279,15 @@ void testExport() {
                   xml.find("dataAxisToSRSAxisMapping=\"2,1\"") != std::string::npos,
                   "TIFF sidecar must declare WGS84 with longitude-first raster coordinates.");
         }
+    }
+    if (!sampleMismatches.empty()) {
+        std::ostringstream message;
+        message << "Elevation export/re-import sample mismatches ("
+                << sampleMismatches.size() << "):";
+        for (const auto& mismatch : sampleMismatches) {
+            message << "\n  " << mismatch;
+        }
+        throw std::runtime_error(message.str());
     }
     const auto blockedPath = temporary.path / "blocked.tif";
     const auto blockedOutputs = ElevationRaster::ExportPaths(blockedPath);

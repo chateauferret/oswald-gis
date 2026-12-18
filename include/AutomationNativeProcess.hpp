@@ -10,7 +10,9 @@
 
 namespace automation {
 
-enum class NativeOperation : std::uint32_t { ClearSelection, SelectByValue, Elevation, Fill };
+enum class NativeOperation : std::uint32_t {
+    ClearSelection, SelectByValue, Elevation, Fill, SelectByRadius
+};
 
 struct NativeSettings {
     NativeOperation operation = NativeOperation::ClearSelection;
@@ -20,6 +22,9 @@ struct NativeSettings {
     double value = 0;
     double maximum = 0;
     double feather = 0;
+    double longitude = 0;
+    double latitude = 0;
+    double radius = 0;
 };
 
 struct NativeResult {

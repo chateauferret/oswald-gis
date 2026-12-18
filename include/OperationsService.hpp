@@ -107,6 +107,9 @@ public:
     static PreparedSelectionOperation PrepareClearSelection(SelectionOperationInput input);
     static PreparedSelectionOperation PrepareSelectionByValue(
         SelectionOperationInput input, double lower, double upper, double featherPercent);
+    static PreparedSelectionOperation PrepareSelectionByRadius(
+        SelectionOperationInput input, double longitudeDeg, double latitudeDeg,
+        double radiusKm, double falloffPercent);
     static std::size_t SelectionHistoryBytes(const PreparedSelectionOperation& prepared);
     OperationResult CommitSelection(PreparedSelectionOperation prepared, std::size_t historyLimit);
     std::size_t TerrainPreparationBytes(std::string_view targetId) const;

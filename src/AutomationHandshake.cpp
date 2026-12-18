@@ -52,10 +52,11 @@ constexpr std::string_view unauthorizedReply =
 ServerHandshake::ServerHandshake(std::unique_ptr<ByteStream> stream, Ownership& ownership,
                                  Clock::time_point acceptedAt, bool queriesAvailable,
                                  bool mutationsAvailable, std::optional<ApplicationConfig> config,
-                                 bool runLogAvailable)
+                                 bool runLogAvailable, bool inputAvailable, bool geolocationAvailable)
     : stream_(std::move(stream)), ownership_(ownership), deadline_(acceptedAt + handshakeTimeout),
       queriesAvailable_(queriesAvailable), mutationsAvailable_(mutationsAvailable), config_(config),
-      runLogAvailable_(runLogAvailable) {
+      runLogAvailable_(runLogAvailable), inputAvailable_(inputAvailable),
+      geolocationAvailable_(geolocationAvailable) {
     if (!stream_) throw std::invalid_argument("Handshake requires a stream.");
     if (mutationsAvailable_ && !config_) {
         throw std::invalid_argument("Mutation discovery requires configured memory limits.");
@@ -104,10 +105,17 @@ void ServerHandshake::Process(std::string_view message) {
             capabilities.push_back("brushes.describe");
             capabilities.push_back("filters.list");
             capabilities.push_back("filters.describe");
+            capabilities.push_back("mapper.sample");
         }
+        if (inputAvailable_) {
+            for (const auto* capability : {"input.data_value", "input.float_slider",
+                    "input.integer_slider", "input.integer_spin", "input.choice", "input.layers"})
+                capabilities.push_back(capability);
+        }
+        if (geolocationAvailable_) capabilities.push_back("input.geolocation");
         if (mutationsAvailable_ && ownership_.GrantedPermission() == Permission::Writer) {
             for (const auto* capability : {"writer.acquire", "writer.release", "selection.clear",
-                    "selection.by_value", "brushes.fill", "filters.apply"}) {
+                    "selection.by_value", "selection.by_radius", "brushes.fill", "filters.apply"}) {
                 capabilities.push_back(capability);
             }
         }

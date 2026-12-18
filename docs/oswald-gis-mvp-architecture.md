@@ -887,6 +887,22 @@ Final elevations are clamped to `[-32767, 32767] m` after feathering. Apply reco
 one undoable edit on the active elevation layer; redo restores the exact same
 random result. Zero amplitude is a no-op. Cancel/Escape discards pending edits.
 
+### Value mapping
+
+`Filter -> Map values...` uses the Unlicense-licensed ImCurve editor to map input values (horizontal) to
+output values (vertical), both from -32767 to +32767. The initial curve is the
+identity. Click the preview to open the ImCurve editor; double-click to add a
+point, drag points, right-click a point to change its interpolation, and use
+Delete to remove selected points. Close the curve editor and select Apply.
+Inputs outside the first and last points use the nearest endpoint. Points must
+have distinct input values.
+
+The mapping applies to the active elevation layer in the background. An active
+selection blends the mapped value by its weight; no-data vertices are preserved.
+Apply creates one undoable edit if anything changes, and Cancel makes no
+document changes. The curve is reset to identity when the dialog is reopened.
+When the GPU backend is selected, this filter still computes on the CPU.
+
 ### 9.2 Basin Filling
 
 `Filter -> Erosion -> Fill basins...` immediately runs the spherical priority-flood

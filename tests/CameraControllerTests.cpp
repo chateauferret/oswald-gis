@@ -153,6 +153,45 @@ void testEquirectangularNavigation() {
         "Equirectangular horizontal panning did not wrap around the world.");
 }
 
+void testCenterGeolocation() {
+    CameraController camera;
+    auto location = camera.GetCenterGeolocation();
+    check(std::abs(location.x + 90) < 1e-10 && std::abs(location.y) < 1e-10,
+          "Default globe centre is incorrect.");
+    camera.HandleMouseButton(true, 400, 300, 1, 800, 600, false, false);
+    camera.HandleCursorPosition(600, 400, true, false);
+    location = camera.GetCenterGeolocation();
+    const glm::vec3 point = glm::normalize(glm::vec3(
+        glm::inverse(camera.GetModelMatrix()) * glm::vec4(0, -1, 0, 0)));
+    const auto expectedLongitude = glm::degrees(std::atan2(point.y, point.x));
+    const auto expectedLatitude = glm::degrees(std::atan2(point.z, std::hypot(point.x, point.y)));
+    check(std::abs(location.x - expectedLongitude) < 1e-4 &&
+          std::abs(location.y - expectedLatitude) < 1e-4,
+          "Rotated globe centre does not match the visible surface.");
+    camera.SetAutoSpin(true);
+    const auto previous = location.x;
+    camera.Update(1);
+    check(std::abs(camera.GetCenterGeolocation().x - previous) > 1,
+          "Globe auto-spin did not update centre longitude.");
+    camera.Reset();
+    camera.SetAutoSpin(false);
+    camera.SetProjection(ViewProjection::Equirectangular);
+    camera.HandleMouseButton(true, 400, 200, 1, 800, 400, false, false);
+    camera.HandleCursorPosition(500, 300, true, false);
+    location = camera.GetCenterGeolocation();
+    check(std::abs(location.x + 135) < 1e-10 && std::abs(location.y - 45) < 1e-10,
+          "Map centre does not use geographic longitude and latitude.");
+    camera.HandleCursorPosition(500, 10000, true, false);
+    check(std::abs(camera.GetCenterGeolocation().y - 90) < 1e-10,
+          "Map pole latitude is incorrect.");
+    camera.SetAutoSpin(true);
+    camera.SetSpinRate(360);
+    camera.Update(1);
+    location = camera.GetCenterGeolocation();
+    check(location.x >= -180 && location.x < 180 && std::abs(location.x + 135) < 1e-3,
+          "Map longitude did not wrap after spinning.");
+}
+
 } // namespace
 
 int main() {
@@ -163,6 +202,7 @@ int main() {
         testLeftButtonDoesNotPan();
         testDoubleClickRecentering();
         testEquirectangularNavigation();
+        testCenterGeolocation();
         std::cout << "Camera controller tests passed.\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

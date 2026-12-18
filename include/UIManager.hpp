@@ -42,6 +42,7 @@ class ManagedRunner;
 }
 
 class RasterImportCommand;
+struct ValueMappingEditor;
 struct GLFWwindow;
 
 class UIManager {
@@ -71,7 +72,7 @@ public:
         return OperationsService(grid, renderer, undoStack_);
     }
     bool IsBrushActive() const {
-        return !automationEditActive_ && !filterFuture_.valid() && !gpuFuture_.valid() && (pasteActive_ || transformMode_ != TransformMode::None ||
+        return !automationEditActive_ && !valueMappingOpen_ && !filterFuture_.valid() && !gpuFuture_.valid() && (pasteActive_ || transformMode_ != TransformMode::None ||
                stampActive_ || brushTools_.IsActive() ||
                selectionMode_ != SelectionMode::None);
     }
@@ -238,6 +239,7 @@ private:
     void RenderSelectionPanel();
     void RenderValueSelectionDialog(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderFillFilterDialog(SphericalGrid& grid, GlobeRenderer& renderer);
+    void RenderValueMappingDialog(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderInciseFlowDialog(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderPrecipitonDialog(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderThermalWeatheringDialog(SphericalGrid& grid, GlobeRenderer& renderer);
@@ -309,6 +311,7 @@ private:
     bool SaveMacroEditor(bool force = false, bool replace = false);
     bool LoadMacroEditorFile(const std::filesystem::path& path);
     void PollManagedMacro();
+    void RenderAutomationDataValue();
     void StartManagedMacro();
     void LaunchManagedMacro();
     void StartMacroSetup(bool install);
@@ -318,7 +321,8 @@ private:
     void StopManagedMacro();
     bool RenderPathInput(const char* label, std::string& value, bool directory,
                          bool allowNewDirectory = false, int flags = 0,
-                         const char* extensionFilter = nullptr);
+                         const char* extensionFilter = nullptr,
+                         float trailingItemWidth = 0.0F);
 
     std::filesystem::path projectPath_;
     RasterFileBrowser pathBrowser_;
@@ -388,6 +392,13 @@ private:
     std::string pythonSettingsError_;
     bool pythonDiscoveryAttempted_ = false;
     automation::Host* automationHost_ = nullptr;
+    std::optional<std::uint64_t> dataValuePromptToken_;
+    int dataValuePromptValue_ = 0;
+    std::int64_t inputIntegerValue_ = 0;
+    double inputFloatValue_ = 0;
+    std::vector<std::uint8_t> inputSelected_;
+    std::string inputError_;
+    bool inputComboOpen_ = false;
     std::unique_ptr<automation::ManagedRunner> managedRunner_;
     BrushToolManager brushTools_;
     unsigned int selectedBrushControl_ = 0;
@@ -410,6 +421,9 @@ private:
     bool fillFilterOpen_ = false;
     FillFilterSettings pendingFillSettings_;
     std::string fillFilterError_;
+    bool valueMappingOpen_ = false;
+    std::unique_ptr<ValueMappingEditor> valueMappingEditor_;
+    std::string valueMappingError_;
     std::string fillBasinsError_;
     bool fillBasinsErrorOpen_ = false;
     bool inciseFlowOpen_ = false;

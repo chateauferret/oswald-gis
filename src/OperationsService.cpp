@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <numbers>
 #include <stdexcept>
 #include <utility>
 
@@ -283,6 +284,28 @@ PreparedSelectionOperation OperationsService::PrepareSelectionByValue(
         }
     }
     auto before = selectionWeightsOf(*input.snapshot);
+    const bool changed = !input.snapshot->HasSelection() || before != after;
+    return {std::move(input), std::move(before), std::move(after), true, changed, true};
+}
+
+PreparedSelectionOperation OperationsService::PrepareSelectionByRadius(
+    SelectionOperationInput input, double longitudeDeg, double latitudeDeg,
+    double radiusKm, double falloffPercent) {
+    if (!input.snapshot) throw std::invalid_argument("Selection input has no snapshot.");
+    if (!std::isfinite(longitudeDeg) || longitudeDeg < -180 || longitudeDeg > 180 ||
+        !std::isfinite(latitudeDeg) || latitudeDeg < -90 || latitudeDeg > 90) {
+        throw std::invalid_argument("Selection longitude or latitude is invalid.");
+    }
+    const double longitude = longitudeDeg * std::numbers::pi / 180.0;
+    const double latitude = latitudeDeg * std::numbers::pi / 180.0;
+    const double radial = std::cos(latitude);
+    const glm::dvec3 center(radial * std::cos(longitude), radial * std::sin(longitude),
+                            std::sin(latitude));
+    auto before = selectionWeightsOf(*input.snapshot);
+    std::vector<float> after(before.size(), 0.0F);
+    RadiusSelectionTool tool;
+    tool.Apply(*input.snapshot, center, after,
+               {BrushDistanceUnit::Kilometres, radiusKm, falloffPercent});
     const bool changed = !input.snapshot->HasSelection() || before != after;
     return {std::move(input), std::move(before), std::move(after), true, changed, true};
 }

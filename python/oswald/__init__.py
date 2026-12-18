@@ -1,6 +1,6 @@
 """Pure-Python automation client for Oswald GIS."""
 
-from .client import connect
+from .client import Mapper, connect
 from .errors import (
     OswaldError,
     ValidationError,
@@ -28,7 +28,7 @@ from .types import (
 )
 
 __all__ = [
-    "connect", "OswaldError", "ValidationError", "CapabilityError",
+    "connect", "Mapper", "OswaldError", "ValidationError", "CapabilityError",
     "StaleHandleError", "ConflictError", "OperationError", "CancelledError",
     "ConnectionError", "ConnectionProfile", "Handshake", "Job", "LayerDescription",
     "LayerRef", "MutationResult", "BrushDescription", "FilterDescription", "SelectionInfo", "ProgressEvent",

@@ -88,6 +88,58 @@ void testGlobalApplicationAndClamping() {
     check(result[0] == -32767.0F, "Fill filter did not clamp the lower elevation bound.");
 }
 
+void testValueMapping() {
+    SphericalGrid model({1000, 0.0, 92});
+    const auto size = model.GetSnapshot()->GetVertices().size();
+    std::vector<float> elevations(size, 0.0F);
+    elevations[0] = -32767.0F;
+    elevations[1] = -50.0F;
+    elevations[2] = 50.0F;
+    elevations[3] = 32767.0F;
+    auto snapshot = model.GetSnapshot();
+    ValueMappingFilter identity(ValueMappingFilter::IdentityCurve());
+    check(identity.Apply(*snapshot, elevations) == elevations, "Identity mapping changed values.");
+
+    ImCurve<double> curve;
+    ImCurvePoint<double> a, b;
+    a.Points[ImCurvePointType_Start] = {-100, 100};
+    b.Points[ImCurvePointType_Start] = {100, -100};
+    curve.Points = {a, b};
+    ValueMappingFilter linear(curve);
+    auto result = linear.Apply(*snapshot, elevations);
+    check(result[0] == 100 && result[1] == 50 && result[2] == -50 && result[3] == -100,
+          "Mapping did not interpolate or extend its endpoints.");
+
+    std::vector<float> weights(size, 1.0F);
+    weights[1] = 0.5F;
+    weights[2] = 0;
+    model.SetSelectionWeights(weights);
+    snapshot = model.GetSnapshot();
+    std::vector<std::uint8_t> validity(size, 1);
+    validity[3] = 0;
+    result = linear.Apply(*snapshot, elevations, validity);
+    check(result[0] == 100 && result[1] == 0 && result[2] == 50 && result[3] == 32767,
+          "Mapping did not preserve no-data or blend selection weights.");
+
+    curve.Points[0].SetInterpolationType(ImCurveInterpolationType_Square, curve.Points[1]);
+    result = ValueMappingFilter(curve).Apply(*model.GetSnapshot(), elevations);
+    check(result[1] == 25, "Square interpolation was not applied.");
+    curve.Points[0].SetInterpolationType(ImCurveInterpolationType_Quadratic, curve.Points[1]);
+    curve.Points[0].Points[ImCurvePointType_Control] = {0, 100};
+    result = ValueMappingFilter(curve).Apply(*model.GetSnapshot(), elevations);
+    check(std::abs(result[1] - 18.75F) < 0.001F, "Quadratic interpolation was not applied.");
+
+    auto invalid = curve;
+    invalid.Points[0].Points[ImCurvePointType_Control].Y = 32768;
+    expectInvalid([&] { ValueMappingFilter filter(invalid); }, "Mapping accepted an out-of-range control.");
+    invalid = curve;
+    invalid.Points[1].Points[ImCurvePointType_Start].X = -100;
+    expectInvalid([&] { ValueMappingFilter filter(invalid); }, "Mapping accepted duplicate inputs.");
+    expectInvalid([&] { ValueMappingFilter filter({}); }, "Mapping accepted an empty curve.");
+    expectInvalid([&] { linear.Apply(*snapshot, elevations, std::span(validity).first(1)); },
+                  "Mapping accepted a mismatched validity mask.");
+}
+
 void testValidationAndPluginRegistration() {
     SphericalGrid model({1000, 0.0, 93});
     const auto snapshot = model.GetSnapshot();
@@ -1165,6 +1217,7 @@ int main() {
     try {
         testFillOperationsAndSelectionWeights();
         testGlobalApplicationAndClamping();
+        testValueMapping();
         testValidationAndPluginRegistration();
         testSphericalFillBasins();
         testFillBasinsSelectionAndValidation();

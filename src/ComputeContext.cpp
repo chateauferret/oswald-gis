@@ -496,6 +496,7 @@ std::vector<float> ComputeContext::ApplyFilter(
         throw std::invalid_argument("Filter validity must contain one boolean per vertex.");
     }
     if (std::find(validity.begin(), validity.end(), 0) != validity.end() ||
+        dynamic_cast<const ValueMappingFilter*>(&filter) != nullptr ||
         dynamic_cast<const FillBasinsFilter*>(&filter) != nullptr ||
         dynamic_cast<const InciseFlowFilter*>(&filter) != nullptr) {
         return filter.Apply(*snapshot, elevations, validity);

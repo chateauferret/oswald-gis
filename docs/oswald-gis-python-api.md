@@ -87,14 +87,16 @@ No silent active-layer substitution, ignored settings, or automatic overwrite.
 | :--- | :--- | :--- |
 | Project | `info`, `open`, `save`, `set_metadata` | Open is a lifecycle boundary; save is an external side effect. Initial coverage may be read-only. |
 | Layers | `list`, `find`, `create_elevation`, `duplicate`, `rename`, `set_properties`, `move`, `delete`, `merge_down` | Explicit identities; retain final-layer protection and native blend/visibility rules. |
-| Selection | `info`, `clear`, `invert`, `by_value`, `radius`, `polygon` | Shared document mask; explicit replace/add/subtract behavior and feathering. |
+| Selection | `info`, `clear`, `invert`, `by_value`, `by_radius`, `polygon` | Shared document mask; explicit replace/add/subtract behavior and feathering. |
 | Brushes | `list`, `describe`, `fill`, `dab` | Resolve stable library IDs; validate declared parameters; do not mutate UI parameter drafts. |
 | Filters | `list`, `describe`, `apply` | Native filter IDs/settings; explicit target and backend policy. |
+| Mapper | `session.mapper()`, `add_point`, `sample` | Evaluate a user-defined value curve using native interpolation. |
 | Mesh | `refine`, `coarsen`, `optimise` | Native topology constraints; revisions invalidate mesh-indexed artifacts. |
 | Terrain | `export_raster`, `import_raster` | Scientific numeric interchange with explicit geography, units, validity, and target semantics. |
 | Export | `data`, `image`, `layer` | Distinguish cumulative numeric data, colourmapped artwork, and raw layer output; preserve existing format limits. |
 | Jobs | `get`, `cancel` | Progress, status, result, and cooperative native cancellation. |
 | History | `transaction`; later `undo`, `redo` | Only eligible operations; automation cannot change history concurrently with its own running job. |
+| Input | `data_value`, `float_slider`, `integer_slider`, `integer_spin`, `choice`, `layers`, `geolocation` | Interactive controls and current view centre; sliders support optional logarithmic scaling. |
 | Logging | `log`, `progress` | Bounded messages routed to the run panel. |
 
 This is a target surface, not a commitment to implement all operations in v1.

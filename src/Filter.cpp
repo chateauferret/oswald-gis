@@ -285,6 +285,71 @@ std::vector<float> FillFilter::Apply(const SphericalGridSnapshot& grid,
     return result;
 }
 
+ImCurve<double> ValueMappingFilter::IdentityCurve() {
+    ImCurve<double> curve;
+    ImCurvePoint<double> first, last;
+    first.Points[ImCurvePointType_Start] = {minimumElevation, minimumElevation};
+    last.Points[ImCurvePointType_Start] = {maximumElevation, maximumElevation};
+    curve.Points = {first, last};
+    return curve;
+}
+
+ValueMappingFilter::ValueMappingFilter(ImCurve<double> curve) : curve_(std::move(curve)) {
+    if (curve_.Points.empty()) throw std::invalid_argument("The mapping needs at least one point.");
+    const auto inRange = [](double value) {
+        return std::isfinite(value) && value >= minimumElevation && value <= maximumElevation;
+    };
+    for (std::size_t i = 0; i < curve_.Points.size(); ++i) {
+        const auto& point = curve_.Points[i];
+        const auto& start = point.Points[ImCurvePointType_Start];
+        if (!inRange(start.X) || !inRange(start.Y) ||
+            (i && start.X <= curve_.Points[i - 1].Points[ImCurvePointType_Start].X)) {
+            throw std::invalid_argument("Mapping points must be in [-32767, 32767] with distinct input values.");
+        }
+        if (point.InterpolationType != ImCurveInterpolationType_Linear &&
+            point.InterpolationType != ImCurveInterpolationType_Square &&
+            point.InterpolationType != ImCurveInterpolationType_Quadratic) {
+            throw std::invalid_argument("Invalid mapping interpolation.");
+        }
+        if (point.InterpolationType == ImCurveInterpolationType_Quadratic && i + 1 < curve_.Points.size()) {
+            const auto& control = point.Points[ImCurvePointType_Control];
+            const auto& next = curve_.Points[i + 1].Points[ImCurvePointType_Start];
+            if (!point.HasControl() || !inRange(control.X) || !inRange(control.Y) ||
+                control.X < start.X || control.X > next.X) {
+                throw std::invalid_argument("Mapping control points must be in range and between their input points.");
+            }
+        } else if (point.HasControl()) {
+            throw std::invalid_argument("Unexpected mapping control point.");
+        }
+    }
+}
+
+double ValueMappingFilter::Sample(double value) const {
+    if (!std::isfinite(value) || value < minimumElevation || value > maximumElevation) {
+        throw std::invalid_argument("Mapping input must be finite and in [-32767, 32767].");
+    }
+    const double mapped = curve_.Sample(value);
+    if (!std::isfinite(mapped)) throw std::runtime_error("Mapping produced a non-finite value.");
+    return mapped;
+}
+
+std::vector<float> ValueMappingFilter::Apply(const SphericalGridSnapshot& grid,
+                                             std::span<const float> elevations,
+                                             std::span<const std::uint8_t> validity) const {
+    validateFilterElevations(grid, elevations, "Value mapping", validity);
+    std::vector<float> result(elevations.begin(), elevations.end());
+    const auto& vertices = grid.GetVertices();
+    for (std::size_t i = 0; i < result.size(); ++i) {
+        if (!hasData(validity, i)) continue;
+        const double current = elevations[i];
+        const double mapped = Sample(current);
+        const double weight = grid.HasSelection() ? vertices[i].selectionWeight : 1.0;
+        result[i] = static_cast<float>(std::clamp(current + (mapped - current) * weight,
+                                                   double(minimumElevation), double(maximumElevation)));
+    }
+    return result;
+}
+
 std::vector<float> FillBasinsFilter::Apply(const SphericalGridSnapshot& grid,
                                           std::span<const float> elevations,
     std::span<const std::uint8_t> validity) const {

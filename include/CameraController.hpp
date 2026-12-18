@@ -22,6 +22,8 @@ public:
     ViewProjection GetProjection() const { return projection_; }
     double GetMapCenterLongitude() const { return mapCenterLongitude_; }
     double GetMapCenterLatitude() const { return mapCenterLatitude_; }
+    // Geographic longitude and latitude in degrees, matching raster coordinates.
+    glm::dvec2 GetCenterGeolocation() const;
 
     glm::mat4 GetModelMatrix() const;
     float GetZoom() const { return zoom_; }

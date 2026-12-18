@@ -2,6 +2,8 @@
 
 #include "SphericalGrid.hpp"
 
+#include <imcurve.hpp>
+
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -45,6 +47,21 @@ public:
 
 private:
     FillFilterSettings settings_;
+};
+
+class ValueMappingFilter final : public Filter {
+public:
+    explicit ValueMappingFilter(ImCurve<double> curve);
+    static ImCurve<double> IdentityCurve();
+    double Sample(double value) const;
+    std::unique_ptr<Filter> Clone() const override { return std::make_unique<ValueMappingFilter>(*this); }
+    std::string_view GetName() const override { return "Map values"; }
+    std::vector<float> Apply(const SphericalGridSnapshot& grid,
+                             std::span<const float> elevations,
+                             std::span<const std::uint8_t> validity = {}) const override;
+
+private:
+    ImCurve<double> curve_;
 };
 
 class FillBasinsFilter final : public Filter {

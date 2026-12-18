@@ -1,4 +1,6 @@
 #include "AutomationHost.hpp"
+#include "AutomationManagedRunner.hpp"
+#include "CameraController.hpp"
 #include "GlobeRenderer.hpp"
 #include "OperationsService.hpp"
 #include "ProjectFile.hpp"
@@ -15,11 +17,13 @@
 #include <array>
 #include <chrono>
 #include <cerrno>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <numbers>
 #include <thread>
 
 namespace {
@@ -136,21 +140,35 @@ public:
 
     explicit Fixture(ApplicationConfig config = {1024 * mib, 2048ULL * mib},
                      std::filesystem::path executable = OSWALD_NATIVE_WORKER,
-                     Permission permission = Permission::Writer)
+                     Permission permission = Permission::Writer, bool enableInput = false)
         : host(operations, config, [&](auto message) { errors.emplace_back(message); },
                [&] { if (!allowGate || gated) return false; gated = true; return true; },
                [&] { check(gated, "Gate released twice."); gated = false; ++releases; },
                std::move(executable)) {
         renderer.UploadGrid(*grid.GetSnapshot());
+        if (enableInput) host.EnableDataValueInput();
         const auto pipe = host.Start("runner", permission);
         info = ReadConnectionInfo(pipe.ReadFd());
         peer = std::make_unique<Peer>(host, info);
         const auto hello = peer->Authenticate(info);
         check(hello["type"] == "handshake_ok", "Mutation fixture did not authenticate.");
         const auto& capabilities = hello["capabilities"];
+        check(std::find(capabilities.begin(), capabilities.end(), "mapper.sample") != capabilities.end(),
+              "Mapper capability was not advertised.");
         check((std::find(capabilities.begin(), capabilities.end(), "brushes.fill") !=
                capabilities.end()) == (permission == Permission::Writer),
               "Mutation capabilities do not match run permission.");
+        check((std::find(capabilities.begin(), capabilities.end(), "selection.by_radius") !=
+               capabilities.end()) == (permission == Permission::Writer),
+              "Radius selection capability does not match run permission.");
+        check((std::find(capabilities.begin(), capabilities.end(), "input.data_value") !=
+               capabilities.end()) == enableInput,
+              "Data input capability does not match host configuration.");
+        for (const auto* capability : {"input.float_slider", "input.integer_slider", "input.integer_spin",
+                                       "input.choice", "input.layers"}) {
+            check((std::find(capabilities.begin(), capabilities.end(), capability) != capabilities.end()) == enableInput,
+                  "Input capability does not match host configuration.");
+        }
         check(hello["limits"]["preparation_limit_bytes"] ==
                   std::to_string(config.automationPreparationLimitBytes) &&
               hello["limits"]["automation_history_limit_bytes"] ==
@@ -740,6 +758,327 @@ void testMutations() {
     check(fixture.errors.empty(), "Host reported an unexpected error.");
 }
 
+void testRadiusSelection() {
+    Fixture fixture;
+    constexpr double longitude = 179.0;
+    constexpr double latitude = 35.0;
+    const double lon = longitude * std::numbers::pi / 180.0;
+    const double lat = latitude * std::numbers::pi / 180.0;
+    const glm::dvec3 center(std::cos(lat) * std::cos(lon),
+                            std::cos(lat) * std::sin(lon), std::sin(lat));
+    const auto original = fixture.grid.GetSnapshot();
+    const double planetRadius = original->GetOptions().planetRadius;
+    const double radius = planetRadius * std::numbers::pi / 2.0;
+    auto params = fixture.Parameters(false);
+    params.update({{"longitude_deg", longitude}, {"latitude_deg", latitude},
+                   {"radius_km", radius}, {"falloff_percent", 50}});
+    for (const auto& invalid : std::array<Json, 6>{
+             Json{{"longitude_deg", 181}}, Json{{"latitude_deg", -91}},
+             Json{{"radius_km", 0}}, Json{{"radius_km", -1}},
+             Json{{"falloff_percent", 101}}, Json{{"longitude_deg", true}}}) {
+        auto bad = params;
+        bad.update(invalid);
+        check(fixture.Request("invalid", "selection.by_radius", bad)["error"]["code"] == "validation",
+              "Invalid radius selection was accepted.");
+    }
+    check(fixture.Request("radius", "selection.by_radius", params)["result"]["state"] == "preparing",
+          "Radius selection not admitted.");
+    check(fixture.Wait("radius")["state"] == "committed", "Radius selection did not commit.");
+    const auto selected = fixture.grid.GetSnapshot();
+    check(selected->HasSelection(), "Radius selection did not activate selection.");
+    bool plateau = false, slope = false, outside = false;
+    for (const auto& vertex : selected->GetVertices()) {
+        const auto point = glm::normalize(glm::dvec3(vertex.position));
+        const double distance = std::atan2(glm::length(glm::cross(center, point)),
+                                           glm::dot(center, point)) * planetRadius;
+        const double expected = std::clamp((radius - distance) / (radius * 0.5), 0.0, 1.0);
+        check(std::abs(vertex.selectionWeight - expected) < 1e-5,
+              "Radius selection differs from the expected spherical falloff.");
+        plateau |= expected == 1;
+        slope |= expected > 0 && expected < 1;
+        outside |= expected == 0;
+    }
+    check(plateau && slope && outside, "Radius selection did not cover all falloff regions.");
+    const auto expected = selected->GetVertices();
+    check(fixture.history.Undo() && !fixture.grid.GetSnapshot()->HasSelection(),
+          "Radius selection undo failed.");
+    check(fixture.history.Redo(), "Radius selection redo failed.");
+    const auto redone = fixture.grid.GetSnapshot();
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        check(redone->GetVertices()[i].selectionWeight == expected[i].selectionWeight,
+              "Radius selection redo changed weights.");
+
+    params = fixture.Parameters(false);
+    params.update({{"longitude_deg", 0}, {"latitude_deg", 90},
+                   {"radius_km", planetRadius * 0.5}, {"falloff_percent", 0}});
+    check(fixture.Request("hard", "selection.by_radius", params)["result"]["state"] == "preparing" &&
+          fixture.Wait("hard")["state"] == "committed", "Hard radius selection failed.");
+    for (const auto& vertex : fixture.grid.GetSnapshot()->GetVertices()) {
+        const auto point = glm::normalize(glm::dvec3(vertex.position));
+        const double distance = std::acos(std::clamp(point.z, -1.0, 1.0));
+        check(vertex.selectionWeight == (distance <= 0.5 ? 1.0F : 0.0F),
+              "Hard radius selection did not replace the previous mask.");
+    }
+    params = fixture.Parameters(false);
+    params.update({{"longitude_deg", 0}, {"latitude_deg", 0},
+                   {"radius_km", planetRadius}, {"falloff_percent", 100}});
+    check(fixture.Request("full-falloff", "selection.by_radius", params)["result"]["state"] == "preparing" &&
+          fixture.Wait("full-falloff")["state"] == "committed", "Full falloff selection failed.");
+    for (const auto& vertex : fixture.grid.GetSnapshot()->GetVertices()) {
+        const auto point = glm::normalize(glm::dvec3(vertex.position));
+        const double distance = std::acos(std::clamp(point.x, -1.0, 1.0));
+        const double weight = std::max(0.0, 1.0 - distance);
+        check(std::abs(vertex.selectionWeight - weight) < 1e-5,
+              "Full falloff selection produced the wrong weight.");
+    }
+    fixture.grid.DeactivateActiveLayer();
+    params = fixture.Parameters(false);
+    params.update({{"longitude_deg", -180}, {"latitude_deg", -90},
+                   {"radius_km", planetRadius}, {"falloff_percent", 0}});
+    check(fixture.Request("no-layer", "selection.by_radius", params)["result"]["state"] == "preparing" &&
+          fixture.Wait("no-layer")["state"] == "committed",
+          "Radius selection required an active layer.");
+}
+
+void testDataValueInput() {
+    Fixture fixture({1024 * mib, 2048ULL * mib}, OSWALD_NATIVE_WORKER, Permission::ReadOnly, true);
+    check(fixture.Request("invalid", "input.data_value", {{"logarithmic", 1}})["error"]["code"] == "validation",
+          "Non-boolean logarithmic parameter was accepted.");
+    check(fixture.Request("missing", "input.data_value", Json::object())["error"]["code"] == "validation",
+          "Missing logarithmic parameter was accepted.");
+    fixture.allowGate = false;
+    check(fixture.Request("busy", "input.data_value", {{"logarithmic", false}})["error"]["code"] == "conflict",
+          "Busy editor accepted an input dialog.");
+    fixture.allowGate = true;
+    const auto request = [&](const char* id, bool logarithmic) {
+        fixture.peer->Send({{"type", "request"}, {"id", id}, {"method", "input.data_value"},
+                            {"params", {{"logarithmic", logarithmic}}}});
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!fixture.host.PendingDataValue() && std::chrono::steady_clock::now() < deadline)
+            fixture.host.Pump();
+        const auto prompt = fixture.host.PendingDataValue();
+        check(prompt.has_value() && prompt->logarithmic == logarithmic && !fixture.gated,
+              "Data value prompt was not published.");
+        return prompt->token;
+    };
+    const auto token = request("prompt", true);
+    check(fixture.Request("other", "input.data_value", {{"logarithmic", false}})["error"]["code"] == "conflict",
+          "Concurrent prompt was accepted.");
+    check(fixture.Request("prompt", "input.data_value", {{"logarithmic", false}})["error"]["code"] == "conflict",
+          "Duplicate pending request was accepted.");
+    bool invalid = false;
+    try { fixture.host.CompleteDataValue(token, 32768); }
+    catch (const std::invalid_argument&) { invalid = true; }
+    check(invalid && fixture.host.PendingDataValue().has_value(), "Out-of-range value was accepted.");
+    fixture.host.CompleteDataValue(token, -32767);
+    const auto result = fixture.peer->ReadReply();
+    check(result["id"] == "prompt" && result["result"] == -32767, "Data value response was incorrect.");
+    const auto cancel = request("cancel-input", false);
+    fixture.host.CompleteDataValue(cancel, std::nullopt);
+    check(fixture.peer->ReadReply()["error"]["code"] == "cancelled", "Input cancellation was not reported.");
+    const auto disconnect = request("disconnect-input", false);
+    fixture.peer.reset();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (fixture.host.PendingDataValue() && std::chrono::steady_clock::now() < deadline)
+        fixture.host.Pump();
+    check(!fixture.host.PendingDataValue(), "Disconnected input prompt was retained.");
+    bool stale = false;
+    try { fixture.host.CompleteDataValue(disconnect, 0); }
+    catch (const std::logic_error&) { stale = true; }
+    check(stale, "Disconnected input prompt could still complete.");
+    check(fixture.errors.empty(), "Data input produced an unexpected host error.");
+
+    Fixture writer({1024 * mib, 2048ULL * mib}, OSWALD_NATIVE_WORKER, Permission::Writer, true);
+    writer.peer->Send({{"type", "request"}, {"id", "writer-prompt"}, {"method", "input.data_value"},
+                       {"params", {{"logarithmic", false}}}});
+    const auto writerDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!writer.host.PendingDataValue() && std::chrono::steady_clock::now() < writerDeadline)
+        writer.host.Pump();
+    check(writer.host.PendingDataValue().has_value(), "Writer prompt was not published.");
+    check(writer.Request("blocked-edit", "selection.clear", writer.Parameters(false))["error"]["code"] == "conflict",
+          "Mutation was admitted while an input dialog was pending.");
+    writer.host.CompleteDataValue(writer.host.PendingDataValue()->token, 32767);
+    check(writer.peer->ReadReply()["result"] == 32767, "Positive input boundary was not returned.");
+}
+
+void testAdditionalInput() {
+    Fixture fixture({1024 * mib, 2048ULL * mib}, OSWALD_NATIVE_WORKER, Permission::ReadOnly, true);
+    auto invalid = [&](const char* method, Json params) {
+        check(fixture.Request("invalid", method, std::move(params))["error"]["code"] == "validation",
+              "Invalid input parameters were accepted.");
+    };
+    invalid("input.float_slider", {{"minimum", 2}, {"maximum", 1}, {"logarithmic", false}});
+    invalid("input.float_slider", {{"minimum", true}, {"maximum", 1}, {"logarithmic", false}});
+    invalid("input.integer_slider", {{"minimum", -2147483649LL}, {"maximum", 1}, {"logarithmic", false}});
+    invalid("input.integer_spin", {{"minimum", 1.5}, {"maximum", 2}});
+    invalid("input.choice", {{"choices", Json::array()}, {"multiple", false}});
+    invalid("input.choice", {{"choices", {"same", "same"}}, {"multiple", true}});
+    invalid("input.layers", {{"multiple", 1}});
+    const auto request = [&](const char* id, const char* method, Json params) {
+        fixture.peer->Send({{"type", "request"}, {"id", id}, {"method", method}, {"params", params}});
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!fixture.host.PendingInput() && std::chrono::steady_clock::now() < deadline)
+            fixture.host.Pump();
+        const auto prompt = fixture.host.PendingInput();
+        check(prompt.has_value(), "Input prompt was not published.");
+        return *prompt;
+    };
+    auto prompt = request("float", "input.float_slider",
+                          {{"minimum", -2.5}, {"maximum", 10}, {"logarithmic", true}});
+    check(prompt.kind == InputKind::FloatSlider && prompt.logarithmic &&
+          prompt.minimum == -2.5 && prompt.maximum == 10,
+          "Float prompt bounds differ.");
+    fixture.host.CompleteInput(prompt.token, InputValue{1.25});
+    check(fixture.peer->ReadReply()["result"] == 1.25, "Float response was incorrect.");
+    for (const auto* method : {"input.integer_slider", "input.integer_spin"}) {
+        Json params{{"minimum", -2147483648LL}, {"maximum", 2147483647}};
+        if (std::string_view(method) == "input.integer_slider") params["logarithmic"] = true;
+        prompt = request("integer", method, params);
+        check(prompt.kind == (std::string_view(method) == "input.integer_spin" ?
+              InputKind::IntegerSpin : InputKind::IntegerSlider), "Wrong integer input kind.");
+        fixture.host.CompleteInput(prompt.token, InputValue{std::int64_t(-2147483648LL)});
+        check(fixture.peer->ReadReply()["result"] == -2147483648LL, "Integer boundary was incorrect.");
+    }
+    prompt = request("choice", "input.choice", {{"choices", {"Alpha", "Beta"}}, {"multiple", true}});
+    bool rejected = false;
+    try { fixture.host.CompleteInput(prompt.token, InputValue{std::vector<std::string>{"missing"}}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "Unlisted option was accepted.");
+    fixture.host.CompleteInput(prompt.token, InputValue{std::vector<std::string>{"Alpha", "Beta"}});
+    check(fixture.peer->ReadReply()["result"] == Json::array({"Alpha", "Beta"}),
+          "Multi-choice response was incorrect.");
+    const auto originalId = fixture.grid.GetActiveLayer().GetIdentity()->value;
+    const auto& other = fixture.grid.AddElevationLayer("Other", "relief.map", "grayscale.map");
+    const auto otherId = other.GetIdentity()->value;
+    prompt = request("layers", "input.layers", {{"multiple", true}});
+    check(prompt.kind == InputKind::Layers && prompt.options.size() == 2 &&
+          prompt.options[0].label == "Elevation" && prompt.options[0].value == originalId &&
+          prompt.options[1].label == "Other" && prompt.options[1].value == otherId,
+          "Layer options do not contain document-scoped IDs.");
+    fixture.host.CompleteInput(prompt.token, InputValue{std::vector<std::string>{originalId, otherId}});
+    check(fixture.peer->ReadReply()["result"] == Json::array({originalId, otherId}),
+          "Layer selection did not return layer IDs.");
+    prompt = request("cancel-choice", "input.choice", {{"choices", {"A"}}, {"multiple", false}});
+    fixture.host.CompleteInput(prompt.token, std::nullopt);
+    check(fixture.peer->ReadReply()["error"]["code"] == "cancelled", "Choice cancel failed.");
+}
+
+void testGeolocationQuery() {
+    SphericalGrid grid{GridOptions{1000, 0.0, 43}};
+    GlobeRenderer renderer{std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders"};
+    UndoStack history;
+    OperationsService operations{grid, renderer, history};
+    CameraController camera;
+    bool invalidLocation = false;
+    Host host(operations, {1024 * mib, 2048ULL * mib},
+              [](std::string_view message) { throw std::runtime_error(std::string(message)); });
+    host.SetGeolocationQuery([&camera, &invalidLocation] {
+        if (invalidLocation) return std::pair{181.0, 0.0};
+        const auto location = camera.GetCenterGeolocation();
+        return std::pair{location.x, location.y};
+    });
+    const auto pipe = host.Start("runner", Permission::ReadOnly);
+    const auto info = ReadConnectionInfo(pipe.ReadFd());
+    Peer peer(host, info);
+    const auto hello = peer.Authenticate(info);
+    check(std::find(hello["capabilities"].begin(), hello["capabilities"].end(), "input.geolocation") !=
+          hello["capabilities"].end(), "Geolocation capability was not advertised.");
+    check(peer.Request("invalid", "input.geolocation", {{"extra", true}})["error"]["code"] == "validation",
+          "Geolocation accepted extra parameters.");
+    const auto revision = grid.GetDocumentRevision();
+    auto result = peer.Request("location", "input.geolocation", Json::object())["result"];
+    check(result["longitude_deg"] == -90 && result["latitude_deg"] == 0,
+          "Default geolocation reply was incorrect.");
+    camera.SetProjection(ViewProjection::Equirectangular);
+    camera.HandleMouseButton(true, 400, 200, 1, 800, 400, false, false);
+    camera.HandleCursorPosition(500, 300, true, false);
+    result = peer.Request("location2", "input.geolocation", Json::object())["result"];
+    check(std::abs(result["longitude_deg"].get<double>() + 135) < 1e-10 &&
+          std::abs(result["latitude_deg"].get<double>() - 45) < 1e-10 &&
+          grid.GetDocumentRevision() == revision && history.Size() == 0,
+          "Geolocation query did not reflect the live camera or changed the document.");
+    invalidLocation = true;
+    check(peer.Request("bad-camera", "input.geolocation", Json::object())["error"]["code"] == "operation",
+          "Invalid camera coordinates were not reported as an error.");
+}
+
+void testMapperQuery() {
+    Fixture fixture({1024 * mib, 2048ULL * mib}, OSWALD_NATIVE_WORKER, Permission::ReadOnly);
+    auto peer = fixture.peer.get();
+    const auto revision = fixture.grid.GetDocumentRevision();
+    Json points = Json::array({
+        {{"input", -100}, {"output", 100}, {"interpolation", "quadratic"}, {"control", {0, 100}}},
+        {{"input", 100}, {"output", -100}, {"interpolation", "linear"}, {"control", nullptr}}});
+    const auto sample = [&](const char* id, const Json& curve, double value) {
+        return peer->Request(id, "mapper.sample", {{"points", curve}, {"value", value}});
+    };
+    check(std::abs(sample("quad", points, 0)["result"].get<double>() - 50) < 1e-10,
+          "Mapper did not use native quadratic interpolation.");
+    check(sample("left", points, -32767)["result"] == 100 &&
+          sample("right", points, 32767)["result"] == -100,
+          "Mapper endpoint extension differed.");
+    points[0]["interpolation"] = "square";
+    points[0]["control"] = nullptr;
+    check(sample("square", points, 0)["result"] == 100, "Square mapping failed.");
+    points[0]["interpolation"] = "linear";
+    check(sample("linear", points, 0)["result"] == 0, "Linear mapping failed.");
+    auto invalid = points;
+    invalid[1]["input"] = -100;
+    check(sample("duplicate", invalid, 0)["error"]["code"] == "validation",
+          "Duplicate mapping inputs were accepted.");
+    invalid = points;
+    invalid[0]["interpolation"] = "quadratic";
+    invalid[0]["control"] = {101, 0};
+    check(sample("bad-control", invalid, 0)["error"]["code"] == "validation",
+          "Out-of-segment control was accepted.");
+    invalid = points;
+    invalid[1]["input"] = true;
+    check(sample("bad-number", invalid, 0)["error"]["code"] == "validation",
+          "Boolean mapping input was accepted.");
+    invalid = points;
+    invalid[1]["interpolation"] = "quadratic";
+    invalid[1]["control"] = {100, 0};
+    check(sample("last-control", invalid, 0)["error"]["code"] == "validation",
+          "A control point on the last mapping point was accepted.");
+    Json maximum = Json::array();
+    for (int i = 0; i < 256; ++i)
+        maximum.push_back({{"input", i}, {"output", i}, {"interpolation", "linear"}, {"control", nullptr}});
+    check(sample("maximum", maximum, 127.5)["result"] == 127.5,
+          "Mapper did not accept the maximum number of points.");
+    check(sample("empty", Json::array(), 0)["error"]["code"] == "validation" &&
+          sample("too-many", Json::array_t(257, points[0]), 0)["error"]["code"] == "validation" &&
+          sample("out-of-range", points, 32768)["error"]["code"] == "validation" &&
+          peer->Request("extra", "mapper.sample", {{"points", points}, {"value", 0}, {"x", 1}})
+              ["error"]["code"] == "validation",
+          "Invalid mapper request was accepted.");
+    check(fixture.grid.GetDocumentRevision() == revision && fixture.history.Size() == 0,
+          "Read-only mapper changed the document.");
+}
+
+void testPythonMapperIntegration() {
+    SphericalGrid grid{GridOptions{1000, 0.0, 43}};
+    GlobeRenderer renderer{std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders"};
+    UndoStack history;
+    OperationsService operations{grid, renderer, history};
+    Host host(operations, {1024 * mib, 2048ULL * mib},
+              [](std::string_view message) { throw std::runtime_error(std::string(message)); });
+    auto pipe = host.Start("runner", Permission::ReadOnly);
+    ManagedRunner runner(std::filesystem::canonical("/usr/bin/python3"), OSWALD_MAPPER_FIXTURE);
+    runner.Start(std::move(pipe));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (runner.Running() && std::chrono::steady_clock::now() < deadline) {
+        host.Pump();
+        runner.Pump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    runner.Pump();
+    const auto result = runner.Snapshot();
+    if (result.exitCode != 0) {
+        throw std::runtime_error("Python mapper integration failed: " + result.stderrText);
+    }
+    check(history.Size() == 0, "Python mapper modified document history.");
+}
+
 void testLimitsAndFailures() {
     for (const auto config : {ApplicationConfig{1, 2048ULL * mib}, ApplicationConfig{1024 * mib, 1}}) {
         Fixture fixture(config);
@@ -897,6 +1236,12 @@ int main() {
         testProtocolAcceptance();
         testSocketRequestBurst();
         testMacroHistoryPreservesEarlierSuccess();
+        testRadiusSelection();
+        testDataValueInput();
+        testAdditionalInput();
+        testGeolocationQuery();
+        testMapperQuery();
+        testPythonMapperIntegration();
         std::cout << "Native mutation tests passed.\n";
         result = 0;
     } catch (const std::exception& error) {

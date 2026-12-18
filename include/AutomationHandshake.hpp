@@ -54,7 +54,8 @@ public:
                     Clock::time_point acceptedAt = Clock::now(), bool queriesAvailable = false,
                     bool mutationsAvailable = false,
                     std::optional<ApplicationConfig> config = std::nullopt,
-                    bool runLogAvailable = false);
+                    bool runLogAvailable = false, bool inputAvailable = false,
+                    bool geolocationAvailable = false);
     ~ServerHandshake();
     ServerHandshake(const ServerHandshake&) = delete;
     ServerHandshake& operator=(const ServerHandshake&) = delete;
@@ -82,6 +83,8 @@ private:
     bool mutationsAvailable_ = false;
     std::optional<ApplicationConfig> config_;
     bool runLogAvailable_ = false;
+    bool inputAvailable_ = false;
+    bool geolocationAvailable_ = false;
     HandshakeState state_ = HandshakeState::Pending;
 };
 

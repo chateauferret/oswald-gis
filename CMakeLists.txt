@@ -77,6 +77,16 @@ target_include_directories(imgui_color_text_edit_lib PUBLIC ${imgui_color_text_e
 target_link_libraries(imgui_color_text_edit_lib PUBLIC imgui_lib)
 
 FetchContent_Declare(
+    imcurve
+    GIT_REPOSITORY https://github.com/jsoulier/imcurve.git
+    # The next revision uses the newer ImGui AddPolyline argument order.
+    GIT_TAG fb2fc9b745091301f29a1aff2eb03c581858c483
+    GIT_SUBMODULES ""
+    PATCH_COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/cmake/imcurve-fixed-viewport.patch"
+)
+FetchContent_MakeAvailable(imcurve)
+
+FetchContent_Declare(
     qhull
     GIT_REPOSITORY https://github.com/qhull/qhull.git
     GIT_TAG v8.0.2
@@ -159,7 +169,7 @@ add_library(oswald_model STATIC src/Layer.cpp src/ColorMap.cpp src/SphericalGrid
     src/SelectionTool.cpp src/EditBuffer.cpp src/Filter.cpp src/Noise.cpp)
 target_include_directories(oswald_model PUBLIC include)
 target_include_directories(oswald_model PRIVATE "${stb_SOURCE_DIR}")
-target_link_libraries(oswald_model PUBLIC glm::glm nanoflann::nanoflann PRIVATE qhullstatic_r TIFF::TIFF PNG::PNG FastNoise Threads::Threads)
+target_link_libraries(oswald_model PUBLIC glm::glm nanoflann::nanoflann imcurve::imcurve PRIVATE qhullstatic_r TIFF::TIFF PNG::PNG FastNoise Threads::Threads)
 
 # exprtk is only included by ScriptEngine.cpp, keeping its compile cost in one unit.
 add_library(oswald_scripting STATIC src/ScriptEngine.cpp src/ScriptedBrushTool.cpp
@@ -304,12 +314,13 @@ if(BUILD_TESTING)
         add_executable(automation_worker_fixture tests/AutomationWorkerFixture.cpp)
         target_link_libraries(automation_worker_fixture PRIVATE oswald_automation_transport)
         add_executable(automation_mutation_tests tests/AutomationMutationTests.cpp)
-        target_link_libraries(automation_mutation_tests PRIVATE oswald_automation_transport
+        target_link_libraries(automation_mutation_tests PRIVATE oswald_automation_transport oswald_controller
             glfw nlohmann_json::nlohmann_json)
         target_compile_definitions(automation_mutation_tests PRIVATE GLFW_INCLUDE_NONE
             OSWALD_NATIVE_WORKER="$<TARGET_FILE:oswald_native_worker>"
             OSWALD_WORKER_FIXTURE="$<TARGET_FILE:automation_worker_fixture>"
-            OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}")
+            OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}"
+            OSWALD_MAPPER_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/AutomationMapperFixture.py")
         add_dependencies(automation_mutation_tests oswald_native_worker automation_worker_fixture)
         add_test(NAME automation_mutations COMMAND automation_mutation_tests)
         set_tests_properties(automation_mutations PROPERTIES LABELS "gpu;automation" TIMEOUT 120)
@@ -524,6 +535,10 @@ if(BUILD_TESTING)
     set_tests_properties(path_picker_ui PROPERTIES LABELS cpu TIMEOUT 30)
     add_test(NAME automation_python_editor COMMAND ui_manager_tests --python-editor)
     set_tests_properties(automation_python_editor PROPERTIES LABELS "cpu;automation" TIMEOUT 30)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME automation_data_value_ui COMMAND ui_manager_tests --data-value)
+        set_tests_properties(automation_data_value_ui PROPERTIES LABELS "gpu;automation" TIMEOUT 30)
+    endif()
     add_test(NAME raster_stamp_ui COMMAND ui_manager_tests --raster-stamp)
     set_tests_properties(raster_stamp_ui PROPERTIES LABELS gpu TIMEOUT 120)
     add_test(NAME brush_scroll_ui COMMAND ui_manager_tests --brush-scroll)
@@ -540,6 +555,8 @@ if(BUILD_TESTING)
     set_tests_properties(automation_ui_gate PROPERTIES LABELS "gpu;automation" TIMEOUT 60)
     add_test(NAME background_filters_ui COMMAND ui_manager_tests --background-filters)
     set_tests_properties(background_filters_ui PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME value_mapping_ui COMMAND ui_manager_tests --value-mapping)
+    set_tests_properties(value_mapping_ui PROPERTIES LABELS gpu TIMEOUT 60)
     add_test(NAME background_brushes_ui COMMAND ui_manager_tests --background-brushes)
     set_tests_properties(background_brushes_ui PROPERTIES LABELS gpu TIMEOUT 60)
     add_test(NAME background_selection_ui COMMAND ui_manager_tests --background-selection)

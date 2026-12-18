@@ -143,6 +143,76 @@ already have started and provisioned an authorized endpoint: running the
 example directly in a terminal does not start one. Keep credentials private,
 out of source files and logs.
 
+### User input
+
+`session.input.data_value(logarithmic=False)` opens an integer slider from
+-32767 to 32767, initially zero, and returns the selected integer. Pass
+`True` for a logarithmic slider that supports negative and positive values.
+The call waits for the user without blocking the editor. Cancel or Escape
+raises `oswald.CancelledError`. The operation requires an interactive host;
+check for `"input.data_value"` in `session.capabilities()` when appropriate.
+Only one input dialog may be pending, and a busy editor raises
+`oswald.ConflictError`. Read-only sessions may request input.
+
+```python
+height = session.input.data_value(logarithmic=True)
+opacity = session.input.float_slider(0.0, 1.0)
+iterations = session.input.integer_slider(1, 100, logarithmic=True)
+count = session.input.integer_spin(1, 1000)
+operations = session.input.choice(["raise", "lower"], multiple=True)
+layer_ids = session.input.layers(multiple=True)
+longitude, latitude = session.input.geolocation()
+```
+
+`geolocation()` immediately returns the geographic longitude and latitude at
+the centre of the current view, in degrees. Longitude is in [-180, 180) and
+latitude in [-90, 90]. It works in both globe and equirectangular views, does
+not open a dialog or change the document, and is available to read-only
+sessions when the host advertises `"input.geolocation"`. Its coordinates use
+the same convention as `selection.by_radius`.
+
+The float and integer sliders take inclusive `minimum` and `maximum` bounds
+and optionally `logarithmic=True`. The integer spin box takes the same bounds.
+Integer bounds are limited to signed 32-bit values; float bounds must be finite.
+Equal bounds are allowed. The initial value is zero
+clamped to the supplied range.
+
+Choice and layer selectors return lists of strings. Layer results are
+document-scoped layer IDs, not names. Single-select starts with the first
+option; multi-select starts empty and can return an empty list. Choices must be
+unique nonempty UTF-8 strings without NUL, with at most 256 choices and 16384
+UTF-8 bytes in total. The layer selector has the same count and text limits.
+Interactive input methods are blocking, use the same cancellation and capability
+semantics, and do not edit the document.
+
+### Value mapper
+
+```python
+mapper = session.mapper()
+mapper.add_point(-100, 100, control=(0, 100))
+mapper.add_point(100, -100)
+print(mapper.sample(0))  # 50.0
+```
+
+`session.mapper()` creates an initially empty curve. Add one to 256 points with
+distinct input values; points can be added in any order. Inputs, outputs,
+control coordinates and sampled values must be finite and in [-32767, 32767].
+`sample()` returns a float. Outside the first and last points, it returns the
+nearest endpoint's output.
+
+Each point defines interpolation **to the next point**. It is linear by
+default; `interpolation="square"` holds the preceding output until the next
+point. Passing `control=(input, output)` selects quadratic Bezier
+interpolation (or use `interpolation="quadratic"` with `control`). The
+control's input must lie between that point and the next one, so a control
+point cannot be used on the last point. Complete the curve before sampling;
+invalid curves raise `oswald.ValidationError`.
+
+Sampling sends a read-only request to the connected host and uses the same
+native ImCurve interpolation as the value-mapping filter. It requires the
+`"mapper.sample"` capability, works in read-only sessions and does not apply
+the curve to a layer or change document history.
+
 ### Project and layers
 
 | Call | Result |
@@ -164,12 +234,28 @@ reloaded. The API does not expose bulk elevation arrays in this version.
 | --- | --- |
 | `session.selection.info()` | `SelectionInfo(active, coverage)`, where coverage is between 0 and 1. |
 | `session.selection.by_value(*, layer, minimum_ft, maximum_ft, feather_percent, wait=True)` | Replace the selection using valid values from the active layer. |
+| `session.selection.by_radius(*, longitude_deg, latitude_deg, radius_km, falloff_percent, wait=True)` | Replace the selection with one geographic selection-brush dab. |
 | `session.selection.clear(*, wait=True)` | Clear the selection. |
 
 Bounds are finite numbers in feet from -32767 to 32767, inclusive, with
 `minimum_ft <= maximum_ft`. Equal bounds select exact matches. Feathering is a
 finite percentage from 0 to 100. Unlike the UI, the API rejects reversed
 bounds rather than swapping them. Invalid/NoData sites are excluded.
+
+For `by_radius`, longitude is in [-180, 180] degrees, latitude in [-90, 90]
+degrees, radius is positive and in kilometres, and falloff is in [0, 100]
+percent. All values must be finite. The distance is measured along the
+project's spherical surface. Weights are 1 inside the inner radius
+`radius_km * (1 - falloff_percent / 100)`, decrease linearly to zero at the
+outer radius, and are zero outside. With zero falloff the whole radius is
+selected. This replaces any previous mask, independently of layer validity.
+
+```python
+session.selection.by_radius(
+    longitude_deg=12.5, latitude_deg=48.0,
+    radius_km=250, falloff_percent=25,
+)
+```
 
 ### Brushes and filters
 
@@ -210,7 +296,7 @@ API does not expose transaction or undo methods.
 
 ### Results, jobs and cancellation
 
-Mutations (`selection.by_value`, `selection.clear`, `brushes.fill` and
+Mutations (`selection.by_value`, `selection.by_radius`, `selection.clear`, `brushes.fill` and
 `filters.apply`) wait by default and return `MutationResult(changed: bool)`.
 Use `wait=False` for a `Job`, then wait or inspect it:
 

@@ -2,6 +2,7 @@
 
 #include "AutomationHandshake.hpp"
 #include "AutomationNativeProcess.hpp"
+#include "AutomationInput.hpp"
 
 #include <deque>
 #include <functional>
@@ -9,6 +10,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 
 class OperationsService;
 
@@ -24,6 +26,8 @@ class ServerConnection {
 public:
     using MutationDispatch = std::function<std::string(
         Ownership::Session, std::string_view, std::string_view, std::string_view)>;
+    using DataValueDispatch = std::function<void(Ownership::Session, std::string_view, InputPrompt)>;
+    using GeolocationQuery = std::function<std::pair<double, double>()>;
     ServerConnection(std::unique_ptr<ByteStream> stream, Ownership& ownership,
                      ServerHandshake::Clock::time_point acceptedAt = ServerHandshake::Clock::now(),
                      RunLog* diagnostics = nullptr);
@@ -32,7 +36,8 @@ public:
                      ServerHandshake::Clock::time_point acceptedAt = ServerHandshake::Clock::now(),
                      MutationDispatch dispatch = {},
                      std::optional<ApplicationConfig> config = std::nullopt,
-                     RunLog* diagnostics = nullptr);
+                     RunLog* diagnostics = nullptr, DataValueDispatch input = {},
+                     GeolocationQuery geolocation = {});
     ~ServerConnection();
     ServerConnection(const ServerConnection&) = delete;
     ServerConnection& operator=(const ServerConnection&) = delete;
@@ -43,6 +48,8 @@ public:
     // Returns false if backpressure prevents enqueueing the optional event.
     bool PublishProgress(std::string_view requestId, double fraction);
     bool PublishProgress(std::string_view requestId, const NativeProgress& progress);
+    void CompleteDataValue(std::string_view requestId, std::optional<int> value);
+    void CompleteInput(std::string_view requestId, const std::optional<InputValue>& value);
     void Close();
 
 private:
@@ -66,6 +73,8 @@ private:
     std::optional<Outgoing> deferred_;
     const OperationsService* operations_ = nullptr;
     MutationDispatch dispatch_;
+    DataValueDispatch input_;
+    GeolocationQuery geolocation_;
     RunLog* diagnostics_ = nullptr;
     ConnectionState state_ = ConnectionState::Handshaking;
 };

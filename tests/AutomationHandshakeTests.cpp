@@ -195,10 +195,33 @@ void testHandshake() {
               reply["limits"]["automation_history_limit_bytes"] == "987654321",
               "Configured memory limits were not advertised exactly.");
         const auto& capabilities = reply["capabilities"];
+        check(std::find(capabilities.begin(), capabilities.end(), "mapper.sample") != capabilities.end(),
+              "Read-only mapping capability was not advertised with queries.");
         const bool mutations = std::find(capabilities.begin(), capabilities.end(), "brushes.fill") !=
                                capabilities.end();
         check(mutations == (permission == Permission::Writer),
               "Limit discovery changed read-only mutation authorization.");
+    }
+
+    for (const bool inputAvailable : {false, true}) {
+        for (const bool geolocationAvailable : {false, true}) {
+            Ownership inputOwner(credential, "runner", Permission::ReadOnly, "document");
+            auto inputStream = std::make_unique<FakeStream>();
+            auto* inputIo = inputStream.get();
+            inputIo->input = EncodeFrame(request(credential).dump());
+            ServerHandshake handshake(std::move(inputStream), inputOwner, start,
+                                      false, false, std::nullopt, false,
+                                      inputAvailable, geolocationAvailable);
+            check(handshake.Pump(start) == HandshakeState::Established,
+                  "Input capability handshake failed.");
+            const auto capabilities = output(*inputIo)["capabilities"];
+            check((std::find(capabilities.begin(), capabilities.end(), "input.geolocation") !=
+                   capabilities.end()) == geolocationAvailable,
+                  "Geolocation capability did not reflect the camera provider.");
+            check((std::find(capabilities.begin(), capabilities.end(), "input.data_value") !=
+                   capabilities.end()) == inputAvailable,
+                  "Geolocation availability changed dialog capabilities.");
+        }
     }
 
     auto idle = std::make_unique<FakeStream>();

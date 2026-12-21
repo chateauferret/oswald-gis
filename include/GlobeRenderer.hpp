@@ -58,6 +58,13 @@ public:
     bool IsDensityEnabled() const { return densityEnabled_; }
     void SetDensityOpacity(float opacity);
     float GetDensityOpacity() const { return densityOpacity_; }
+    void SetHillShadingEnabled(bool enabled);
+    bool IsHillShadingEnabled() const { return hillShadingEnabled_; }
+    void SetHillShadingParameters(float sunDirectionDegrees,
+                                  float sunElevationDegrees, float intensity);
+    float GetHillSunDirectionDegrees() const { return hillSunDirectionDegrees_; }
+    float GetHillSunElevationDegrees() const { return hillSunElevationDegrees_; }
+    float GetHillShadingIntensity() const { return hillShadingIntensity_; }
     void SetLayerStack(std::vector<GlobeRenderLayer> layers);
     void ClearLayerStack();
     void SetLayerVisible(bool visible) { layerVisible_ = visible; }
@@ -85,6 +92,7 @@ private:
         GLuint compositeValidityBuffer = 0;
         GLuint compositeLayerBuffer = 0;
         GLuint densityBuffer = 0;
+        GLuint normalBuffer = 0;
         GLuint compositeProgram = 0;
         GLuint selectionBuffer = 0;
         GLuint indexBuffer = 0;
@@ -123,6 +131,9 @@ private:
         GLint densityOpacity;
         GLint layerOpacity;
         GLint layerStack;
+        GLint hillShadingEnabled;
+        GLint sunDirectionObject;
+        GLint hillShadingIntensity;
     };
     GlobeUniforms globeUniforms_{};
     GlobeUniforms mapUniforms_{};
@@ -148,6 +159,10 @@ private:
     float densityOpacity_ = 0.35F;
     bool hasDensityColorMap_ = false;
     bool equirectangular_ = false;
+    bool hillShadingEnabled_ = false;
+    float hillSunDirectionDegrees_ = -45.0F;
+    float hillSunElevationDegrees_ = 45.0F;
+    float hillShadingIntensity_ = 0.75F;
     glm::vec3 graticuleColor_{0.75F};
     glm::vec3 highlightedGraticuleColor_{1.0F};
     glm::vec3 wireframeColor_{1.0F, 1.0F, 0.0F};
@@ -165,6 +180,9 @@ private:
     // when the wireframe is drawn, so selection strokes don't pay for a hidden wireframe.
     std::vector<float> selectionWeights_;
     bool wireWeightsDirty_ = true;
+    std::vector<glm::vec3> meshPositions_;
+    std::vector<float> meshElevations_;
+    std::vector<std::uint32_t> meshIndices_;
 
     void UploadColorMap(const ColorMap& map, GLuint texture);
     GLuint GetLayerTexture(const ColorMap& map, bool selection);

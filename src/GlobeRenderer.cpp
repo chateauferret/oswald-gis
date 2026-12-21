@@ -119,6 +119,10 @@ bool validColor(const glm::vec3& color) {
 
 } // namespace
 
+std::vector<glm::vec3> buildTerrainNormals(std::span<const glm::vec3> positions,
+                                           std::span<const float> elevations,
+                                           std::span<const std::uint32_t> indices);
+
 GlobeRenderer::Resources::~Resources() {
     for (const auto& [layer, buffer] : layerElevationBuffers) {
         (void)layer;
@@ -192,7 +196,10 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
             uniform(program, "uDensityEnabled"),
             uniform(program, "uDensityOpacity"),
             uniform(program, "uLayerOpacity"),
-            uniform(program, "uLayerStack")};
+            uniform(program, "uLayerStack"),
+            uniform(program, "uHillShadingEnabled"),
+            uniform(program, "uSunDirectionObject"),
+            uniform(program, "uHillShadingIntensity")};
         glProgramUniform1i(program, uniform(program, "uColorLut"), 1);
         glProgramUniform1i(program, uniform(program, "uSelectionColorLut"), 2);
         glProgramUniform1i(program, uniform(program, "uDensityColorLut"), 3);
@@ -238,6 +245,9 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
     glVertexArrayAttribBinding(resources_.vao, 5, 5);
     glVertexArrayAttribFormat(resources_.vao, 6, 1, GL_FLOAT, GL_FALSE, 0);
     glVertexArrayAttribBinding(resources_.vao, 6, 6);
+    glEnableVertexArrayAttrib(resources_.vao, 7);
+    glVertexArrayAttribFormat(resources_.vao, 7, 3, GL_FLOAT, GL_FALSE, 0);
+    glVertexArrayAttribBinding(resources_.vao, 7, 7);
     glVertexAttrib1f(4, 1.0F);
     glVertexArrayVertexBuffer(resources_.vao, 0, resources_.positionBuffer, 0, sizeof(glm::vec3));
     glVertexArrayVertexBuffer(resources_.vao, 1, resources_.elevationBuffer, 0, sizeof(float));
@@ -587,7 +597,14 @@ void GlobeRenderer::UpdateElevations(std::span<const GridVertex> vertices) {
     }
     const auto bytes = bufferSize(std::span<const float>(elevations));
     glNamedBufferSubData(resources_.elevationBuffer, 0, bytes, elevations.data());
-    checkGl("Updating globe elevations");
+    meshElevations_.assign(elevations.begin(), elevations.end());
+    if (!meshPositions_.empty() && !meshIndices_.empty()) {
+        const auto normals = buildTerrainNormals(meshPositions_, meshElevations_, meshIndices_);
+        glNamedBufferData(resources_.normalBuffer, bufferSize(std::span<const glm::vec3>(normals)),
+                          normals.data(), GL_DYNAMIC_DRAW);
+    }
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    checkGl("Updating layer elevations");
 }
 
 void GlobeRenderer::UpdateLayerElevations(const ElevationLayer& layer,
@@ -825,6 +842,22 @@ void GlobeRenderer::SetDensityOpacity(float opacity) {
     densityOpacity_ = std::isfinite(opacity) ? std::clamp(opacity, 0.0F, 1.0F) : 0.0F;
 }
 
+void GlobeRenderer::SetHillShadingEnabled(bool enabled) {
+    hillShadingEnabled_ = enabled;
+}
+
+void GlobeRenderer::SetHillShadingParameters(float sunDirectionDegrees,
+                                             float sunElevationDegrees, float intensity) {
+    if (!std::isfinite(sunDirectionDegrees) || sunDirectionDegrees < -180.0F || sunDirectionDegrees > 180.0F ||
+        !std::isfinite(sunElevationDegrees) || sunElevationDegrees < 0.0F || sunElevationDegrees > 90.0F ||
+        !std::isfinite(intensity)) {
+        throw std::invalid_argument("Hill-shading parameters are outside their valid ranges.");
+    }
+    hillSunDirectionDegrees_ = sunDirectionDegrees;
+    hillSunElevationDegrees_ = sunElevationDegrees;
+    hillShadingIntensity_ = std::clamp(intensity, 0.0F, 1.0F);
+}
+
 void GlobeRenderer::UploadColorMap(const ColorMap& map, GLuint texture) {
     const auto stops = map.GetStops();
     if (stops.size() < 2) {
@@ -886,6 +919,16 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     const auto matrix = projection * view * modelMatrix;
     const auto viewDirection = glm::normalize(glm::vec3(glm::inverse(modelMatrix) *
                                                          glm::vec4(0.0F, -1.0F, 0.0F, 0.0F)));
+    const auto viewRight = glm::normalize(glm::vec3(glm::inverse(modelMatrix) *
+                                                    glm::vec4(1.0F, 0.0F, 0.0F, 0.0F)));
+    const auto viewUp = glm::normalize(glm::vec3(glm::inverse(modelMatrix) *
+                                                 glm::vec4(0.0F, 0.0F, 1.0F, 0.0F)));
+    const float azimuth = glm::radians(hillSunDirectionDegrees_);
+    const float elevation = glm::radians(hillSunElevationDegrees_);
+    const auto sunDirectionObject = glm::normalize(
+        std::cos(elevation) * (std::sin(azimuth) * viewRight + std::cos(azimuth) * viewUp) +
+        std::sin(elevation) * viewDirection);
+
     glViewport(0, 0, framebufferWidth, framebufferHeight);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
@@ -912,6 +955,10 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     glProgramUniform1i(program, locations.equirectangular, equirectangular_ ? 1 : 0);
     glProgramUniform1i(program, locations.densityEnabled, densityEnabled_ ? 1 : 0);
     glProgramUniform1f(program, locations.densityOpacity, densityOpacity_);
+    glProgramUniform1i(program, locations.hillShadingEnabled, hillShadingEnabled_ ? 1 : 0);
+    glProgramUniform3fv(program, locations.sunDirectionObject, 1,
+                        glm::value_ptr(sunDirectionObject));
+    glProgramUniform1f(program, locations.hillShadingIntensity, hillShadingIntensity_);
     if (densityEnabled_) {
         if (!hasDensityColorMap_) {
             throw std::logic_error("Upload a density colour map before drawing the density overlay.");
@@ -1060,4 +1107,52 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     }
     glUseProgram(0);
     checkGl("Drawing globe");
+}
+
+std::vector<glm::vec3> buildTerrainNormals(std::span<const glm::vec3> positions,
+                                           std::span<const float> elevations,
+                                           std::span<const std::uint32_t> indices) {
+    std::vector<std::vector<std::uint32_t>> neighbors(positions.size());
+    for (std::size_t face = 0; face + 2 < indices.size(); face += 3) {
+        const std::array<std::uint32_t, 3> corners{indices[face], indices[face + 1], indices[face + 2]};
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto a = corners[i];
+            const auto b = corners[(i + 1) % 3];
+            if (std::find(neighbors[a].begin(), neighbors[a].end(), b) == neighbors[a].end()) neighbors[a].push_back(b);
+            if (std::find(neighbors[b].begin(), neighbors[b].end(), a) == neighbors[b].end()) neighbors[b].push_back(a);
+        }
+    }
+    std::vector<glm::vec3> normals(positions.size());
+    constexpr float feetToKilometres = 0.0003048F;
+    constexpr float hillShadeExaggeration = 1000.0F;
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        const glm::vec3 point = glm::normalize(positions[i]);
+        const glm::vec3 reference = std::abs(point.z) < 0.9F
+            ? glm::vec3(0.0F, 0.0F, 1.0F) : glm::vec3(0.0F, 1.0F, 0.0F);
+        const glm::vec3 east = glm::normalize(glm::cross(reference, point));
+        const glm::vec3 north = glm::normalize(glm::cross(point, east));
+        double xx = 0.0, xy = 0.0, yy = 0.0, xe = 0.0, ye = 0.0;
+        for (const auto neighbor : neighbors[i]) {
+            const glm::vec3 q = glm::normalize(positions[neighbor]);
+            const glm::vec3 tangent = q - point * glm::dot(q, point);
+            const float distance = glm::length(tangent);
+            if (distance < 1.0e-6F) continue;
+            const glm::vec3 tangentDirection = tangent / distance;
+            const float x = glm::dot(tangentDirection, east) * distance;
+            const float y = glm::dot(tangentDirection, north) * distance;
+            const float elevationChangeKm = (elevations[neighbor] - elevations[i]) * feetToKilometres;
+            const float scaledElevation = elevationChangeKm / (distance * 6371.0F) * hillShadeExaggeration;
+            xx += static_cast<double>(x) * x;
+            xy += static_cast<double>(x) * y;
+            yy += static_cast<double>(y) * y;
+            xe += static_cast<double>(x) * scaledElevation;
+            ye += static_cast<double>(y) * scaledElevation;
+        }
+        const double determinant = xx * yy - xy * xy;
+        normals[i] = determinant > 1.0e-12
+            ? glm::normalize(point - east * static_cast<float>((xe * yy - ye * xy) / determinant)
+                                   - north * static_cast<float>((ye * xx - xe * xy) / determinant))
+            : point;
+    }
+    return normals;
 }

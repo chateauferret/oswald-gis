@@ -7,6 +7,7 @@ in float gDensity;
 in float gValidity;
 in float gLayerWeight;
 in float gCumulativeWeight;
+in vec3 gTerrainNormal;
 
 uniform sampler1D uColorLut;
 uniform sampler1D uSelectionColorLut;
@@ -22,6 +23,9 @@ uniform vec3 uHighlightedGraticuleColor;
 uniform bool uEquirectangular;
 uniform bool uLayerStack;
 uniform float uLayerOpacity;
+uniform bool uHillShadingEnabled;
+uniform vec3 uSunDirectionObject;
+uniform float uHillShadingIntensity;
 
 out vec4 FragColor;
 
@@ -73,6 +77,12 @@ void main() {
     if (uDensityEnabled) {
         vec3 densityColor = GetHypsometricColor(-32767.0 + gDensity, uDensityColorLut);
         color = mix(color, densityColor, clamp(uDensityOpacity, 0.0, 1.0));
+    }
+    if (uHillShadingEnabled) {
+        float illumination = dot(normalize(gTerrainNormal), normalize(uSunDirectionObject));
+        float shade = mix(1.0, clamp(0.5 + 0.5 * illumination, 0.0, 1.0),
+                          clamp(uHillShadingIntensity, 0.0, 1.0));
+        color *= shade;
     }
 
     vec3 normal = normalize(gObjectPosition);

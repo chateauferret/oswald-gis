@@ -239,7 +239,7 @@ void testProjects() {
             bytes = validBytes;
         }
         // Legacy formats have neither opacity nor the Custom blend mode.
-        if (i == 0) {
+        if (source.GetLayers()[i]->GetBlendMode() == LayerBlendMode::Custom) {
             std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(layerCursor),
                       bytes.begin() + static_cast<std::ptrdiff_t>(layerCursor + 4), 0);
         }

@@ -268,3 +268,26 @@ boundaries, script format, and build/test details.
    30.1. Onboard the ImCurve library (https://github.com/jsoulier/imcurve). Set input values on the horizontal, output values on the vertical access. Scale each access from -32767 to +32767.
 
    30.2. Expose the value mapper function to the Python API for use in automation scripts. Have a function "mapper" which returns a mapper object, allow the script to add points to the mapper by calling a function on it with input and output values and optionally Bezier characteristics, and one more function that returns an output value for a given input value.
+
+31. **Hill shading**.
+
+   31.1. Place a checkbox on the display options panel to enable or disable hill shading. Place a tab on the Preferences dialog for the hill shading parameters: direction of Sun (-180 to +180 degrees), elevation of Sun (0 to 90 degrees) and intensity of Sun (0.0 to 1.0, slider).
+
+   31.2. When the hill shading enable checkbox is checked, apply hill shading to the globe using the parameters given. Take the direction and elevation of the Sun as relative to the centre of the globe view, and it doesn't change as the globe is oanned or zoomed. Implement hill shading as a cartographic effect rather than as a 3D scene.
+
+32. **Colourmap editor**. Implement a colourmap editor using the ImGradientHDR library. Save and load colourmaps in the format of the flies in assets/colormaps. If an colormap in use is edited, update the globe display to use the changed colormap. If a colormap assigned to any layer is edited, update the colormap icos for that layer in the layer's panel in the layer list.
+
+33. **Named extents**. On the Select menu, add an item "Save as Extent" and an item "Select Extent". Create a roster (key-value pair store) which holds extents (selections) mapped to their names. Persist and retrieve this roster with the project when saved and opened.
+
+   33.1. When "Save as Extent" is invoked, capture a name for the extent and add it to the extents roster.
+
+   33.2. When "Select Extent" is invoked. bring up a sub-menu listing the extents in the roster; when one is picked, replace any existing selection with that extent.
+
+   33.3. Place a further item "Manage extents..." on the Select menu. When invoked, this brings up a dialog with a list of the extents in the roster by name, and allows them to be reordered (by dragging) or deleted (with confirmation).
+
+34. **Layer folders**.
+
+35. **Default paths**.
+
+36. **Graticule parameters**.
+

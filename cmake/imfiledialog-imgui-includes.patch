@@ -1,0 +1,319 @@
+diff --git a/ImFileDialog.h b/ImFileDialog.h
+--- a/ImFileDialog.h
++++ b/ImFileDialog.h
+@@ -1,5 +1,7 @@
+ #pragma once
++#include <atomic>
+ #include <ctime>
++#include <mutex>
+ #include <stack>
+ #include <string>
+ #include <thread>
+@@ -120,7 +122,8 @@ namespace ifd {
+ 		void m_clearIconPreview();
+ 
+ 		std::thread* m_previewLoader;
+-		bool m_previewLoaderRunning;
++		std::atomic<bool> m_previewLoaderRunning;
++		std::mutex m_previewMutex;
+ 		void m_stopPreviewLoader();
+ 		void m_loadPreview();
+ 
+diff --git a/ImFileDialog.cpp b/ImFileDialog.cpp
+--- a/ImFileDialog.cpp
++++ b/ImFileDialog.cpp
+@@ -7,8 +7,8 @@
+ #include <algorithm>
+ #include <sys/stat.h>
+ #define IMGUI_DEFINE_MATH_OPERATORS
+-#include <imgui/imgui.h>
+-#include <imgui/imgui_internal.h>
++#include <imgui.h>
++#include <imgui_internal.h>
+ 
+ #define STB_IMAGE_IMPLEMENTATION
+ #include "stb_image.h"
+@@ -33,6 +33,27 @@ namespace ifd {
+ 	static const char* GetDefaultFolderIcon();
+ 	static const char* GetDefaultFileIcon();
+ 
++	// File extensions are ASCII; do not pass signed UTF-8 bytes to tolower.
++	static std::string LowerExtension(std::string value)
++	{
++		for (char& c : value)
++			if (c >= 'A' && c <= 'Z')
++				c = static_cast<char>(c - 'A' + 'a');
++		return value;
++	}
++
++	template <size_t N>
++	static bool CopyText(char (&dest)[N], const std::string& value)
++	{
++		if (value.size() >= N) {
++			dest[0] = 0;
++			return false;
++		}
++		std::copy(value.begin(), value.end(), dest);
++		dest[value.size()] = 0;
++		return true;
++	}
++
+ 	/* UI CONTROLS */
+ 	bool FolderNode(const char* label, ImTextureID icon, bool& clicked)
+ 	{
+@@ -43,11 +64,11 @@ namespace ifd {
+ 
+ 		clicked = false;
+ 
+-		ImU32 id = window->GetID(label);
++		ImU32 id = window->GetID("##folder");
+ 		int opened = window->StateStorage.GetInt(id, 0);
+ 		ImVec2 pos = window->DC.CursorPos;
+ 		const bool is_mouse_x_over_arrow = (g.IO.MousePos.x >= pos.x && g.IO.MousePos.x < pos.x + g.FontSize);
+-		if (ImGui::InvisibleButton(label, ImVec2(-FLT_MIN, g.FontSize + g.Style.FramePadding.y * 2)))
++		if (ImGui::InvisibleButton("##folder", ImVec2(-FLT_MIN, g.FontSize + g.Style.FramePadding.y * 2)))
+ 		{
+ 			if (is_mouse_x_over_arrow) {
+ 				int* p_opened = window->StateStorage.GetIntRef(id, 0);
+@@ -72,9 +93,9 @@ namespace ifd {
+ 		float text_posX = icon_posX + g.Style.FramePadding.y + ICON_SIZE;
+ 		ImGui::RenderArrow(window->DrawList, ImVec2(pos.x, pos.y+g.Style.FramePadding.y), ImGui::ColorConvertFloat4ToU32(ImGui::GetStyle().Colors[((hovered && is_mouse_x_over_arrow) || opened) ? ImGuiCol_Text : ImGuiCol_TextDisabled]), opened ? ImGuiDir_Down : ImGuiDir_Right);
+ 		window->DrawList->AddImage(icon, ImVec2(icon_posX, pos.y), ImVec2(icon_posX + ICON_SIZE, pos.y + ICON_SIZE));
+-		ImGui::RenderText(ImVec2(text_posX, pos.y + g.Style.FramePadding.y), label);
++		ImGui::RenderText(ImVec2(text_posX, pos.y + g.Style.FramePadding.y), label, nullptr, false);
+ 		if (opened)
+-			ImGui::TreePush(label);
++			ImGui::TreePush("##folder");
+ 		return opened != 0;
+ 	}
+ 	bool FileNode(const char* label, ImTextureID icon) {
+@@ -97,7 +118,8 @@ namespace ifd {
+ 		
+ 		return ret;
+ 	}
+-	bool PathBox(const char* label, std::filesystem::path& path, char* pathBuffer, ImVec2 size_arg) {
++	template <size_t N>
++	bool PathBox(const char* label, std::filesystem::path& path, char (&pathBuffer)[N], ImVec2 size_arg) {
+ 		ImGuiWindow* window = ImGui::GetCurrentWindow();
+ 		if (window->SkipItems)
+ 			return false;
+@@ -131,7 +153,7 @@ namespace ifd {
+ 				if (section.size() == 1 && (section[0] == '\\' || section[0] == '/'))
+ 					continue;
+ 
+-				totalWidth += ImGui::CalcTextSize(section.c_str()).x + style.FramePadding.x * 2.0f + GUI_ELEMENT_SIZE;
++				totalWidth += ImGui::CalcTextSize(section.c_str(), nullptr, false).x + style.FramePadding.x * 2.0f + GUI_ELEMENT_SIZE;
+ 				btnList.push_back(section);
+ 			}
+ 			totalWidth -= GUI_ELEMENT_SIZE;
+@@ -142,7 +164,7 @@ namespace ifd {
+ 			bool isFirstElement = true;
+ 			for (size_t i = 0; i < btnList.size(); i++) {
+ 				if (totalWidth > size.x - 30 && i != btnList.size() - 1) { // trim some buttons if there's not enough space
+-					float elSize = ImGui::CalcTextSize(btnList[i].c_str()).x + style.FramePadding.x * 2.0f + GUI_ELEMENT_SIZE;
++					float elSize = ImGui::CalcTextSize(btnList[i].c_str(), nullptr, false).x + style.FramePadding.x * 2.0f + GUI_ELEMENT_SIZE;
+ 					totalWidth -= elSize;
+ 					continue;
+ 				}
+@@ -154,7 +176,11 @@ namespace ifd {
+ 					anyOtherHC |= ImGui::IsItemHovered() | ImGui::IsItemClicked();
+ 					ImGui::SameLine();
+ 				}
+-				if (ImGui::Button(btnList[i].c_str(), ImVec2(0, GUI_ELEMENT_SIZE))) {
++				const ImVec2 textSize = ImGui::CalcTextSize(btnList[i].c_str(), nullptr, false);
++				const ImVec2 buttonPos = ImGui::GetCursorScreenPos();
++				bool pressed = ImGui::Button("##path_component", ImVec2(textSize.x + style.FramePadding.x * 2.0f, GUI_ELEMENT_SIZE));
++				window->DrawList->AddText(ImVec2(buttonPos.x + style.FramePadding.x, buttonPos.y + (GUI_ELEMENT_SIZE - textSize.y) * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), btnList[i].c_str());
++				if (pressed) {
+ #ifdef _WIN32
+ 					std::string newPath = "";
+ #else
+@@ -182,8 +208,7 @@ namespace ifd {
+ 
+ 
+ 			// click state
+-			if (!anyOtherHC && clicked) {
+-				strcpy(pathBuffer, path.u8string().c_str());
++			if (!anyOtherHC && clicked && CopyText(pathBuffer, path.u8string())) {
+ 				*state |= 0b001;
+ 				*state &= 0b011; // remove SetKeyboardFocus flag
+ 			}
+@@ -209,7 +234,7 @@ namespace ifd {
+ 				if (!ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+ 					*state |= 0b100;
+ 			}
+-			if (ImGui::InputTextEx("##pathbox_input", "", pathBuffer, 1024, size_arg, ImGuiInputTextFlags_EnterReturnsTrue)) {
++			if (ImGui::InputTextEx("##pathbox_input", "", pathBuffer, N, size_arg, ImGuiInputTextFlags_EnterReturnsTrue)) {
+ 				std::string tempStr(pathBuffer);
+ 				if (std::filesystem::exists(tempStr))
+ 					path = std::filesystem::u8path(tempStr); 
+@@ -294,7 +319,7 @@ namespace ifd {
+ 		ImVec2 pos = window->DC.CursorPos;
+ 		bool ret = false;
+ 
+-		if (ImGui::InvisibleButton(label, size))
++		if (ImGui::InvisibleButton("##file_icon", size))
+ 			ret = true;
+ 
+ 		bool hovered = ImGui::IsItemHovered();
+@@ -307,7 +332,7 @@ namespace ifd {
+ 
+ 		float iconSize = size.y - g.FontSize * 2;
+ 		float iconPosX = pos.x + (size.x - iconSize) / 2.0f;
+-		ImVec2 textSize = ImGui::CalcTextSize(label, 0, true, size.x);
++		ImVec2 textSize = ImGui::CalcTextSize(label, 0, false, size.x);
+ 
+ 		
+ 		if (hovered || active || isSelected)
+@@ -591,7 +616,7 @@ namespace ifd {
+ 			if (filename.size() == 0)
+ 				filename = m_selections[0].u8string(); // drive
+ 
+-			strcpy(m_inputTextbox, filename.c_str());
++			CopyText(m_inputTextbox, filename);
+ 		}
+ 		else {
+ 			std::string textboxVal = "";
+@@ -602,7 +627,8 @@ namespace ifd {
+ 
+ 				textboxVal += "\"" + filename + "\", ";
+ 			}
+-			strcpy(m_inputTextbox, textboxVal.substr(0, textboxVal.size() - 2).c_str());
++			if (!CopyText(m_inputTextbox, textboxVal.substr(0, textboxVal.size() - 2)))
++				CopyText(m_inputTextbox, "(multiple files selected)");
+ 		}
+ 	}
+ 
+@@ -851,12 +877,12 @@ namespace ifd {
+ 		m_stopPreviewLoader();
+ 
+ 		for (auto& data : m_content) {
+-			if (!data.HasIconPreview)
+-				continue;
+-
+-			data.HasIconPreview = false;
+-			this->DeleteTexture(data.IconPreview);
++			if (data.HasIconPreview) {
++				data.HasIconPreview = false;
++				this->DeleteTexture(data.IconPreview);
++				data.IconPreview = nullptr;
++			}
+ 
+ 			if (data.IconPreviewData != nullptr) {
+ 				stbi_image_free(data.IconPreviewData);
+ 				data.IconPreviewData = nullptr;
+@@ -878,27 +904,34 @@ namespace ifd {
+ 	void FileDialog::m_loadPreview()
+ 	{
+ 		for (size_t i = 0; m_previewLoaderRunning && i < m_content.size(); i++) {
+ 			auto& data = m_content[i];
+ 
+-			if (data.HasIconPreview)
+-				continue;
++			{
++				std::lock_guard<std::mutex> lock(m_previewMutex);
++				if (data.HasIconPreview || data.IconPreviewData != nullptr)
++					continue;
++			}
+ 
+ 			if (data.Path.has_extension()) {
+-				std::string ext = data.Path.extension().u8string();
++				std::string ext = LowerExtension(data.Path.extension().u8string());
+ 				if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga") {
+ 					int width, height, nrChannels;
+ 					unsigned char* image = stbi_load(data.Path.u8string().c_str(), &width, &height, &nrChannels, STBI_rgb_alpha);
+ 
+-					if (image == nullptr || width == 0 || height == 0)
++					if (image == nullptr)
+ 						continue;
++					if (width <= 0 || height <= 0) {
++						stbi_image_free(image);
++						continue;
++					}
+ 
+-					data.HasIconPreview = true;
++					std::lock_guard<std::mutex> lock(m_previewMutex);
+ 					data.IconPreviewData = image;
+ 					data.IconPreviewWidth = width;
+ 					data.IconPreviewHeight = height;
+ 				}
+ 			}
+ 		}
+ 
+ 		m_previewLoaderRunning = false;
+ 	}
+@@ -982,10 +1015,12 @@ namespace ifd {
+ 						if (m_filterSelection < m_filterExtensions.size()) {
+ 							const auto& exts = m_filterExtensions[m_filterSelection];
+ 							if (exts.size() > 0) {
+-								std::string extension = info.Path.extension().u8string();
++								std::string extension = LowerExtension(info.Path.extension().u8string());
+ 
+ 								// extension not found? skip
+-								if (std::count(exts.begin(), exts.end(), extension) == 0)
++								if (std::none_of(exts.begin(), exts.end(), [&](const std::string& ext) {
++									return LowerExtension(ext) == extension;
++								}))
+ 									continue;
+ 							}
+ 						}
+@@ -1000,6 +1035,9 @@ namespace ifd {
+ 	}
+ 	void FileDialog::m_sortContent(unsigned int column, unsigned int sortDirection)
+ 	{
++		// Sorting moves FileData objects; never do it while the loader uses them.
++		m_stopPreviewLoader();
++
+ 		// 0 -> name, 1 -> date, 2 -> size
+ 		m_sortColumn = column;
+ 		m_sortDirection = sortDirection;
+@@ -1126,7 +1164,12 @@ namespace ifd {
+ 					ImGui::TableSetColumnIndex(0);
+ 					ImGui::Image((ImTextureID)m_getIcon(entry.Path), ImVec2(ICON_SIZE, ICON_SIZE));
+ 					ImGui::SameLine();
+-					if (ImGui::Selectable(filename.c_str(), isSelected, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
++					ImGui::PushID(fileId);
++					ImVec2 textPos = ImGui::GetCursorScreenPos();
++					bool selected = ImGui::Selectable("##file", isSelected, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick);
++					ImGui::PopID();
++					ImGui::GetWindowDrawList()->AddText(textPos, ImGui::GetColorU32(ImGuiCol_Text), filename.c_str());
++					if (selected) {
+ 						std::error_code ec;
+ 						bool isDir = std::filesystem::is_directory(entry.Path, ec);
+ 
+@@ -1165,10 +1208,20 @@ namespace ifd {
+ 			// content
+ 			int fileId = 0;
+ 			for (auto& entry : m_content) {
+-				if (entry.HasIconPreview && entry.IconPreviewData != nullptr) {
+-					entry.IconPreview = this->CreateTexture(entry.IconPreviewData, entry.IconPreviewWidth, entry.IconPreviewHeight, 1);
+-					stbi_image_free(entry.IconPreviewData);
++				uint8_t* previewData = nullptr;
++				int previewWidth, previewHeight;
++				{
++					std::lock_guard<std::mutex> lock(m_previewMutex);
++					previewData = entry.IconPreviewData;
+ 					entry.IconPreviewData = nullptr;
++					previewWidth = entry.IconPreviewWidth;
++					previewHeight = entry.IconPreviewHeight;
++					if (previewData != nullptr)
++						entry.HasIconPreview = true;
++				}
++				if (previewData != nullptr) {
++					entry.IconPreview = this->CreateTexture(previewData, previewWidth, previewHeight, 1);
++					stbi_image_free(previewData);
+ 				}
+ 
+ 				std::string filename = entry.Path.filename().u8string();
+@@ -1177,7 +1230,10 @@ namespace ifd {
+ 
+ 				bool isSelected = std::count(m_selections.begin(), m_selections.end(), entry.Path);
+ 
+-				if (FileIcon(filename.c_str(), isSelected, entry.HasIconPreview ? entry.IconPreview : (ImTextureID)m_getIcon(entry.Path), ImVec2(32 + 16 * m_zoom, 32 + 16 * m_zoom), entry.HasIconPreview, entry.IconPreviewWidth, entry.IconPreviewHeight)) {
++				ImGui::PushID(fileId);
++				bool selected = FileIcon(filename.c_str(), isSelected, entry.HasIconPreview ? entry.IconPreview : (ImTextureID)m_getIcon(entry.Path), ImVec2(32 + 16 * m_zoom, 32 + 16 * m_zoom), entry.HasIconPreview, previewWidth, previewHeight);
++				ImGui::PopID();
++				if (selected) {
+ 					std::error_code ec;
+ 					bool isDir = std::filesystem::is_directory(entry.Path, ec);
+ 

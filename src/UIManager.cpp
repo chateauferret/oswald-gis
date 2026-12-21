@@ -6,6 +6,7 @@
 #include "AutomationManagedRunner.hpp"
 #include <TextEditor.h>
 #include <imcurve_editor.hpp>
+#include <ImFileDialog.h>
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -4726,6 +4727,7 @@ void UIManager::BeginProjectDialog(ProjectAction action) {
              !brushScriptDirectory_.empty() && std::filesystem::is_directory(brushScriptDirectory_) ?
                  brushScriptDirectory_ : std::filesystem::current_path()) :
             !projectPath_.empty() ? projectPath_.parent_path() :
+            !projectDirectory_.empty() ? std::filesystem::path(projectDirectory_) :
             projectBrowser_.GetDirectory().empty() ? std::filesystem::current_path() :
                                                     projectBrowser_.GetDirectory();
         projectBrowser_.Navigate(directory, true);
@@ -4947,6 +4949,10 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
             return true;
         });
 
+    if (projectPickerOpen_ && !ImGui::IsPopupOpen("Project File")) {
+        ifd::FileDialog::Instance().Close();
+        projectPickerOpen_ = false;
+    }
     if (projectDialogOpen_) {
         ImGui::OpenPopup("Project File");
         projectDialogOpen_ = false;
@@ -4968,61 +4974,63 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
                                opening ? "Open Project" :
                                layerExport ? "Export Layer" :
                                imageExport ? "Export Image" : exporting ? "Export Data" : "Save Project");
-        const auto navigate = [&](const std::filesystem::path& directory) {
-            try {
-                projectBrowser_.Navigate(directory, true);
-                projectDirectory_ = projectBrowser_.GetDirectory().string();
-                projectError_.clear();
-            } catch (const std::exception& error) {
-                projectError_ = error.what();
-            }
-        };
-        const bool go = RenderPathInput("Folder", projectDirectory_, true, false,
-                                        ImGuiInputTextFlags_EnterReturnsTrue, nullptr,
-                                        ImGui::CalcTextSize("Go").x +
-                                            ImGui::GetStyle().FramePadding.x * 2.0F);
+        ImGui::InputText("Folder", &projectDirectory_);
         ImGui::SameLine();
-        if (ImGui::Button("Go") || go) {
-            navigate(projectDirectory_);
-        }
-        if (ImGui::Button("Up")) {
-            navigate(projectBrowser_.GetDirectory().parent_path());
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Refresh")) {
-            navigate(projectBrowser_.GetDirectory());
-        }
-        std::filesystem::path nextDirectory;
         bool perform = false;
         bool fileNameChanged = false;
-        if (ImGui::BeginChild("ProjectFiles", ImVec2(0, 170), true)) {
-            for (const auto& entry : projectBrowser_.GetEntries()) {
-                ImGui::PushID(&entry);
-                const auto position = ImGui::GetCursorScreenPos();
-                const auto name = entry.path.filename().string();
-                if (ImGui::Selectable("##file", name == projectFileName_,
-                                      ImGuiSelectableFlags_AllowDoubleClick)) {
-                    if (entry.isDirectory) {
-                        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                            nextDirectory = entry.path;
-                        }
-                    } else {
-                        projectFileName_ = name;
-                        fileNameChanged = true;
-                        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && opening) {
-                            perform = true;
-                        }
-                    }
+        constexpr const char* pickerKey = "OswaldProjectFilePicker";
+        bool pickerOpen = projectPickerOpen_;
+        bool startingPicker = false;
+        try {
+            auto& picker = ifd::FileDialog::Instance();
+            if (ImGui::Button("Browse...")) {
+                if (!picker.CreateTexture || !picker.DeleteTexture) {
+                    throw std::runtime_error("File browser texture callbacks are not initialized.");
                 }
-                const auto label = (entry.isDirectory ? "[Folder] " : "") + name;
-                ImGui::GetWindowDrawList()->AddText(position, ImGui::GetColorU32(ImGuiCol_Text),
-                                                   label.c_str());
-                ImGui::PopID();
+                const auto directory = projectDirectory_.empty() ? std::filesystem::current_path() :
+                    std::filesystem::absolute(projectDirectory_);
+                if (!std::filesystem::is_directory(directory)) {
+                    throw std::invalid_argument("The selected folder does not exist or is not a directory.");
+                }
+                const char* filter = scriptFile ? "Brush scripts (*.toml){.toml},.*" :
+                    !exporting ? "Oswald projects (*.oswald){.oswald},.*" :
+                    exportFormat_ == 0 ? "PNG (*.png){.png},BMP (*.bmp){.bmp},TGA (*.tga){.tga},TIFF (*.tif;*.tiff){.tif,.tiff},.*" :
+                    exportFormat_ == 1 ? "BMP (*.bmp){.bmp},PNG (*.png){.png},TGA (*.tga){.tga},TIFF (*.tif;*.tiff){.tif,.tiff},.*" :
+                    exportFormat_ == 2 ? "TGA (*.tga){.tga},PNG (*.png){.png},BMP (*.bmp){.bmp},TIFF (*.tif;*.tiff){.tif,.tiff},.*" :
+                                         "TIFF (*.tif;*.tiff){.tif,.tiff},PNG (*.png){.png},BMP (*.bmp){.bmp},TGA (*.tga){.tga},.*";
+                // Open requires an existing file; Save accepts a new name and does not
+                // confirm replacement in this version. The project dialog confirms all outputs.
+                startingPicker = true;
+                const bool started = opening ?
+                    picker.Open(pickerKey, "Choose file", filter, false, directory.string()) :
+                    picker.Save(pickerKey, "Choose file", filter, directory.string());
+                startingPicker = false;
+                if (!started) {
+                    throw std::runtime_error("Another file browser is already open.");
+                }
+                pickerOpen = true;
+                projectPickerOpen_ = true;
+                projectError_.clear();
             }
-        }
-        ImGui::EndChild();
-        if (!nextDirectory.empty()) {
-            navigate(nextDirectory);
+            // Render the nested popup from its parent scope on every frame.
+            if (projectPickerOpen_ && picker.IsDone(pickerKey)) {
+                if (picker.HasResult()) {
+                    const auto path = picker.GetResult();
+                    projectDirectory_ = path.parent_path().string();
+                    projectFileName_ = path.filename().string();
+                    fileNameChanged = true;
+                    projectError_.clear();
+                }
+                picker.Close();
+                projectPickerOpen_ = false;
+                // ImFileDialog::Close clears its state but does not close the ImGui popup.
+                if (ImGui::IsPopupOpen("###OswaldProjectFilePicker")) {
+                    ImGui::ClosePopupToLevel(ImGui::GetCurrentContext()->BeginPopupStack.Size, true);
+                }
+            }
+        } catch (const std::exception& error) {
+            if (startingPicker) ifd::FileDialog::Instance().Close();
+            projectError_ = error.what();
         }
         perform |= ImGui::InputText("File name", &projectFileName_,
                                     ImGuiInputTextFlags_EnterReturnsTrue);
@@ -5100,7 +5108,7 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
             try {
                 auto path = std::filesystem::path(projectFileName_);
                 if (path.is_relative()) {
-                    path = projectBrowser_.GetDirectory() / path;
+                    path = std::filesystem::path(projectDirectory_) / path;
                 }
                 if (!opening && path.extension().empty()) {
                     const std::array extensions{".png", ".bmp", ".tga", ".tif"};
@@ -5156,7 +5164,7 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel") || (!overwriteOpen && ImGui::IsKeyPressed(ImGuiKey_Escape))) {
+        if (ImGui::Button("Cancel") || (!overwriteOpen && !pickerOpen && ImGui::IsKeyPressed(ImGuiKey_Escape))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -5597,6 +5605,26 @@ void UIManager::StartEnvironmentAction(const std::string& action) {
 bool UIManager::RenderPathInput(const char* label, std::string& value, bool directory,
                                 bool allowNewDirectory, int flags,
                                 const char* extensionFilter, float trailingItemWidth) {
+    // Reap sessions already closed by the end-of-frame hook, or by an earlier
+    // popup closure in this frame, before another path input can use the picker.
+    auto& popupStack = ImGui::GetCurrentContext()->OpenPopupStack;
+    for (auto& entry : pathPickers_) {
+        auto& state = entry.second;
+        if (!state.active) continue;
+        const bool stillOpen = std::any_of(popupStack.begin(), popupStack.end(),
+            [&](const ImGuiPopupData& popup) { return popup.PopupId == state.popupId; });
+        if (!state.lease->active || !stillOpen) {
+            if (state.lease->pickerOpen) {
+                ifd::FileDialog::Instance().Close();
+                state.lease->pickerOpen = false;
+            }
+            state.lease->active = false;
+            state = PathPickerState{};
+        }
+    }
+
+    const auto id = ImGui::GetID(label);
+    auto& state = pathPickers_[id];
     ImGui::PushID(label);
     ImGui::TextUnformatted(label);
     ImGui::SetNextItemWidth(std::max(
@@ -5607,102 +5635,187 @@ bool UIManager::RenderPathInput(const char* label, std::string& value, bool dire
     bool changed = ImGui::InputText("##path", &value, flags);
     ImGui::SameLine();
     if (ImGui::Button("...")) {
-        pathBrowser_ = RasterFileBrowser{};
-        pathSelection_.clear();
-        pathBrowserError_.clear();
-        pathNewDirectory_.clear();
+        state = PathPickerState{};
         try {
+            auto& picker = ifd::FileDialog::Instance();
+            if (!picker.CreateTexture || !picker.DeleteTexture)
+                throw std::runtime_error("File browser texture callbacks are not initialized.");
             std::filesystem::path initial = value.empty()
                 ? std::filesystem::current_path() : std::filesystem::absolute(value);
-            if (allowNewDirectory && !std::filesystem::exists(initial)) {
-                pathNewDirectory_ = initial.filename().string();
-            }
+            if (directory && allowNewDirectory && !std::filesystem::exists(initial))
+                state.newDirectory = initial.filename().string();
             if (!std::filesystem::is_directory(initial)) initial = initial.parent_path();
             while (!initial.empty() && !std::filesystem::is_directory(initial)) {
                 const auto parent = initial.parent_path();
                 if (parent == initial) break;
                 initial = parent;
             }
-            pathBrowser_.Navigate(initial.empty() ? std::filesystem::current_path() : initial,
-                                  true, extensionFilter ? extensionFilter : "");
-        } catch (const std::exception& error) {
-            pathBrowserError_ = error.what();
-        }
-        ImGui::OpenPopup("Select path");
-    }
-    ImGui::SetNextWindowSize(ImVec2(620.0F, 420.0F), ImGuiCond_FirstUseEver);
-    if (ImGui::BeginPopupModal("Select path")) {
-        const auto navigate = [&](const std::filesystem::path& path) {
-            try {
-                pathBrowser_.Navigate(path, true, extensionFilter ? extensionFilter : "");
-                pathSelection_.clear();
-                pathBrowserError_.clear();
-            } catch (const std::exception& error) {
-                pathBrowserError_ = error.what();
-            }
-        };
-        ImGui::TextWrapped("Folder: %s", pathBrowser_.GetDirectory().string().c_str());
-        if (ImGui::Button("Up")) navigate(pathBrowser_.GetDirectory().parent_path());
-        ImGui::SameLine();
-        if (ImGui::Button("Refresh")) navigate(pathBrowser_.GetDirectory());
-        std::filesystem::path nextDirectory;
-        bool accept = false;
-        if (ImGui::BeginChild("Path entries", ImVec2(0, 220), true)) {
-            for (const auto& entry : pathBrowser_.GetEntries()) {
-                if (directory && !entry.isDirectory) continue;
-                ImGui::PushID(&entry);
-                const auto position = ImGui::GetCursorScreenPos();
-                if (ImGui::Selectable("##entry", pathSelection_ == entry.path,
-                                      ImGuiSelectableFlags_AllowDoubleClick)) {
-                    pathSelection_ = entry.path;
-                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                        if (entry.isDirectory) nextDirectory = entry.path;
-                        else accept = true;
+            state.folder = std::filesystem::canonical(
+                initial.empty() ? std::filesystem::current_path() : initial);
+            // ImFileDialog otherwise suppresses errors while listing a folder.
+            (void)std::filesystem::directory_iterator(state.folder);
+            state.key = "OswaldPathPicker_" +
+                std::to_string(reinterpret_cast<std::uintptr_t>(this)) + "_" + std::to_string(id);
+            state.popupId = ImGui::GetID("Select path");
+            state.active = true;
+            state.openPicker = true;
+            state.lease = std::make_shared<PathPickerLease>();
+            state.lease->popupId = state.popupId;
+            ImGui::OpenPopup("Select path");
+
+            // The input's parent may close or stop rendering entirely. The
+            // lease does not reference UIManager, so it remains safe if the
+            // manager is destroyed before ImGui ends the frame.
+            struct HookData {
+                std::shared_ptr<PathPickerLease> lease;
+                ImGuiID frameHook = 0;
+                ImGuiID shutdownHook = 0;
+            };
+            auto* hookData = new HookData{state.lease};
+            ImGuiContextHook hook;
+            hook.UserData = hookData;
+            hook.Callback = [](ImGuiContext* context, ImGuiContextHook* currentHook) {
+                auto* data = static_cast<HookData*>(currentHook->UserData);
+                auto& lease = *data->lease;
+                int popupIndex = -1;
+                for (int i = 0; i < context->OpenPopupStack.Size; ++i) {
+                    if (context->OpenPopupStack[i].PopupId == lease.popupId) {
+                        popupIndex = i;
+                        break;
                     }
                 }
-                const auto name = (entry.isDirectory ? "[Folder] " : "") + entry.path.filename().string();
-                ImGui::GetWindowDrawList()->AddText(position, ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
-                ImGui::PopID();
+                const bool shutdown = currentHook->Type == ImGuiContextHookType_Shutdown;
+                const bool submitted = popupIndex >= 0 &&
+                    context->OpenPopupStack[popupIndex].Window &&
+                    context->OpenPopupStack[popupIndex].Window->LastFrameActive == context->FrameCount;
+                if (!lease.active || shutdown || !submitted) {
+                    if (lease.pickerOpen) {
+                        ifd::FileDialog::Instance().Close();
+                        lease.pickerOpen = false;
+                    }
+                    if (!shutdown && lease.active && popupIndex >= 0)
+                        ImGui::ClosePopupToLevel(popupIndex, true);
+                    lease.active = false;
+                    ImGui::RemoveContextHook(context, data->frameHook);
+                    ImGui::RemoveContextHook(context, data->shutdownHook);
+                    delete data;
+                }
+            };
+            hook.Type = ImGuiContextHookType_EndFramePost;
+            hookData->frameHook = ImGui::AddContextHook(ImGui::GetCurrentContext(), &hook);
+            hook.Type = ImGuiContextHookType_Shutdown;
+            hookData->shutdownHook = ImGui::AddContextHook(ImGui::GetCurrentContext(), &hook);
+        } catch (const std::exception& error) {
+            state.error = error.what();
+        }
+    }
+    if (!state.active && !state.error.empty()) ImGui::TextWrapped("%s", state.error.c_str());
+    if (state.active && ImGui::BeginPopupModal("Select path", nullptr,
+                                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        auto& picker = ifd::FileDialog::Instance();
+        const std::string pickerTitle = "Choose path###" + state.key;
+        bool close = false;
+        bool accept = false;
+
+        ImGui::TextWrapped("Folder: %s", state.folder.string().c_str());
+        if (directory && allowNewDirectory)
+            ImGui::InputText("New folder name (optional)", &state.newDirectory);
+        if (!state.error.empty()) ImGui::TextWrapped("%s", state.error.c_str());
+        if (ImGui::Button("Browse...")) state.openPicker = true;
+        if (directory && allowNewDirectory) {
+            ImGui::SameLine();
+            if (ImGui::Button("Select folder")) accept = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) close = true;
+
+        if (state.openPicker) {
+            state.openPicker = false;
+            bool opening = true;
+            try {
+                // Use the all-files filter: upstream filtering is case-sensitive;
+                // validation below preserves our case-insensitive extension rule.
+                const bool started = picker.Open(state.key, "Choose path",
+                                                 directory ? "" : "Files,.*", false,
+                                                 state.folder.string());
+                opening = false;
+                if (!started) throw std::runtime_error("Another file browser is already open.");
+                state.pickerOpen = true;
+                state.lease->pickerOpen = true;
+                state.error.clear();
+            } catch (const std::exception& error) {
+                // Open reserves the key before it reads the starting directory.
+                if (opening) picker.Close();
+                state.error = error.what();
             }
         }
-        ImGui::EndChild();
-        if (!nextDirectory.empty()) navigate(nextDirectory);
-        if (allowNewDirectory)
-            ImGui::InputText("New folder name (optional)", &pathNewDirectory_);
-        if (!pathBrowserError_.empty()) ImGui::TextWrapped("%s", pathBrowserError_.c_str());
-        ImGui::BeginDisabled(pathBrowser_.GetDirectory().empty() || (!directory && pathSelection_.empty()));
-        const bool selectedFolder = !directory && !pathSelection_.empty() &&
-                                    std::filesystem::is_directory(pathSelection_);
-        if (ImGui::Button(directory ? "Select folder" : selectedFolder ? "Open folder" : "Open file")) {
-            if (selectedFolder) navigate(pathSelection_);
-            else accept = true;
+
+        // IsDone both renders and polls the dialog, so it must run under the
+        // same parent popup and ID stack as its first call on every frame.
+        if (state.pickerOpen && picker.IsDone(state.key)) {
+            const bool hasResult = picker.HasResult();
+            std::filesystem::path selected;
+            if (hasResult) selected = picker.GetResult().lexically_normal();
+            picker.Close();
+            state.pickerOpen = false;
+            state.lease->pickerOpen = false;
+            // Close() only resets ImFileDialog; the ImGui popup is separate.
+            if (ImGui::IsPopupOpen(pickerTitle.c_str()))
+                ImGui::ClosePopupToLevel(ImGui::GetCurrentContext()->BeginPopupStack.Size, true);
+            if (!hasResult) {
+                close = true;
+            } else {
+                try {
+                    if (directory) {
+                        if (!std::filesystem::is_directory(selected))
+                            throw std::runtime_error("Select a folder.");
+                        if (selected.filename().empty() && selected != selected.root_path())
+                            selected = selected.parent_path();
+                        state.folder = selected;
+                        if (!allowNewDirectory) accept = true;
+                    } else {
+                        if (!std::filesystem::is_regular_file(selected))
+                            throw std::runtime_error("Select a file.");
+                        if (extensionFilter && !hasFileExtension(selected, extensionFilter))
+                            throw std::runtime_error(std::string("Select a ") + extensionFilter + " file.");
+                        value = selected.string();
+                        changed = true;
+                        close = true;
+                    }
+                    state.error.clear();
+                } catch (const std::exception& error) {
+                    state.error = error.what();
+                }
+            }
         }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
         if (accept) {
             try {
-                auto selected = directory ? (pathSelection_.empty() ? pathBrowser_.GetDirectory() : pathSelection_)
-                                          : pathSelection_;
-                if (directory && !std::filesystem::is_directory(selected))
+                auto selected = state.folder;
+                if (!std::filesystem::is_directory(selected))
                     throw std::runtime_error("Select a folder.");
-                if (directory && allowNewDirectory && !pathNewDirectory_.empty()) {
-                    const std::filesystem::path name(pathNewDirectory_);
+                if (allowNewDirectory && !state.newDirectory.empty()) {
+                    const std::filesystem::path name(state.newDirectory);
                     if (name.has_parent_path() || name == "." || name == "..")
                         throw std::invalid_argument("Enter a folder name without a path.");
                     selected /= name;
                 }
-                if (!directory && !std::filesystem::is_regular_file(selected))
-                    throw std::runtime_error("Select a file.");
-                if (!directory && extensionFilter &&
-                    !hasFileExtension(selected, extensionFilter))
-                    throw std::runtime_error(std::string("Select a ") + extensionFilter + " file.");
                 value = selected.string();
                 changed = true;
-                ImGui::CloseCurrentPopup();
+                close = true;
             } catch (const std::exception& error) {
-                pathBrowserError_ = error.what();
+                state.error = error.what();
             }
+        }
+        if (close) {
+            if (state.pickerOpen) {
+                picker.Close();
+                state.lease->pickerOpen = false;
+                if (ImGui::IsPopupOpen(pickerTitle.c_str()))
+                    ImGui::ClosePopupToLevel(ImGui::GetCurrentContext()->BeginPopupStack.Size, true);
+            }
+            state.lease->active = false;
+            state = PathPickerState{};
+            ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     }
@@ -6355,6 +6468,9 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     }
     renderer.SetWireframeEnabled(viewportWireframe_);
     renderer.SetGraticuleEnabled(viewportGraticule_);
+    renderer.SetHillShadingEnabled(viewportHillShading_);
+    renderer.SetHillShadingParameters(hillSunDirectionDegrees_,
+                                      hillSunElevationDegrees_, hillShadingIntensity_);
     renderer.SetDensityEnabled(densityMapEnabled_);
     renderer.SetDensityOpacity(densityMapOpacity_);
     if (!densityColorMapConfigured_ && !colorMapDirectory_.empty()) {
@@ -6438,6 +6554,12 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         if (ImGui::Checkbox("Graticule", &graticule)) {
             viewportGraticule_ = graticule;
         }
+        bool hillShading = viewportHillShading_;
+        if (ImGui::Checkbox("Hill shading", &hillShading)) {
+            viewportHillShading_ = hillShading;
+            renderer.SetHillShadingEnabled(viewportHillShading_);
+        }
+
         ImGui::End();
     }
 
@@ -6901,109 +7023,111 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
 
     if (rasterOpen_) {
         if (!reopenRasterError_) NavigateRasterDirectory(rasterBrowser_.GetDirectory());
+        rasterPickerRequested_ = !reopenRasterError_ && errorMessage_.empty();
         reopenRasterError_ = false;
         ImGui::OpenPopup("Open Raster");
         rasterOpen_ = false;
     }
-    ImGui::SetNextWindowSize(ImVec2(640.0F, 320.0F), ImGuiCond_FirstUseEver);
-    if (ImGui::BeginPopupModal("Open Raster")) {
-        const auto& directory = rasterBrowser_.GetDirectory();
-        ImGui::TextWrapped("Folder: %s", directory.string().c_str());
-        ImGui::BeginDisabled(directory.empty() || directory == directory.root_path());
-        if (ImGui::Button("Up")) {
-            NavigateRasterDirectory(directory.parent_path());
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button("Refresh")) {
-            NavigateRasterDirectory(directory);
-        }
+    constexpr const char* rasterPickerKey = "OswaldRasterFilePicker";
+    constexpr const char* rasterPickerPopup = "###OswaldRasterFilePicker";
+    auto& rasterPicker = ifd::FileDialog::Instance();
+    // The parent can be closed externally; only release the singleton if this
+    // dialog acquired it.
+    if (rasterPickerOpen_ && !ImGui::IsPopupOpen("Open Raster")) {
+        rasterPicker.Close();
+        rasterPickerOpen_ = false;
+        rasterPickerRequested_ = false;
+    }
+    if (ImGui::BeginPopupModal("Open Raster", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextWrapped("Supported images: PNG, JPEG, BMP, TGA, TIFF, PSD, GIF, HDR, PIC, "
                            "binary PPM/PGM/PNM. %s",
                            rasterDialogTarget_ == RasterDialogTarget::Global ?
                            "Select an equirectangular raster." : "Select a stamp image.");
-
-        bool openSelection = false;
-        std::filesystem::path nextDirectory;
-        const auto selectionText = "Selected: " + selectedRasterPath_.filename().string();
-        const float footerWidth = ImGui::GetContentRegionAvail().x;
-        float footerHeight = ImGui::CalcTextSize(selectionText.c_str(), nullptr, false,
-                                                footerWidth).y +
-                             ImGui::GetFrameHeightWithSpacing() +
-                             3.0F * ImGui::GetStyle().ItemSpacing.y;
-        if (!errorMessage_.empty()) {
-            footerHeight += ImGui::CalcTextSize(errorMessage_.c_str(), nullptr, false,
-                                               footerWidth).y +
-                            ImGui::GetStyle().ItemSpacing.y;
-        }
-        const float listHeight = std::max(80.0F, ImGui::GetContentRegionAvail().y - footerHeight);
-        if (ImGui::BeginChild("RasterFiles", ImVec2(0.0F, listHeight), true)) {
-            if (rasterBrowser_.GetEntries().empty()) {
-                ImGui::TextUnformatted("No folders or supported raster files.");
-            }
-            for (const auto& entry : rasterBrowser_.GetEntries()) {
-                const auto name = entry.path.filename().string();
-                ImGui::PushID(&entry);
-                const auto textPosition = ImGui::GetCursorScreenPos();
-                const bool selected = entry.path == selectedRasterPath_;
-                if (ImGui::Selectable("##entry", selected, ImGuiSelectableFlags_AllowDoubleClick)) {
-                    selectedRasterPath_ = entry.path;
-                    selectedRasterIsDirectory_ = entry.isDirectory;
-                    errorMessage_.clear();
-                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                        if (entry.isDirectory) {
-                            nextDirectory = entry.path;
-                        } else {
-                            openSelection = true;
-                        }
-                    }
-                }
-                // Draw filenames literally, including ImGui's special "##" sequences.
-                const auto label = (entry.isDirectory ? "[Folder] " : "") + name;
-                ImGui::GetWindowDrawList()->AddText(textPosition,
-                    ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
-                ImGui::PopID();
-            }
-        }
-        ImGui::EndChild();
-        if (!nextDirectory.empty()) {
-            NavigateRasterDirectory(nextDirectory);
-        }
-        ImGui::TextWrapped("Selected: %s", selectedRasterPath_.filename().string().c_str());
         if (!errorMessage_.empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0F, 0.35F, 0.3F, 1.0F));
             ImGui::TextWrapped("%s", errorMessage_.c_str());
             ImGui::PopStyleColor();
         }
-        ImGui::BeginDisabled(selectedRasterPath_.empty());
-        openSelection |= ImGui::Button(selectedRasterIsDirectory_ ? "Open Folder" : "Open");
-        openSelection |= !selectedRasterPath_.empty() && ImGui::IsKeyPressed(ImGuiKey_Enter);
-        ImGui::EndDisabled();
-        if (openSelection && selectedRasterIsDirectory_) {
-            NavigateRasterDirectory(selectedRasterPath_);
-        } else if (openSelection) {
+        if (!selectedRasterPath_.empty()) {
+            ImGui::TextWrapped("Selected: %s", selectedRasterPath_.filename().string().c_str());
+        }
+        if (ImGui::Button("Browse...")) rasterPickerRequested_ = true;
+        ImGui::SameLine();
+        bool closeRaster = ImGui::Button("Cancel") ||
+            (!rasterPickerOpen_ && ImGui::IsKeyPressed(ImGuiKey_Escape));
+
+        if (rasterPickerRequested_ && !rasterPickerOpen_ && !closeRaster) {
+            rasterPickerRequested_ = false;
+            bool opening = false;
             try {
-                const auto path = selectedRasterPath_;
-                if (rasterDialogTarget_ != RasterDialogTarget::Global) {
-                    LoadStampImage(rasterDialogTarget_ == RasterDialogTarget::StampMask, path, true);
-                    if (!stampError_.empty()) throw std::runtime_error(stampError_);
-                    errorMessage_.clear();
-                    ImGui::CloseCurrentPopup();
-                } else {
-                    if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
+                if (!rasterPicker.CreateTexture || !rasterPicker.DeleteTexture)
+                    throw std::runtime_error("File browser texture callbacks are not initialized.");
+                const auto directory = rasterBrowser_.GetDirectory().empty() ?
+                    std::filesystem::current_path() : rasterBrowser_.GetDirectory();
+                // ImFileDialog suppresses directory listing errors internally.
+                (void)std::filesystem::directory_iterator(directory);
+                opening = true;
+                // The upstream extension filter is case-sensitive, so validate
+                // the selection ourselves after showing all files.
+                const bool started = rasterPicker.Open(rasterPickerKey, "Choose raster",
+                                                       "Files,.*", false, directory.string());
+                opening = false;
+                if (!started) throw std::runtime_error("Another file browser is already open.");
+                rasterPickerOpen_ = true;
+                errorMessage_.clear();
+            } catch (const std::exception& error) {
+                // Open can reserve the singleton before reading its directory.
+                if (opening) rasterPicker.Close();
+                errorMessage_ = error.what();
+            }
+        }
+
+        // IsDone renders the child popup and must be called from the same
+        // parent popup and ID stack every frame.
+        if (rasterPickerOpen_ && rasterPicker.IsDone(rasterPickerKey)) {
+            const bool hasResult = rasterPicker.HasResult();
+            std::filesystem::path path;
+            if (hasResult) path = rasterPicker.GetResult().lexically_normal();
+            rasterPicker.Close();
+            rasterPickerOpen_ = false;
+            if (ImGui::IsPopupOpen(rasterPickerPopup)) {
+                ImGui::ClosePopupToLevel(ImGui::GetCurrentContext()->BeginPopupStack.Size, true);
+            }
+            if (!hasResult) {
+                closeRaster = true;
+            } else {
+                try {
+                    rasterBrowser_.Navigate(path.parent_path());
+                    selectedRasterPath_ = path;
+                    selectedRasterIsDirectory_ = false;
+                    if (!std::filesystem::is_regular_file(path))
+                        throw std::runtime_error("Select a raster file.");
+                    if (!RasterFileBrowser::IsSupportedFile(path))
+                        throw std::runtime_error("Select a supported raster image.");
+                    if (rasterDialogTarget_ != RasterDialogTarget::Global) {
+                        LoadStampImage(rasterDialogTarget_ == RasterDialogTarget::StampMask, path, true);
+                        if (!stampError_.empty()) throw std::runtime_error(stampError_);
+                    } else if (computeBackendPreference_ == ComputeBackendPreference::Gpu) {
                         StartGpuRasterImport(grid, path);
                     } else {
                         StartCpuRasterImport(grid, path);
                     }
                     errorMessage_.clear();
-                    ImGui::CloseCurrentPopup();
+                    closeRaster = true;
+                } catch (const std::exception& error) {
+                    errorMessage_ = error.what();
                 }
-            } catch (const std::exception& error) {
-                errorMessage_ = error.what();
             }
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        if (closeRaster) {
+            if (rasterPickerOpen_) {
+                rasterPicker.Close();
+                rasterPickerOpen_ = false;
+                if (ImGui::IsPopupOpen(rasterPickerPopup)) {
+                    ImGui::ClosePopupToLevel(ImGui::GetCurrentContext()->BeginPopupStack.Size, true);
+                }
+            }
+            rasterPickerRequested_ = false;
             errorMessage_.clear();
             ImGui::CloseCurrentPopup();
         }
@@ -7026,6 +7150,9 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         pendingPythonFontIndex_ = pythonFontIndex_;
         pendingPythonFontSize_ = pythonFontSize_;
         pendingComputeBackend_ = computeBackendPreference_;
+        pendingHillSunDirectionDegrees_ = hillSunDirectionDegrees_;
+        pendingHillSunElevationDegrees_ = hillSunElevationDegrees_;
+        pendingHillShadingIntensity_ = hillShadingIntensity_;
         pendingGraticuleColor_ = graticuleColor_;
         pendingHighlightedGraticuleColor_ = highlightedGraticuleColor_;
         pendingWireframeColor_ = wireframeColor_;
@@ -7055,6 +7182,16 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                                   glm::value_ptr(pendingWireframeColor_));
                 ImGui::ColorEdit3("Wireframe colour (selected)",
                                   glm::value_ptr(pendingWireframeSelectedColor_));
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Hill Shading")) {
+                ImGui::SliderFloat("Sun direction", &pendingHillSunDirectionDegrees_,
+                                   -180.0F, 180.0F, "%.0f deg");
+                ImGui::SliderFloat("Sun elevation", &pendingHillSunElevationDegrees_,
+                                   0.0F, 90.0F, "%.0f deg");
+                ImGui::SliderFloat("Sun intensity", &pendingHillShadingIntensity_,
+                                   0.0F, 1.0F, "%.2f");
+                ImGui::TextWrapped("Sun direction and elevation are fixed relative to the current globe view.");
                 ImGui::EndTabItem();
             }
             const auto pythonTabFlags = settingsSelectPythonTab_
@@ -7120,6 +7257,12 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 pythonFontSize_ = pendingPythonFontSize_;
                 if (macroEditor_) macroEditor_->SetPalette(pythonEditorPalette(pythonColorScheme_));
                 computeBackendPreference_ = pendingComputeBackend_;
+                hillSunDirectionDegrees_ = pendingHillSunDirectionDegrees_;
+                hillSunElevationDegrees_ = pendingHillSunElevationDegrees_;
+                hillShadingIntensity_ = pendingHillShadingIntensity_;
+                renderer.SetHillShadingParameters(hillSunDirectionDegrees_,
+                                                  hillSunElevationDegrees_,
+                                                  hillShadingIntensity_);
                 renderer.SetGraticuleColors(pendingGraticuleColor_,
                                             pendingHighlightedGraticuleColor_);
                 renderer.SetWireframeColors(pendingWireframeColor_,

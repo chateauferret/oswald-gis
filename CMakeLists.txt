@@ -119,6 +119,27 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(stb)
 
+# Upstream's example CMakeLists builds an SDL application, not a reusable library.
+FetchContent_Declare(
+    imfiledialog_pinned
+    GIT_REPOSITORY https://github.com/dfranx/ImFileDialog.git
+    GIT_TAG 0a74b0566e556b1a1f2fa0998cc4309e66f5d36c
+    SOURCE_SUBDIR no-cmake
+    PATCH_COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/cmake/imfiledialog-imgui-includes.patch"
+)
+FetchContent_MakeAvailable(imfiledialog_pinned)
+add_library(imfiledialog_lib STATIC "${imfiledialog_pinned_SOURCE_DIR}/ImFileDialog.cpp")
+target_include_directories(imfiledialog_lib SYSTEM PUBLIC "${imfiledialog_pinned_SOURCE_DIR}")
+target_include_directories(imfiledialog_lib PRIVATE "${stb_SOURCE_DIR}")
+target_link_libraries(imfiledialog_lib PUBLIC imgui_lib PRIVATE Threads::Threads)
+if(WIN32)
+    target_link_libraries(imfiledialog_lib PRIVATE shell32 user32 gdi32 advapi32)
+endif()
+# Upstream assumes path::u8string() returns std::string, as it does before C++20.
+set_target_properties(imfiledialog_lib PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+# Keep its stb_image implementation private to avoid colliding with oswald_model.
+target_compile_definitions(imfiledialog_lib PRIVATE STB_IMAGE_STATIC)
+
 set(FASTNOISE2_TOOLS OFF CACHE BOOL "" FORCE)
 set(FASTNOISE2_TESTS OFF CACHE BOOL "" FORCE)
 set(FASTNOISE2_UTILITY OFF CACHE BOOL "" FORCE)
@@ -227,6 +248,8 @@ endif()
 set(OSWALD_RESOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/resources")
 configure_file("${imgui_color_text_edit_SOURCE_DIR}/LICENSE"
                "${OSWALD_RESOURCE_DIR}/licenses/ImGuiColorTextEdit.txt" COPYONLY)
+configure_file("${imfiledialog_pinned_SOURCE_DIR}/LICENSE"
+               "${OSWALD_RESOURCE_DIR}/licenses/ImFileDialog.txt" COPYONLY)
 foreach(resource shaders/globe.vert shaders/globe_vertex_only.vert shaders/globe.geom shaders/globe.frag shaders/wire.vert
                  shaders/wire.geom shaders/wire.frag shaders/elevation.comp)
     configure_file("${resource}" "${OSWALD_RESOURCE_DIR}/${resource}" COPYONLY)
@@ -255,7 +278,7 @@ endforeach()
 
 add_executable(oswald_gis src/main.cpp src/UIManager.cpp src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp
     src/MemoryStatusBar.cpp)
-target_link_libraries(oswald_gis PRIVATE imgui_color_text_edit_lib)
+target_link_libraries(oswald_gis PRIVATE imgui_color_text_edit_lib imfiledialog_lib)
 target_compile_definitions(oswald_gis PRIVATE
     GLFW_INCLUDE_NONE
     OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}"
@@ -363,7 +386,7 @@ if(BUILD_TESTING)
     add_executable(cursor_latency_profile tests/CursorLatencyProfile.cpp src/UIManager.cpp
         src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
     target_link_libraries(cursor_latency_profile PRIVATE
-        oswald_graphics_startup oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib imgui_color_text_edit_lib glfw Threads::Threads)
+        oswald_graphics_startup oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib imgui_color_text_edit_lib imfiledialog_lib glfw Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(cursor_latency_profile PRIVATE oswald_automation_transport)
     endif()
@@ -518,7 +541,7 @@ if(BUILD_TESTING)
     add_executable(ui_manager_tests tests/UIManagerTests.cpp src/UIManager.cpp src/ViewportControls.cpp
         src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
     target_include_directories(ui_manager_tests PRIVATE src)
-    target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib imgui_color_text_edit_lib glfw Threads::Threads)
+    target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib imgui_color_text_edit_lib imfiledialog_lib glfw Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(ui_manager_tests PRIVATE oswald_automation_transport)
     endif()

@@ -8,6 +8,7 @@
 #include <GLFW/glfw3.h>
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <ImFileDialog.h>
 #include <TextEditor.h>
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -52,10 +54,12 @@ public:
         ui.pythonDiscoveryAttempted_ = true;
         ui.RenderPythonEnvironmentSettings();
     }
-    static bool pathInput(UIManager& ui, std::string& path, bool directory, bool allowNew) {
-        return ui.RenderPathInput("Path", path, directory, allowNew);
+    static bool pathInput(UIManager& ui, std::string& path, bool directory, bool allowNew,
+                          const char* extension = nullptr) {
+        return ui.RenderPathInput("Path", path, directory, allowNew, 0, extension);
     }
-    static const RasterFileBrowser& pathBrowser(const UIManager& ui) { return ui.pathBrowser_; }
+    static const std::string& projectFileName(const UIManager& ui) { return ui.projectFileName_; }
+    static const std::string& projectDirectory(const UIManager& ui) { return ui.projectDirectory_; }
     static void openMacroEditor(UIManager& ui) { ui.OpenMacroEditor(); }
     static TextEditor& macroEditor(UIManager& ui) { return *ui.macroEditor_; }
     static void renderMacroEditor(UIManager& ui) { ui.RenderMacroEditor(); }
@@ -459,6 +463,106 @@ struct ImGuiSession {
     ~ImGuiSession() { ImGui::DestroyContext(); }
 };
 
+// The upstream dialog needs textures even when there is no renderer or GL context.
+struct FileDialogTextures {
+    ifd::FileDialog& dialog = ifd::FileDialog::Instance();
+    decltype(dialog.CreateTexture) create = dialog.CreateTexture;
+    decltype(dialog.DeleteTexture) destroy = dialog.DeleteTexture;
+
+    FileDialogTextures() {
+        dialog.SetZoom(1.0F);
+        dialog.CreateTexture = [](uint8_t*, int, int, char) -> void* { return new unsigned char; };
+        dialog.DeleteTexture = [](void* texture) { delete static_cast<unsigned char*>(texture); };
+    }
+    ~FileDialogTextures() {
+        dialog.Close();
+        dialog.CreateTexture = std::move(create);
+        dialog.DeleteTexture = std::move(destroy);
+    }
+};
+
+struct FileDialogInteraction {
+    std::function<void()> frame;
+
+    ImGuiWindow* top() const {
+        const auto& stack = ImGui::GetCurrentContext()->OpenPopupStack;
+        check(!stack.empty() && stack.back().Window, "Expected file dialog popup is missing.");
+        return stack.back().Window;
+    }
+    ImVec2 find(ImGuiWindow* window, ImGuiID id, bool row = false) const {
+        // Auto-sized popups can move and resize on the frames after opening or
+        // after their error text changes; search their settled geometry.
+        frame();
+        frame();
+        check(window && window->Active, "Expected dialog window is not active.");
+        const auto rect = window->InnerRect;
+        // Selectables span the content table; normal controls may be on either side.
+        const std::array<float, 13> xs{rect.Min.x + (row ? 70.0F : 12.0F),
+            rect.Min.x + 40.0F, rect.Min.x + 70.0F, rect.Min.x + 100.0F,
+            rect.Min.x + rect.GetWidth() * 0.2F, rect.Min.x + rect.GetWidth() * 0.35F,
+            rect.Min.x + rect.GetWidth() * 0.5F, rect.Min.x + rect.GetWidth() * 0.65F,
+            rect.Min.x + rect.GetWidth() * 0.75F, rect.Min.x + rect.GetWidth() * 0.85F,
+            rect.Max.x - 95.0F, rect.Max.x - 55.0F, rect.Max.x - 12.0F};
+        for (float x : xs) {
+            if (x <= rect.Min.x || x >= rect.Max.x) continue;
+            for (float y = rect.Min.y + 2.0F; y < rect.Max.y; y += 4.0F) {
+                ImGui::GetIO().AddMousePosEvent(x, y);
+                frame();
+                if (ImGui::GetCurrentContext()->HoveredId == id) return ImVec2(x, y);
+            }
+        }
+        const auto current = window->InnerRect;
+        throw std::runtime_error("Could not locate file dialog control " + std::to_string(id) +
+                     " in " + window->Name + " initial=" +
+                     std::to_string(rect.Min.x) + "," + std::to_string(rect.Min.y) + "-" +
+                     std::to_string(rect.Max.x) + "," + std::to_string(rect.Max.y) + " current=" +
+                     std::to_string(current.Min.x) + "," + std::to_string(current.Min.y) + "-" +
+                     std::to_string(current.Max.x) + "," + std::to_string(current.Max.y) +
+                     " popup count=" + std::to_string(ImGui::GetCurrentContext()->OpenPopupStack.Size));
+    }
+    void click(ImVec2 point) const {
+        auto& io = ImGui::GetIO();
+        io.AddMousePosEvent(point.x, point.y);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+    }
+    void button(ImGuiWindow* window, const char* label) const {
+        click(find(window, window->GetID(label)));
+    }
+    ImVec2 row(int index, bool doubleClick = false) const {
+        auto* popup = top();
+        ImGuiWindow* content = nullptr;
+        for (auto* candidate : ImGui::GetCurrentContext()->Windows) {
+            if (candidate->Active && candidate->ParentWindow == popup &&
+                std::string_view(candidate->Name).find("##contentContainer") != std::string_view::npos) {
+                content = candidate;
+                break;
+            }
+        }
+        check(content != nullptr, "Upstream file dialog content is missing.");
+        const auto tableId = content->GetID("##contentTable");
+        const auto entryId = ImHashData(&index, sizeof(index), tableId);
+        const auto point = find(content, ImHashStr("##file", 0, entryId), true);
+        click(point);
+        if (doubleClick) click(point);
+        return point;
+    }
+    void text(ImGuiWindow* window, const char* label, const char* value) const {
+        click(find(window, window->GetID(label)));
+        auto& io = ImGui::GetIO();
+        io.AddKeyEvent(ImGuiMod_Ctrl, true);
+        io.AddKeyEvent(ImGuiKey_A, true);
+        frame();
+        io.AddKeyEvent(ImGuiKey_A, false);
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        frame();
+        io.AddInputCharactersUTF8(value);
+        frame();
+    }
+};
+
 std::string renderMemoryStatusBar(MemoryStatusBar& statusBar, const UndoStack& history,
                                   const GlobeRenderer* renderer = nullptr) {
     std::string text;
@@ -832,14 +936,17 @@ void testAutomationDataValue() {
 
 void testPathPicker() {
     TemporaryDirectory temporary;
-    std::ofstream(temporary.path / "macro##file.py") << "# fixture\n";
+    std::ofstream(temporary.path / "macro##file.PY") << "# fixture\n";
     const ImGuiSession imgui;
+    const FileDialogTextures textures;
     UIManager ui(GridOptions{1000, 0.0, 43});
-    std::string path = (temporary.path / "macro##file.py").string();
+    std::string path = (temporary.path / "macro##file.PY").string();
     bool directory = false;
     bool allowNew = false;
     bool nested = false;
     bool openParent = false;
+    bool renderInput = true;
+    bool changed = false;
     auto frame = [&] {
         ImGui::NewFrame();
         ImGui::SetNextWindowPos(ImVec2(20, 20), ImGuiCond_Always);
@@ -851,91 +958,88 @@ void testPathPicker() {
                 openParent = false;
             }
             if (ImGui::BeginPopupModal("Parent picker")) {
-                UIManagerTestAccess::pathInput(ui, path, directory, allowNew);
+                if (renderInput) changed |= UIManagerTestAccess::pathInput(ui, path, directory, allowNew, ".py");
                 ImGui::EndPopup();
             }
         } else {
-            UIManagerTestAccess::pathInput(ui, path, directory, allowNew);
+            if (renderInput) changed |= UIManagerTestAccess::pathInput(ui, path, directory, allowNew, ".py");
         }
         ImGui::End();
         ImGui::Render();
     };
-    auto& io = ImGui::GetIO();
-    auto findItem = [&](ImGuiID id, const ImRect& rect) {
-        for (float y = rect.Min.y + 2; y < rect.Max.y; y += 5) {
-            for (float x = rect.Min.x + 2; x < rect.Max.x; x += 5) {
-                io.AddMousePosEvent(x, y);
-                frame();
-                if (ImGui::GetCurrentContext()->HoveredId == id) return ImVec2(x, y);
-            }
-        }
-        throw std::runtime_error("Could not locate path picker control.");
-    };
-    auto click = [&](ImVec2 position) {
-        io.AddMousePosEvent(position.x, position.y);
-        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
-        frame();
-        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
-        frame();
-    };
+    const FileDialogInteraction picker{frame};
     auto openPicker = [&] {
         frame();
         auto* window = ImGui::FindWindowByName(nested ? "Parent picker" : "Path picker test");
         check(window != nullptr, "Path input window is missing.");
         const auto seed = window->GetID("Path");
         const auto id = ImHashStr("...", 0, seed);
-        click(findItem(id, window->InnerRect));
-        check(!ImGui::GetCurrentContext()->OpenPopupStack.empty(), "Path picker did not open.");
+        picker.click(picker.find(window, id));
         frame();
-    };
-    auto clickPopupButton = [&](const char* label) {
-        auto* popup = ImGui::GetCurrentContext()->OpenPopupStack.back().Window;
-        check(popup != nullptr, "Path picker popup is missing.");
-        click(findItem(popup->GetID(label), popup->InnerRect));
+        check(ImGui::GetCurrentContext()->OpenPopupStack.Size == (nested ? 3 : 2),
+              "Path wrapper and upstream picker did not open at the expected popup levels.");
     };
     openPicker();
-    auto* popup = ImGui::GetCurrentContext()->OpenPopupStack.back().Window;
-    ImGuiWindow* child = nullptr;
-    for (auto* window : ImGui::GetCurrentContext()->Windows) {
-        if (window->ParentWindow == popup && (window->Flags & ImGuiWindowFlags_ChildWindow))
-            child = window;
-    }
-    check(child != nullptr, "Path picker entries are missing.");
-    const auto& entries = UIManagerTestAccess::pathBrowser(ui).GetEntries();
-    const auto entry = std::find_if(entries.begin(), entries.end(), [](const auto& candidate) {
-        return candidate.path.filename() == "macro##file.py";
-    });
-    check(entry != entries.end(), "File picker omitted the file.");
-    const auto* entryPointer = &*entry;
-    const auto entrySeed = ImHashData(&entryPointer, sizeof(entryPointer), child->ID);
-    click(findItem(ImHashStr("##entry", 0, entrySeed), child->InnerRect));
+    picker.row(1); // images, macro##file.PY
     path.clear();
-    clickPopupButton("Open file");
-    check(path == (temporary.path / "macro##file.py").string(), "File selection did not update the path.");
+    picker.button(picker.top(), "Open");
+    check(changed && path == (temporary.path / "macro##file.PY").string(),
+          "File selection lost ## or rejected an uppercase extension.");
+
+        path = (temporary.path / "images" / "unsupported.xyz").string();
+        changed = false;
+        openPicker();
+        picker.row(1); // broken.png, unsupported.xyz, white raster##1.PPM
+        picker.button(picker.top(), "Open");
+        check(!changed && path == (temporary.path / "images" / "unsupported.xyz").string() &&
+            ImGui::GetCurrentContext()->OpenPopupStack.Size == 1,
+            "A file with the wrong extension was accepted or closed the wrapper.");
+        picker.button(picker.top(), "Cancel");
 
     path = temporary.path.string();
     directory = true;
+    changed = false;
     openPicker();
-    clickPopupButton("Select folder");
-    check(path == temporary.path.string(), "Folder selection did not update the path.");
+    picker.row(0); // images
+    picker.button(picker.top(), "Open");
+    check(changed && path == (temporary.path / "images").string(), "Folder selection did not update the path.");
 
     path = (temporary.path / "new-environment").string();
     allowNew = true;
+    changed = false;
     openPicker();
-    clickPopupButton("Select folder");
-    check(path == (temporary.path / "new-environment").string(), "New folder selection lost its name.");
+    picker.row(0); // images
+    picker.button(picker.top(), "Open");
+    check(ImGui::GetCurrentContext()->OpenPopupStack.Size == 1,
+          "Choosing the parent folder should leave the new-folder wrapper open.");
+    picker.button(picker.top(), "Select folder");
+    check(changed && path == (temporary.path / "images" / "new-environment").string(),
+          "Changing the parent folder lost the proposed new directory name.");
     check(!std::filesystem::exists(path), "Path picker unexpectedly created a folder.");
 
+    const auto beforeCancel = path;
+    changed = false;
     openPicker();
-    clickPopupButton("Cancel");
-    check(path == (temporary.path / "new-environment").string(), "Cancel changed the path.");
+    picker.button(picker.top(), "Cancel");
+    check(!changed && path == beforeCancel && ImGui::GetCurrentContext()->OpenPopupStack.empty(),
+          "Cancelling the upstream picker changed the path or left a popup open.");
 
     nested = true;
     openParent = true;
     openPicker();
-    check(ImGui::GetCurrentContext()->OpenPopupStack.Size == 2, "Nested path picker did not open.");
-    clickPopupButton("Cancel");
-    check(ImGui::GetCurrentContext()->OpenPopupStack.Size == 1, "Path picker closed its parent dialog.");
+    picker.button(picker.top(), "Cancel");
+    check(ImGui::GetCurrentContext()->OpenPopupStack.Size == 1 && path == beforeCancel,
+          "Cancelling the nested picker closed its parent or changed the path.");
+    openPicker();
+    renderInput = false;
+    frame();
+    check(ImGui::GetCurrentContext()->OpenPopupStack.Size == 1,
+          "A path picker whose input stopped rendering left orphaned popups.");
+    renderInput = true;
+    openPicker();
+    picker.button(picker.top(), "Cancel");
+    check(ImGui::GetCurrentContext()->OpenPopupStack.Size == 1,
+          "The singleton picker was not reusable after its input disappeared.");
 }
 
 void testMacroSetup() {
@@ -1535,6 +1639,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     ui.SetBrushScriptDirectory(OSWALD_BRUSH_SCRIPT_DIR);
     const ImGuiSession imgui;
     const TemporaryDirectory temporary;
+    const FileDialogTextures textures;
     auto frame = [&] {
         ImGui::NewFrame();
         check(!ui.Render(grid, renderer), "Dialog unexpectedly requested application exit.");
@@ -1584,25 +1689,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         check(dialogOpen(),
               "Ctrl+Shift+O did not open the raster file dialog.");
     };
-    auto selectRow = [&](int row) {
-        ImGuiWindow* listing = nullptr;
-        for (auto* candidate : ImGui::GetCurrentContext()->Windows) {
-            if (candidate->Active &&
-                std::string_view(candidate->Name).find("/RasterFiles_") != std::string_view::npos) {
-                listing = candidate;
-                break;
-            }
-        }
-        check(listing != nullptr, "File dialog did not render its directory listing.");
-        ImGui::GetIO().AddMousePosEvent(listing->DC.CursorStartPos.x + 30.0F,
-            listing->DC.CursorStartPos.y + row * ImGui::GetTextLineHeightWithSpacing() +
-            ImGui::GetTextLineHeight() * 0.5F);
-        frame();
-        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
-        frame();
-        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
-        frame();
-    };
+    const FileDialogInteraction picker{frame};
 
     const auto panelClick = [&](const char* label, int parameterIndex = -1,
                                 int pushedId = -1) {
@@ -1896,7 +1983,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         frame();
         auto* panel = ImGui::FindWindowByName("Layers");
         check(panel && panel->Active, "Layer panel is not visible.");
-        const auto id = ImHashStr("##layer", 0, panel->GetID(1));
+        const auto id = ImHashStr("##layer", 0, panel->GetID(0));
         bool found = false;
         for (float scroll = 0.0F; !found; scroll += panel->InnerRect.GetHeight() * 0.5F) {
             ImGui::SetScrollY(panel, std::min(scroll, panel->ScrollMax.y));
@@ -1931,7 +2018,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
                 break;
             }
         }
-        check(found && dialogOpen() && grid.GetActiveLayer().GetName() == "Elevation",
+          check(found && dialogOpen() && grid.GetActiveLayer().GetName() == "Elevation",
               "Context export did not select the clicked layer and open its dialog.");
         replaceDialogText("Project File", "File name", "top.png");
         clickDialogItem("Project File", "Export");
@@ -2809,10 +2896,9 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
         panelClick("...##stamp");
         frame();
         check(dialogOpen(), "Stamp file browser did not open.");
-        selectRow(0);
-        key(ImGuiKey_Enter);
-        selectRow(1);
-        key(ImGuiKey_Enter);
+        picker.row(0, true); // images
+        picker.row(2); // broken.png, unsupported.xyz, white raster##1.PPM
+        picker.button(picker.top(), "Open");
         check(!dialogOpen(), "Stamp file browser did not load the image.");
         panelClick("Distance per pixel");
         shortcut(ImGuiKey_A);
@@ -3115,18 +3201,21 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
           "Changing Gaussian blur units did not preserve the physical range.");
     selectMenuItem(3, 0, "Elevation Brush");
     openDialog();
-    selectRow(0);
-    key(ImGuiKey_Enter);
+        picker.row(0, true); // images
     check(dialogOpen(),
           "Opening a folder closed the file dialog.");
-    selectRow(0);
-    key(ImGuiKey_Enter);
+        picker.row(1); // broken.png, unsupported.xyz, white raster##1.PPM
+        picker.button(picker.top(), "Open");
     check(dialogOpen(),
-          "Invalid image closed the dialog instead of allowing retry.");
+            "Unsupported image closed the dialog instead of allowing retry.");
+        check(!UIManagerTestAccess::rasterError(ui).empty() &&
+            UIManagerTestAccess::rasterSelection(ui) == temporary.path / "images" / "unsupported.xyz",
+            "Unsupported image did not preserve the selection and report an error.");
     check(grid.GetSnapshot()->GetVertices()[0].elevation == 0.0F,
           "Invalid image changed the grid.");
-    selectRow(1);
-    key(ImGuiKey_Enter);
+        picker.button(picker.top(), "Browse...");
+        picker.row(2); // broken.png, unsupported.xyz, white raster##1.PPM
+        picker.button(picker.top(), "Open");
     check(!dialogOpen(),
           "Selecting a compatible raster did not close the dialog.");
     check(grid.GetSnapshot()->GetVertices()[0].elevation == 32767.0F,
@@ -3137,9 +3226,10 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     check(settings != nullptr && settings->Active, "Settings dialog did not open.");
     const float rowHeight = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y;
     auto focusSpeed = [&] {
-        click(settings->DC.CursorStartPos.x + 30.0F,
-              settings->DC.CursorStartPos.y + rowHeight +
-              ImGui::GetFrameHeight() * 0.5F);
+        frame();
+        const auto* tabs = ImGui::GetCurrentContext()->TabBars.GetByKey(settings->GetID("SettingsTabs"));
+        check(tabs != nullptr, "Settings tabs were not rendered.");
+        picker.click(picker.find(settings, ImHashStr("Raise/Lower speed (units/s)", 0, tabs->SelectedTabId)));
     };
     auto editSpeed = [&](const char* text) {
         focusSpeed();
@@ -3160,7 +3250,12 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
               settings->DC.CursorPosPrevLine.y + ImGui::GetFrameHeight() * 0.5F);
     };
     focusSpeed();
-    auto* speedInput = ImGui::GetInputTextState(settings->GetID("Raise/Lower speed (units/s)"));
+    auto speedId = [&] {
+        const auto* tabs = ImGui::GetCurrentContext()->TabBars.GetByKey(settings->GetID("SettingsTabs"));
+        check(tabs != nullptr, "Settings tabs were not rendered.");
+        return ImHashStr("Raise/Lower speed (units/s)", 0, tabs->SelectedTabId);
+    };
+    auto* speedInput = ImGui::GetInputTextState(speedId());
     check(speedInput != nullptr && std::string_view(speedInput->TextA.Data) == "8192",
           "Settings did not expose the default Raise/Lower speed.");
     editSpeed("4096");
@@ -3169,7 +3264,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     check(grid.GetSnapshot() == paintedSnapshot, "Changing brush speed regenerated the terrain.");
     selectMenuItem(0, 6, "Settings...");
     focusSpeed();
-    speedInput = ImGui::GetInputTextState(settings->GetID("Raise/Lower speed (units/s)"));
+    speedInput = ImGui::GetInputTextState(speedId());
     check(speedInput != nullptr && std::string_view(speedInput->TextA.Data) == "4096",
           "Settings did not retain the configured Raise/Lower speed.");
     editSpeed("-1");
@@ -3180,7 +3275,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     check(!dialogOpen(), "Cancel did not close the Settings dialog.");
     selectMenuItem(0, 6, "Settings...");
     focusSpeed();
-    speedInput = ImGui::GetInputTextState(settings->GetID("Raise/Lower speed (units/s)"));
+    speedInput = ImGui::GetInputTextState(speedId());
     check(speedInput != nullptr && std::string_view(speedInput->TextA.Data) == "4096",
           "Invalid or cancelled speed edits changed the configured speed.");
     settingsButton(false);
@@ -3257,9 +3352,9 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     for (int i = 0; i < 30; ++i) {
         frame();
     }
-    selectRow(1);
+    const auto rasterRow = picker.row(2); // broken.png, unsupported.xyz, white raster##1.PPM
     check(dialogOpen(), "Single-click opened a raster instead of selecting it.");
-    selectRow(1);
+    picker.click(rasterRow);
     check(!dialogOpen(), "Double-click did not open the selected raster.");
     openDialog();
     key(ImGuiKey_Escape);
@@ -4091,6 +4186,20 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     shortcut(ImGuiKey_S);
     check(ImGui::FindWindowByName("Project File")->Active,
           "Saving an untitled project did not request a filename.");
+        picker.button(ImGui::FindWindowByName("Project File"), "Browse...");
+        check(ImGui::GetCurrentContext()->OpenPopupStack.Size == 2,
+            "Project picker did not open above the project dialog.");
+        picker.text(picker.top(), "##file_input", "chosen##project.OSWALD");
+        picker.button(picker.top(), "Save");
+        check(ImGui::GetCurrentContext()->OpenPopupStack.Size == 1 &&
+            UIManagerTestAccess::projectDirectory(ui) == temporary.path.string() &&
+            UIManagerTestAccess::projectFileName(ui) == "chosen##project.OSWALD",
+            "Project picker did not preserve the chosen folder and filename.");
+        picker.button(ImGui::FindWindowByName("Project File"), "Browse...");
+        picker.button(picker.top(), "Cancel");
+        check(ImGui::GetCurrentContext()->OpenPopupStack.Size == 1 &&
+            UIManagerTestAccess::projectFileName(ui) == "chosen##project.OSWALD",
+            "Cancelling the project picker changed the filename or closed its parent.");
     replaceDialogText("Project File", "File name", "ui.oswald");
     clickDialogItem("Project File", "Save");
     check(!dialogOpen() && std::filesystem::exists(temporary.path / "ui.oswald"),
@@ -4130,6 +4239,16 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     clickDialogItem("Overwrite File?", "Replace");
     check(!dialogOpen() && ProjectFile::Load(temporary.path / "copy.oswald")->GetMetadata().author ==
           "Updated author", "Confirmed overwrite did not save and close both dialogs.");
+        std::filesystem::copy_file(temporary.path / "ui.oswald", temporary.path / "ui##picked.oswald");
+        shortcut(ImGuiKey_O);
+        picker.button(ImGui::FindWindowByName("Project File"), "Browse...");
+        picker.row(2); // images, copy.oswald, ui##picked.oswald, ui.oswald
+        picker.button(picker.top(), "Open");
+        check(ImGui::GetCurrentContext()->OpenPopupStack.Size == 1 &&
+            UIManagerTestAccess::projectDirectory(ui) == temporary.path.string() &&
+            UIManagerTestAccess::projectFileName(ui) == "ui##picked.oswald",
+            "Project Open picker did not transfer the selected filename to its parent.");
+            picker.button(ImGui::FindWindowByName("Project File"), "Cancel");
     shortcut(ImGuiKey_O);
     replaceDialogText("Project File", "File name", "images/broken.png");
     clickDialogItem("Project File", "Open");
@@ -4447,7 +4566,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     const auto toolsMenuHas = [&](const char* label) {
         auto* bar = ImGui::FindWindowByName("##MainMenuBar");
         float x = bar->DC.CursorStartPos.x + ImGui::GetStyle().ItemSpacing.x * 0.5F;
-        for (const auto* name : {"File", "Edit", "Select"}) {
+        for (const auto* name : {"File", "Automation", "Edit", "Select"}) {
             x += ImGui::CalcTextSize(name).x + ImGui::GetStyle().ItemSpacing.x * 2.0F;
         }
         click(x + ImGui::CalcTextSize("Brushes").x * 0.5F, bar->Pos.y + bar->Size.y * 0.5F);

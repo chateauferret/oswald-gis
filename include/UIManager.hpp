@@ -325,13 +325,27 @@ private:
                          float trailingItemWidth = 0.0F);
 
     std::filesystem::path projectPath_;
-    RasterFileBrowser pathBrowser_;
-    std::filesystem::path pathSelection_;
-    std::string pathBrowserError_;
-    std::string pathNewDirectory_;
+    struct PathPickerLease {
+        bool active = true;
+        bool pickerOpen = false;
+        std::uint32_t popupId = 0;
+    };
+    struct PathPickerState {
+        bool active = false;
+        bool pickerOpen = false;
+        bool openPicker = false;
+        std::uint32_t popupId = 0;
+        std::shared_ptr<PathPickerLease> lease;
+        std::string key;
+        std::filesystem::path folder;
+        std::string newDirectory;
+        std::string error;
+    };
+    std::unordered_map<std::uint32_t, PathPickerState> pathPickers_;
     RasterFileBrowser projectBrowser_;
     ProjectAction projectAction_ = ProjectAction::Open;
     bool projectDialogOpen_ = false;
+    bool projectPickerOpen_ = false;
     PlanetDialog planetDialog_;
     std::string projectFileName_;
     std::string projectDirectory_;
@@ -492,6 +506,8 @@ private:
     std::string densityColorMapName_ = "density.map";
     bool densityColorMapConfigured_ = false;
     bool rasterOpen_ = false;
+    bool rasterPickerOpen_ = false;
+    bool rasterPickerRequested_ = false;
     enum class RasterDialogTarget { Global, Stamp, StampMask };
     RasterDialogTarget rasterDialogTarget_ = RasterDialogTarget::Global;
     bool stampActive_ = false;
@@ -594,4 +610,11 @@ private:
     glm::vec3 pendingGraticuleColor_{0.75F};
     glm::vec3 pendingHighlightedGraticuleColor_{1.0F};
     std::string errorMessage_;
+    bool viewportHillShading_ = false;
+    float hillSunDirectionDegrees_ = -45.0F;
+    float hillSunElevationDegrees_ = 45.0F;
+    float hillShadingIntensity_ = 0.75F;
+    float pendingHillSunDirectionDegrees_ = -45.0F;
+    float pendingHillSunElevationDegrees_ = 45.0F;
+    float pendingHillShadingIntensity_ = 0.75F;
 };

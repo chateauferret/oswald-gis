@@ -11,6 +11,7 @@ in float vValidity[];
 in float vLayerWeight[];
 in float vCumulativeWeight[];
 in float vPositionElevation[];
+in vec3 vTerrainNormal[];
 
 out float gElevation;
 out float gSelectionWeight;
@@ -19,6 +20,7 @@ out float gDensity;
 out float gValidity;
 out float gLayerWeight;
 out float gCumulativeWeight;
+out vec3 gTerrainNormal;
 
 uniform mat4 uModelViewProjection;
 uniform bool uEquirectangular;
@@ -40,6 +42,7 @@ void emitVertex(int index, float longitude, float offset) {
         position = vec3(longitude + offset, latitude, vPositionElevation[index] * (0.025 / 32767.0));
     }
     gl_Position = uModelViewProjection * vec4(position, 1.0);
+    gTerrainNormal = vTerrainNormal[index];
     EmitVertex();
 }
 

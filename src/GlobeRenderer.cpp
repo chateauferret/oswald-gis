@@ -119,10 +119,6 @@ bool validColor(const glm::vec3& color) {
 
 } // namespace
 
-std::vector<glm::vec3> buildTerrainNormals(std::span<const glm::vec3> positions,
-                                           std::span<const float> elevations,
-                                           std::span<const std::uint32_t> indices);
-
 GlobeRenderer::Resources::~Resources() {
     for (const auto& [layer, buffer] : layerElevationBuffers) {
         (void)layer;
@@ -158,6 +154,10 @@ GlobeRenderer::Resources::~Resources() {
     glDeleteBuffers(1, &compositeElevationBuffer);
     glDeleteBuffers(1, &compositeValidityBuffer);
     glDeleteBuffers(1, &compositeLayerBuffer);
+    glDeleteBuffers(1, &normalBuffer);
+    glDeleteBuffers(1, &neighborOffsetBuffer);
+    glDeleteBuffers(1, &neighborBuffer);
+    if (normalProgram != 0) glDeleteProgram(normalProgram);
     if (compositeProgram != 0) {
         glDeleteProgram(compositeProgram);
     }
@@ -198,7 +198,9 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
             uniform(program, "uLayerOpacity"),
             uniform(program, "uLayerStack"),
             uniform(program, "uHillShadingEnabled"),
-            uniform(program, "uSunDirectionObject"),
+            uniform(program, "uSunHorizontalObject"),
+            uniform(program, "uSunElevation"),
+            uniform(program, "uSunAzimuth"),
             uniform(program, "uHillShadingIntensity")};
         glProgramUniform1i(program, uniform(program, "uColorLut"), 1);
         glProgramUniform1i(program, uniform(program, "uSelectionColorLut"), 2);
@@ -209,6 +211,7 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
     mapUniforms_ = initUniforms(resources_.mapProgram);
 
     resources_.compositeProgram = linkProgram(shaderDirectory / "elevation.comp");
+    resources_.normalProgram = linkProgram(shaderDirectory / "terrain_normals.comp");
     compositeCountLocation_ = uniform(resources_.compositeProgram, "uVertexCount");
     compositeModeLocation_ = uniform(resources_.compositeProgram, "uBlendMode");
     compositeFirstLocation_ = uniform(resources_.compositeProgram, "uFirstLayer");
@@ -224,6 +227,9 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
     glCreateTextures(GL_TEXTURE_1D, 1, &resources_.colorTexture);
     glCreateTextures(GL_TEXTURE_1D, 1, &resources_.selectionColorTexture);
     glCreateBuffers(1, &resources_.densityBuffer);
+    glCreateBuffers(1, &resources_.normalBuffer);
+    glCreateBuffers(1, &resources_.neighborOffsetBuffer);
+    glCreateBuffers(1, &resources_.neighborBuffer);
     glCreateTextures(GL_TEXTURE_1D, 1, &resources_.densityColorTexture);
     glEnableVertexArrayAttrib(resources_.vao, 0);
     glVertexArrayAttribFormat(resources_.vao, 0, 3, GL_FLOAT, GL_FALSE,
@@ -253,6 +259,7 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
     glVertexArrayVertexBuffer(resources_.vao, 1, resources_.elevationBuffer, 0, sizeof(float));
     glVertexArrayVertexBuffer(resources_.vao, 2, resources_.selectionBuffer, 0, sizeof(float));
     glVertexArrayVertexBuffer(resources_.vao, 3, resources_.densityBuffer, 0, sizeof(float));
+    glVertexArrayVertexBuffer(resources_.vao, 7, resources_.normalBuffer, 0, sizeof(glm::vec4));
     glVertexArrayElementBuffer(resources_.vao, resources_.indexBuffer);
 
     resources_.wireProgram = linkProgram(shaderDirectory / "wire.vert", shaderDirectory / "wire.frag",
@@ -297,7 +304,8 @@ std::uint64_t GlobeRenderer::GetTerrainBufferBytes() const {
                               resources_.compositeElevationBuffer, resources_.compositeValidityBuffer,
                               resources_.compositeLayerBuffer,
                               resources_.selectionBuffer,
-                              resources_.densityBuffer,
+                              resources_.densityBuffer, resources_.normalBuffer,
+                              resources_.neighborOffsetBuffer, resources_.neighborBuffer,
                               resources_.indexBuffer, resources_.wirePositionBuffer,
                               resources_.wireWeightBuffer}) {
         addBuffer(buffer);
@@ -349,6 +357,46 @@ void GlobeRenderer::UploadMesh(std::span<const GridVertex> vertices,
         }
         selectionWeights.push_back(vertex.selectionWeight);
     }
+    if (vertices.size() > std::numeric_limits<std::uint32_t>::max() ||
+        indices.size() > std::numeric_limits<std::uint32_t>::max() / 2) {
+        throw std::invalid_argument("Mesh exceeds terrain-normal indexing limits.");
+    }
+    std::vector<std::uint32_t> offsets(vertices.size() + 1, 0);
+    for (std::size_t face = 0; face < indices.size(); face += 3) {
+        for (std::size_t corner = 0; corner < 3; ++corner) {
+            const auto a = indices[face + corner];
+            const auto b = indices[face + (corner + 1) % 3];
+            if (a == b) continue;
+            ++offsets[static_cast<std::size_t>(a) + 1];
+            ++offsets[static_cast<std::size_t>(b) + 1];
+        }
+    }
+    for (std::size_t i = 1; i < offsets.size(); ++i) offsets[i] += offsets[i - 1];
+    std::vector<std::uint32_t> neighbors(offsets.back());
+    auto cursor = offsets;
+    for (std::size_t face = 0; face < indices.size(); face += 3) {
+        for (std::size_t corner = 0; corner < 3; ++corner) {
+            const auto a = indices[face + corner];
+            const auto b = indices[face + (corner + 1) % 3];
+            if (a == b) continue;
+            neighbors[cursor[a]++] = b;
+            neighbors[cursor[b]++] = a;
+        }
+    }
+    // Deduplicate each site's short neighbor list in place.
+    std::uint32_t compact = 0;
+    for (std::size_t i = 0; i < vertices.size(); ++i) {
+        const auto begin = neighbors.begin() + offsets[i];
+        const auto end = neighbors.begin() + offsets[i + 1];
+        std::sort(begin, end);
+        const auto uniqueEnd = std::unique(begin, end);
+        cursor[i] = compact;
+        for (auto it = begin; it != uniqueEnd; ++it) neighbors[compact++] = *it;
+    }
+    cursor[vertices.size()] = compact;
+    offsets.swap(cursor);
+    neighbors.resize(compact);
+    if (neighbors.empty()) neighbors.push_back(0);
     const auto positionBytes = bufferSize(std::span<const glm::vec3>(positions));
     const auto elevationBytes = bufferSize(std::span<const float>(elevations));
     for (const auto& [layer, buffer] : resources_.layerElevationBuffers) {
@@ -372,6 +420,13 @@ void GlobeRenderer::UploadMesh(std::span<const GridVertex> vertices,
     // The stack's buffers were just freed; callers re-establish it with SetLayerStack.
     ClearLayerStack();
     glNamedBufferData(resources_.positionBuffer, positionBytes, positions.data(), GL_STATIC_DRAW);
+    glNamedBufferData(resources_.normalBuffer,
+                      static_cast<GLsizeiptr>(vertices.size() * sizeof(glm::vec4)), nullptr, GL_DYNAMIC_DRAW);
+    glNamedBufferData(resources_.neighborOffsetBuffer, bufferSize(std::span<const std::uint32_t>(offsets)),
+                      offsets.data(), GL_STATIC_DRAW);
+    glNamedBufferData(resources_.neighborBuffer, bufferSize(std::span<const std::uint32_t>(neighbors)),
+                      neighbors.data(), GL_STATIC_DRAW);
+    normalsDirty_ = true;
     glNamedBufferData(resources_.elevationBuffer, elevationBytes, elevations.data(), GL_DYNAMIC_DRAW);
     glNamedBufferData(resources_.compositeElevationBuffer, elevationBytes, nullptr, GL_DYNAMIC_DRAW);
     glNamedBufferData(resources_.compositeValidityBuffer, elevationBytes, nullptr, GL_DYNAMIC_DRAW);
@@ -597,12 +652,7 @@ void GlobeRenderer::UpdateElevations(std::span<const GridVertex> vertices) {
     }
     const auto bytes = bufferSize(std::span<const float>(elevations));
     glNamedBufferSubData(resources_.elevationBuffer, 0, bytes, elevations.data());
-    meshElevations_.assign(elevations.begin(), elevations.end());
-    if (!meshPositions_.empty() && !meshIndices_.empty()) {
-        const auto normals = buildTerrainNormals(meshPositions_, meshElevations_, meshIndices_);
-        glNamedBufferData(resources_.normalBuffer, bufferSize(std::span<const glm::vec3>(normals)),
-                          normals.data(), GL_DYNAMIC_DRAW);
-    }
+    normalsDirty_ = true;
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     checkGl("Updating layer elevations");
 }
@@ -882,6 +932,28 @@ void GlobeRenderer::UploadColorMap(const ColorMap& map, GLuint texture) {
     checkGl("Uploading colour map");
 }
 
+void GlobeRenderer::UpdateTerrainNormals(bool layerStack) {
+    if (!hillShadingEnabled_ || (!normalsDirty_ && normalsForLayerStack_ == layerStack)) return;
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+    glUseProgram(resources_.normalProgram);
+    glProgramUniform1ui(resources_.normalProgram, uniform(resources_.normalProgram, "uVertexCount"),
+                        static_cast<GLuint>(vertexCount_));
+    glProgramUniform1i(resources_.normalProgram, uniform(resources_.normalProgram, "uUseValidity"),
+                       layerStack ? 1 : 0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, resources_.positionBuffer);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, layerStack ? resources_.compositeElevationBuffer
+                                                            : resources_.elevationBuffer);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, resources_.neighborOffsetBuffer);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, resources_.neighborBuffer);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, resources_.normalBuffer);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, resources_.compositeValidityBuffer);
+    glDispatchCompute(static_cast<GLuint>((vertexCount_ + 255) / 256), 1, 1);
+    glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
+    for (GLuint i = 0; i <= 5; ++i) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, 0);
+    normalsDirty_ = false;
+    normalsForLayerStack_ = layerStack;
+}
+
 void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
                          const glm::mat4& modelMatrix, float zoom) {
     if (framebufferWidth < 0 || framebufferHeight < 0) {
@@ -925,9 +997,8 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
                                                  glm::vec4(0.0F, 0.0F, 1.0F, 0.0F)));
     const float azimuth = glm::radians(hillSunDirectionDegrees_);
     const float elevation = glm::radians(hillSunElevationDegrees_);
-    const auto sunDirectionObject = glm::normalize(
-        std::cos(elevation) * (std::sin(azimuth) * viewRight + std::cos(azimuth) * viewUp) +
-        std::sin(elevation) * viewDirection);
+    const auto sunHorizontalObject = glm::normalize(
+        std::sin(azimuth) * viewRight + std::cos(azimuth) * viewUp);
 
     glViewport(0, 0, framebufferWidth, framebufferHeight);
     glEnable(GL_DEPTH_TEST);
@@ -956,8 +1027,10 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     glProgramUniform1i(program, locations.densityEnabled, densityEnabled_ ? 1 : 0);
     glProgramUniform1f(program, locations.densityOpacity, densityOpacity_);
     glProgramUniform1i(program, locations.hillShadingEnabled, hillShadingEnabled_ ? 1 : 0);
-    glProgramUniform3fv(program, locations.sunDirectionObject, 1,
-                        glm::value_ptr(sunDirectionObject));
+    glProgramUniform3fv(program, locations.sunHorizontalObject, 1,
+                        glm::value_ptr(sunHorizontalObject));
+    glProgramUniform1f(program, locations.sunElevation, elevation);
+    glProgramUniform1f(program, locations.sunAzimuth, azimuth);
     glProgramUniform1f(program, locations.hillShadingIntensity, hillShadingIntensity_);
     if (densityEnabled_) {
         if (!hasDensityColorMap_) {
@@ -1022,7 +1095,9 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, 0);
                 composedLayers_ = std::move(visibleLayers);
                 compositeDirty_ = false;
+                normalsDirty_ = true;
             }
+            UpdateTerrainNormals(true);
             glUseProgram(program);
             glVertexArrayVertexBuffer(resources_.vao, 6,
                                       resources_.compositeElevationBuffer, 0, sizeof(float));
@@ -1066,6 +1141,8 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
                 [](const GlobeRenderLayer* layer) { return layer->layer->GetOpacity() > 0.0F; });
         }
     } else {
+        UpdateTerrainNormals(false);
+        glUseProgram(program);
         glProgramUniform1i(program, locations.layerStack, 0);
         glBindTextureUnit(1, resources_.colorTexture);
         glBindTextureUnit(2, resources_.selectionColorTexture);
@@ -1109,50 +1186,3 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     checkGl("Drawing globe");
 }
 
-std::vector<glm::vec3> buildTerrainNormals(std::span<const glm::vec3> positions,
-                                           std::span<const float> elevations,
-                                           std::span<const std::uint32_t> indices) {
-    std::vector<std::vector<std::uint32_t>> neighbors(positions.size());
-    for (std::size_t face = 0; face + 2 < indices.size(); face += 3) {
-        const std::array<std::uint32_t, 3> corners{indices[face], indices[face + 1], indices[face + 2]};
-        for (std::size_t i = 0; i < 3; ++i) {
-            const auto a = corners[i];
-            const auto b = corners[(i + 1) % 3];
-            if (std::find(neighbors[a].begin(), neighbors[a].end(), b) == neighbors[a].end()) neighbors[a].push_back(b);
-            if (std::find(neighbors[b].begin(), neighbors[b].end(), a) == neighbors[b].end()) neighbors[b].push_back(a);
-        }
-    }
-    std::vector<glm::vec3> normals(positions.size());
-    constexpr float feetToKilometres = 0.0003048F;
-    constexpr float hillShadeExaggeration = 1000.0F;
-    for (std::size_t i = 0; i < positions.size(); ++i) {
-        const glm::vec3 point = glm::normalize(positions[i]);
-        const glm::vec3 reference = std::abs(point.z) < 0.9F
-            ? glm::vec3(0.0F, 0.0F, 1.0F) : glm::vec3(0.0F, 1.0F, 0.0F);
-        const glm::vec3 east = glm::normalize(glm::cross(reference, point));
-        const glm::vec3 north = glm::normalize(glm::cross(point, east));
-        double xx = 0.0, xy = 0.0, yy = 0.0, xe = 0.0, ye = 0.0;
-        for (const auto neighbor : neighbors[i]) {
-            const glm::vec3 q = glm::normalize(positions[neighbor]);
-            const glm::vec3 tangent = q - point * glm::dot(q, point);
-            const float distance = glm::length(tangent);
-            if (distance < 1.0e-6F) continue;
-            const glm::vec3 tangentDirection = tangent / distance;
-            const float x = glm::dot(tangentDirection, east) * distance;
-            const float y = glm::dot(tangentDirection, north) * distance;
-            const float elevationChangeKm = (elevations[neighbor] - elevations[i]) * feetToKilometres;
-            const float scaledElevation = elevationChangeKm / (distance * 6371.0F) * hillShadeExaggeration;
-            xx += static_cast<double>(x) * x;
-            xy += static_cast<double>(x) * y;
-            yy += static_cast<double>(y) * y;
-            xe += static_cast<double>(x) * scaledElevation;
-            ye += static_cast<double>(y) * scaledElevation;
-        }
-        const double determinant = xx * yy - xy * xy;
-        normals[i] = determinant > 1.0e-12
-            ? glm::normalize(point - east * static_cast<float>((xe * yy - ye * xy) / determinant)
-                                   - north * static_cast<float>((ye * xx - xe * xy) / determinant))
-            : point;
-    }
-    return normals;
-}

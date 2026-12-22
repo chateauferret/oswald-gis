@@ -251,7 +251,7 @@ configure_file("${imgui_color_text_edit_SOURCE_DIR}/LICENSE"
 configure_file("${imfiledialog_pinned_SOURCE_DIR}/LICENSE"
                "${OSWALD_RESOURCE_DIR}/licenses/ImFileDialog.txt" COPYONLY)
 foreach(resource shaders/globe.vert shaders/globe_vertex_only.vert shaders/globe.geom shaders/globe.frag shaders/wire.vert
-                 shaders/wire.geom shaders/wire.frag shaders/elevation.comp)
+                 shaders/wire.geom shaders/wire.frag shaders/elevation.comp shaders/terrain_normals.comp)
     configure_file("${resource}" "${OSWALD_RESOURCE_DIR}/${resource}" COPYONLY)
 endforeach()
 file(MAKE_DIRECTORY "${OSWALD_RESOURCE_DIR}/shaders/compute")
@@ -615,6 +615,8 @@ if(BUILD_TESTING)
     add_test(NAME color_map COMMAND globe_renderer_tests)
     add_test(NAME globe_renderer COMMAND globe_renderer_tests --gpu)
     set_tests_properties(globe_renderer PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME hill_shading COMMAND globe_renderer_tests --hill-shading)
+    set_tests_properties(hill_shading PROPERTIES LABELS gpu TIMEOUT 60)
 
     add_executable(glacial_link_probe tests/GlacialLinkProbe.cpp)
     target_link_libraries(glacial_link_probe PRIVATE glfw glad_gl_core_45 OpenGL::GL)

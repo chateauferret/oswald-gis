@@ -763,7 +763,93 @@ void testMaskedLayerColorMaps(int width, int height, const TemporaryDirectory& t
     }
 }
 
-void testGpu() {
+void testHillShading(int width, int height, const TemporaryDirectory& temporary,
+                     GlobeRenderer::GlobeShader shader) {
+    const auto white = ColorMap::Load(temporary.write("hill-white.map",
+        "-32767 1.0 1.0 1.0\n32767 1.0 1.0 1.0\n"));
+    SphericalGrid grid({1000, 0.0, 42});
+    const auto snapshot = grid.GetSnapshot();
+    auto vertices = snapshot->GetVertices();
+    std::vector<float> hill(vertices.size());
+    for (std::size_t i = 0; i < vertices.size(); ++i) {
+        const auto p = vertices[i].position;
+        hill[i] = 22000.0F * std::exp(-(p.x * p.x + p.z * p.z) / 0.08F);
+        vertices[i].elevation = hill[i];
+    }
+    ElevationLayer layer("Hill", "white", "white", hill);
+    ElevationLayer base("Flat", "white", "white", std::vector<float>(hill.size(), 0.0F));
+    layer.SetBlendMode(LayerBlendMode::Add);
+    GlobeRenderer renderer(resources / "shaders", shader);
+    renderer.SetGraticuleEnabled(false);
+    renderer.SetColorMap(white);
+    renderer.UploadMesh(vertices, snapshot->GetTriangleIndices());
+    renderer.SetHillShadingEnabled(true);
+    const auto render = [&](float azimuth, float intensity, int offset) {
+        renderer.SetHillShadingParameters(azimuth, 25.0F, intensity);
+        clear();
+        renderer.Draw(width, height);
+        return std::array{pixel(width / 2 - offset, height / 2)[0],
+                          pixel(width / 2 + offset, height / 2)[0]};
+    };
+    for (const bool map : {false, true}) {
+        renderer.SetEquirectangular(map);
+        const int offset = map ? 10 : 24;
+        for (const bool stack : {false, true}) {
+            if (stack) renderer.SetLayerStack({GlobeRenderLayer(layer, white, white)});
+            else renderer.ClearLayerStack();
+            const auto fromEast = render(90.0F, 1.0F, offset);
+            const auto fromWest = render(-90.0F, 1.0F, offset);
+            check(fromEast[1] > fromEast[0] + 20 && fromWest[0] > fromWest[1] + 20,
+                  "Hill shading did not move to the opposite slope when the sun direction reversed.");
+            const auto noIntensity = render(90.0F, 0.0F, offset);
+            check(noIntensity[0] > 245 && noIntensity[1] > 245,
+                  "Zero hill-shading intensity changed the terrain colours.");
+            if (stack) {
+                renderer.UpdateLayerElevations(layer, std::vector<float>(hill.size(), 0.0F));
+                const auto flat = render(90.0F, 1.0F, offset);
+                check(flat[0] > 245 && flat[1] > 245,
+                      "Hill shading used stale elevations or darkened flat terrain.");
+                renderer.UpdateLayerElevations(layer, hill);
+                const auto restored = render(90.0F, 1.0F, offset);
+                check(restored[1] > restored[0] + 20,
+                      "Layer elevation updates did not refresh terrain normals.");
+                    renderer.SetLayerStack({GlobeRenderLayer(layer, white, white),
+                                    GlobeRenderLayer(base, white, white)});
+                    const auto composite = render(90.0F, 1.0F, offset);
+                    check(composite[1] > composite[0] + 20,
+                        "Hill shading did not use the blended layer elevations.");
+                    layer.SetVisible(false);
+                    const auto hidden = render(90.0F, 1.0F, offset);
+                    check(hidden[0] > 245 && hidden[1] > 245,
+                        "Hiding a relief layer did not refresh terrain normals.");
+                    layer.SetVisible(true);
+                    std::vector<std::uint8_t> mask(hill.size());
+                    std::vector<float> maskedValues(hill.size());
+                    for (std::size_t i = 0; i < hill.size(); ++i) {
+                        mask[i] = vertices[i].position.x > 0.0F;
+                        maskedValues[i] = mask[i] ? 0.0F : 22000.0F;
+                    }
+                    layer.SetValidity(mask);
+                    renderer.SetLayerStack({GlobeRenderLayer(layer, white, white)});
+                    renderer.UpdateLayerElevations(layer, maskedValues);
+                    const auto masked = render(-90.0F, 1.0F, offset);
+                    check(masked[1] > 245,
+                          "No-data elevations produced a false slope along a validity boundary.");
+                    layer.SetValidity(std::vector<std::uint8_t>(hill.size(), 1));
+                    renderer.SetLayerStack({GlobeRenderLayer(layer, white, white)});
+                    renderer.UpdateLayerElevations(layer, hill);
+            }
+        }
+    }
+    for (auto& vertex : vertices) vertex.elevation = 0.0F;
+    renderer.ClearLayerStack();
+    renderer.UpdateElevations(vertices);
+    const auto flat = render(90.0F, 1.0F, 10);
+    check(flat[0] > 245 && flat[1] > 245,
+          "Single-layer elevation updates did not refresh terrain normals.");
+}
+
+void testGpu(bool hillOnly = false) {
     const GlfwSession session;
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
@@ -780,6 +866,11 @@ void testGpu() {
     glfwGetFramebufferSize(window.get(), &width, &height);
 
     TemporaryDirectory temporary;
+    if (hillOnly) {
+        testHillShading(width, height, temporary, GlobeRenderer::GlobeShader::Optimized);
+        testHillShading(width, height, temporary, GlobeRenderer::GlobeShader::GeometryReference);
+        return;
+    }
     expectFailure([&] { GlobeRenderer missing(temporary.path); });
     temporary.write("globe.vert", "#version 450 core\ninvalid shader");
     temporary.write("globe.frag", "#version 450 core\ninvalid shader");
@@ -796,6 +887,8 @@ void testGpu() {
     testComputeInfrastructure(resources / "shaders/compute", temporary.path);
     testMaskedLayerColorMaps(width, height, temporary, GlobeRenderer::GlobeShader::Optimized);
     testMaskedLayerColorMaps(width, height, temporary, GlobeRenderer::GlobeShader::GeometryReference);
+    testHillShading(width, height, temporary, GlobeRenderer::GlobeShader::Optimized);
+    testHillShading(width, height, temporary, GlobeRenderer::GlobeShader::GeometryReference);
 
     GlobeRenderer renderer(resources / "shaders");
     expectFailure([&] { renderer.Draw(width, height); });
@@ -1444,6 +1537,8 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--gpu") {
             testGpu();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--hill-shading") {
+            testGpu(true);
         } else if (argc == 3 && std::string_view(argv[1]) == "--link-probe") {
             testGlacialLinkProbe(argv[2]);
         } else {

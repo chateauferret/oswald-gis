@@ -93,6 +93,9 @@ private:
         GLuint compositeLayerBuffer = 0;
         GLuint densityBuffer = 0;
         GLuint normalBuffer = 0;
+        GLuint neighborOffsetBuffer = 0;
+        GLuint neighborBuffer = 0;
+        GLuint normalProgram = 0;
         GLuint compositeProgram = 0;
         GLuint selectionBuffer = 0;
         GLuint indexBuffer = 0;
@@ -132,7 +135,9 @@ private:
         GLint layerOpacity;
         GLint layerStack;
         GLint hillShadingEnabled;
-        GLint sunDirectionObject;
+        GLint sunHorizontalObject;
+        GLint sunElevation;
+        GLint sunAzimuth;
         GLint hillShadingIntensity;
     };
     GlobeUniforms globeUniforms_{};
@@ -142,6 +147,8 @@ private:
     GLint compositeFirstLocation_ = -1;
     GLint compositeVisibleLocation_ = -1;
     bool compositeDirty_ = true;
+    bool normalsDirty_ = true;
+    bool normalsForLayerStack_ = false;
     std::vector<std::tuple<const ElevationLayer*, LayerBlendMode, bool>> composedLayers_;
     GLsizei indexCount_ = 0;
     std::size_t vertexCount_ = 0;
@@ -180,11 +187,8 @@ private:
     // when the wireframe is drawn, so selection strokes don't pay for a hidden wireframe.
     std::vector<float> selectionWeights_;
     bool wireWeightsDirty_ = true;
-    std::vector<glm::vec3> meshPositions_;
-    std::vector<float> meshElevations_;
-    std::vector<std::uint32_t> meshIndices_;
-
     void UploadColorMap(const ColorMap& map, GLuint texture);
+    void UpdateTerrainNormals(bool layerStack);
     GLuint GetLayerTexture(const ColorMap& map, bool selection);
     void BuildVoronoi(std::span<const GridVertex> vertices, std::span<const std::uint32_t> indices);
     void UploadWireWeights();

@@ -24,7 +24,9 @@ uniform bool uEquirectangular;
 uniform bool uLayerStack;
 uniform float uLayerOpacity;
 uniform bool uHillShadingEnabled;
-uniform vec3 uSunDirectionObject;
+uniform vec3 uSunHorizontalObject;
+uniform float uSunElevation;
+uniform float uSunAzimuth;
 uniform float uHillShadingIntensity;
 
 out vec4 FragColor;
@@ -78,14 +80,26 @@ void main() {
         vec3 densityColor = GetHypsometricColor(-32767.0 + gDensity, uDensityColorLut);
         color = mix(color, densityColor, clamp(uDensityOpacity, 0.0, 1.0));
     }
+    vec3 normal = normalize(gObjectPosition);
     if (uHillShadingEnabled) {
-        float illumination = dot(normalize(gTerrainNormal), normalize(uSunDirectionObject));
-        float shade = mix(1.0, clamp(0.5 + 0.5 * illumination, 0.0, 1.0),
-                          clamp(uHillShadingIntensity, 0.0, 1.0));
-        color *= shade;
+        vec3 horizontal;
+        if (uEquirectangular) {
+            vec3 east = vec3(-normal.y, normal.x, 0.0);
+            east = length(east) > 1e-5 ? normalize(east) : vec3(1.0, 0.0, 0.0);
+            vec3 north = normalize(cross(normal, east));
+            horizontal = sin(uSunAzimuth) * east + cos(uSunAzimuth) * north;
+        } else {
+            horizontal = uSunHorizontalObject - normal * dot(uSunHorizontalObject, normal);
+            if (length(horizontal) < 1e-5) {
+                horizontal = cross(normal, uViewDirectionObject);
+            }
+            horizontal = normalize(horizontal);
+        }
+        vec3 sun = cos(uSunElevation) * horizontal + sin(uSunElevation) * normal;
+        float reliefLight = dot(normalize(gTerrainNormal), sun) - sin(uSunElevation);
+        color *= clamp(1.0 + uHillShadingIntensity * reliefLight, 0.0, 1.0);
     }
 
-    vec3 normal = normalize(gObjectPosition);
     float latitude = asin(clamp(normal.z, -1.0, 1.0));
     float longitude = atan(normal.x, -normal.y);
     float graticule = 0.0;

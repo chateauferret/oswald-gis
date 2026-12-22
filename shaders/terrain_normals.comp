@@ -1,0 +1,54 @@
+#version 450 core
+
+layout(local_size_x = 256) in;
+// Positions are tightly packed vec3 vertex attributes, not std430 vec3s.
+layout(std430, binding = 0) readonly buffer Positions { float positions[]; };
+layout(std430, binding = 1) readonly buffer Elevations { float elevations[]; };
+layout(std430, binding = 2) readonly buffer Offsets { uint offsets[]; };
+layout(std430, binding = 3) readonly buffer Neighbors { uint neighbors[]; };
+layout(std430, binding = 4) writeonly buffer Normals { vec4 normals[]; };
+layout(std430, binding = 5) readonly buffer Validity { float validity[]; };
+
+uniform uint uVertexCount;
+uniform bool uUseValidity;
+
+vec3 positionAt(uint i) {
+    return normalize(vec3(positions[3u * i], positions[3u * i + 1u],
+                          positions[3u * i + 2u]));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uVertexCount) return;
+    vec3 point = positionAt(i);
+    vec3 reference = abs(point.z) < 0.9 ? vec3(0, 0, 1) : vec3(0, 1, 0);
+    vec3 east = normalize(cross(reference, point));
+    vec3 north = cross(point, east);
+    float xx = 0.0, xy = 0.0, yy = 0.0, xe = 0.0, ye = 0.0;
+    if (!uUseValidity || validity[i] > 0.0) {
+        for (uint edge = offsets[i]; edge < offsets[i + 1u]; ++edge) {
+            uint j = neighbors[edge];
+            if (uUseValidity && validity[j] <= 0.0) continue;
+            vec3 q = positionAt(j);
+            vec3 tangent = q - point * dot(q, point);
+            float distance = length(tangent);
+            if (distance < 1e-6) continue;
+            vec3 direction = tangent / distance;
+            float x = dot(direction, east);
+            float y = dot(direction, north);
+            // Elevations are feet; positions are on a unit-radius Earth.
+            float slope = (elevations[j] - elevations[i]) * (0.0003048 / 6371.0)
+                          * 1000.0 / distance;
+            xx += x * x; xy += x * y; yy += y * y;
+            xe += x * slope; ye += y * slope;
+        }
+    }
+    float determinant = xx * yy - xy * xy;
+    vec3 normal = point;
+    if (determinant > 1e-8) {
+        float dx = (xe * yy - ye * xy) / determinant;
+        float dy = (ye * xx - xe * xy) / determinant;
+        normal = normalize(point - east * dx - north * dy);
+    }
+    normals[i] = vec4(normal, 0.0);
+}

@@ -12,7 +12,7 @@ class ColorMap;
 
 struct RasterExportSamples {
     std::vector<float> elevations;
-    std::vector<std::uint32_t> rgb;
+    std::vector<std::uint32_t> rgb; // Packed 0xAARRGGBB.
 };
 
 class RasterComputeBackend {

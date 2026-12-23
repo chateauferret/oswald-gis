@@ -1972,6 +1972,106 @@ void SphericalGrid::SetSelectionWeights(std::span<const float> weights, bool act
         elevations, std::vector<float>(weights.begin(), weights.end()), active));
 }
 
+std::vector<float> SphericalGrid::GetNamedExtentWeights(std::size_t index) const {
+    if (index >= namedExtents_.size()) throw std::out_of_range("Named extent index is invalid.");
+    const auto& extent = namedExtents_[index];
+    const auto target = GetSnapshot();
+    if (!target || !extent.sourceSnapshot ||
+        extent.selectionWeights.size() != extent.sourceSnapshot->GetVertices().size()) {
+        throw std::logic_error("Named extent data is inconsistent.");
+    }
+    if (target->GetGeometryIdentity() == extent.sourceSnapshot->GetGeometryIdentity()) {
+        return extent.selectionWeights;
+    }
+    std::vector<float> weights;
+    weights.reserve(target->GetVertices().size());
+    for (const auto& vertex : target->GetVertices()) {
+        weights.push_back(extent.selectionWeights[extent.sourceSnapshot->FindNearest(
+            glm::dvec3(vertex.position))]);
+    }
+    return weights;
+}
+
+void SphericalGrid::SaveSelectionAsExtent(std::string name) {
+    const auto snapshot = GetSnapshot();
+    if (!snapshot || !snapshot->HasSelection()) {
+        throw std::invalid_argument("There is no active selection to save as an extent.");
+    }
+    if (name.empty() || name.size() > maximumNamedExtentNameBytes ||
+        name.find('\0') != std::string::npos ||
+        std::any_of(name.begin(), name.end(), [](unsigned char ch) {
+            return ch < 0x20 || ch == 0x7f;
+        })) {
+        throw std::invalid_argument("Extent names must contain 1 to 128 printable bytes.");
+    }
+    if (namedExtents_.size() >= maximumNamedExtents) {
+        throw std::length_error("The project already contains the maximum number of named extents.");
+    }
+    const auto samples = snapshot->GetVertices().size();
+    if (samples > maximumNamedExtentSamples / (namedExtents_.size() + 1)) {
+        throw std::length_error("Named extents exceed the project storage limit.");
+    }
+    if (std::any_of(namedExtents_.begin(), namedExtents_.end(), [&](const NamedExtent& extent) {
+            return extent.name == name;
+        })) {
+        throw std::invalid_argument("An extent with that name already exists.");
+    }
+    if (documentRevision_ == std::numeric_limits<std::uint64_t>::max()) {
+        throw std::overflow_error("Document revision space exhausted.");
+    }
+    std::vector<float> weights;
+    weights.reserve(samples);
+    for (const auto& vertex : snapshot->GetVertices()) weights.push_back(vertex.selectionWeight);
+    namedExtents_.push_back({std::move(name), snapshot, std::move(weights)});
+    ++documentRevision_;
+}
+
+void SphericalGrid::RenameNamedExtent(std::size_t index, std::string name) {
+    if (index >= namedExtents_.size()) throw std::out_of_range("Named extent index is invalid.");
+    if (name.empty() || name.size() > maximumNamedExtentNameBytes ||
+        name.find('\0') != std::string::npos ||
+        std::any_of(name.begin(), name.end(), [](unsigned char ch) {
+            return ch < 0x20 || ch == 0x7f;
+        })) {
+        throw std::invalid_argument("Extent names must contain 1 to 128 printable bytes.");
+    }
+    if (std::any_of(namedExtents_.begin(), namedExtents_.end(), [&](const NamedExtent& extent) {
+            return extent.name == name && extent.name != namedExtents_[index].name;
+        })) {
+        throw std::invalid_argument("An extent with that name already exists.");
+    }
+    if (namedExtents_[index].name == name) return;
+    if (documentRevision_ == std::numeric_limits<std::uint64_t>::max()) {
+        throw std::overflow_error("Document revision space exhausted.");
+    }
+    namedExtents_[index].name = std::move(name);
+    ++documentRevision_;
+}
+
+void SphericalGrid::MoveNamedExtent(std::size_t from, std::size_t to) {
+    if (from >= namedExtents_.size() || to >= namedExtents_.size()) {
+        throw std::out_of_range("Named extent index is invalid.");
+    }
+    if (from == to) return;
+    if (documentRevision_ == std::numeric_limits<std::uint64_t>::max()) {
+        throw std::overflow_error("Document revision space exhausted.");
+    }
+    auto extent = std::move(namedExtents_[from]);
+    namedExtents_.erase(namedExtents_.begin() + static_cast<std::ptrdiff_t>(from));
+    namedExtents_.insert(namedExtents_.begin() + static_cast<std::ptrdiff_t>(to),
+                         std::move(extent));
+    ++documentRevision_;
+}
+
+void SphericalGrid::DeleteNamedExtent(std::size_t index) {
+    if (index >= namedExtents_.size()) throw std::out_of_range("Named extent index is invalid.");
+    if (documentRevision_ == std::numeric_limits<std::uint64_t>::max()) {
+        throw std::overflow_error("Document revision space exhausted.");
+    }
+    namedExtents_.erase(namedExtents_.begin() + static_cast<std::ptrdiff_t>(index));
+    ++documentRevision_;
+}
+
 std::optional<float> SphericalGrid::FindActiveCompositedElevation(
     std::size_t vertexIndex, std::span<const float> activePreview,
     std::span<const std::uint8_t> activeValidityPreview) const {

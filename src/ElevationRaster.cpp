@@ -265,6 +265,7 @@ std::vector<float> loadTiff(const std::filesystem::path& path, int& width, int& 
 void writeTiff(const std::filesystem::path& path, int width, int height,
                const std::vector<float>& pixels, ElevationRaster::TiffSampleType sampleType,
                const std::vector<unsigned char>& rgb,
+               const std::vector<unsigned char>& colorAlpha,
                const std::vector<std::uint8_t>& validity, bool forceAlpha,
                bool grayscale16) {
     Tiff image(TIFFOpen(path.string().c_str(), "w"), TIFFClose);
@@ -275,7 +276,7 @@ void writeTiff(const std::filesystem::path& path, int width, int height,
     const bool grayscale = color || sampleType == ElevationRaster::TiffSampleType::Grayscale8;
     const bool integer = sampleType == ElevationRaster::TiffSampleType::Elevation16;
     const bool hasHoles = std::find(validity.begin(), validity.end(), 0) != validity.end();
-    const bool alpha = grayscale && (hasHoles || forceAlpha);
+    const bool alpha = grayscale && (hasHoles || forceAlpha || !colorAlpha.empty());
     const int channels = (color ? 3 : 1) + (alpha ? 1 : 0);
     if (!TIFFSetField(image.get(), TIFFTAG_IMAGEWIDTH, width) ||
         !TIFFSetField(image.get(), TIFFTAG_IMAGELENGTH, height) ||
@@ -322,7 +323,8 @@ void writeTiff(const std::filesystem::path& path, int width, int height,
             for (int x = 0; x < width; ++x) {
                 const auto pixel = static_cast<std::size_t>(y) * width + x;
                 std::copy_n(rgb.data() + pixel * 3, 3, grayscaleRow.data() + x * channels);
-                if (alpha) grayscaleRow[x * channels + 3] = validity[pixel] ? 255 : 0;
+                if (alpha) grayscaleRow[x * channels + 3] = validity[pixel]
+                    ? (colorAlpha.empty() ? 255 : colorAlpha[pixel]) : 0;
             }
         } else {
             for (int x = 0; x < width; ++x) {
@@ -491,6 +493,10 @@ void ElevationRaster::ExportPrepared(const std::filesystem::path& path, ExportIn
     const auto& vertexValidity = input.validity;
     std::vector<float> pixels(static_cast<std::size_t>(width) * height);
     std::vector<unsigned char> rgb(colorMap == nullptr ? 0 : pixels.size() * 3);
+    const bool transparentColor = colorMap != nullptr &&
+        (!colorMap->IsOpaque() || (snapshot->HasSelection() && selectionColorMap != nullptr &&
+                                  !selectionColorMap->IsOpaque()));
+    std::vector<unsigned char> colorAlpha(transparentColor ? pixels.size() : 0);
     std::vector<std::uint8_t> validity(pixels.size(), 1);
     if (compute != nullptr) {
         std::vector<float> selectionWeights;
@@ -519,16 +525,17 @@ void ElevationRaster::ExportPrepared(const std::filesystem::path& path, ExportIn
                 rgb[i * 3] = static_cast<unsigned char>((sampled.rgb[i] >> 16) & 0xFF);
                 rgb[i * 3 + 1] = static_cast<unsigned char>((sampled.rgb[i] >> 8) & 0xFF);
                 rgb[i * 3 + 2] = static_cast<unsigned char>(sampled.rgb[i] & 0xFF);
+                if (transparentColor) colorAlpha[i] = static_cast<unsigned char>(sampled.rgb[i] >> 24);
             }
         }
     } else {
-        std::vector<glm::vec3> colors;
+        std::vector<glm::vec4> colors;
         if (colorMap != nullptr) {
             colors.reserve(elevations.size());
             for (std::size_t i = 0; i < elevations.size(); ++i) {
-                auto color = colorMap->Sample(elevations[i]);
+                auto color = colorMap->SampleRgba(elevations[i]);
                 if (selectionColorMap != nullptr && snapshot->HasSelection()) {
-                    color = glm::mix(selectionColorMap->Sample(elevations[i]), color,
+                    color = glm::mix(selectionColorMap->SampleRgba(elevations[i]), color,
                                      snapshot->GetVertices()[i].selectionWeight);
                 }
                 colors.push_back(color);
@@ -551,6 +558,10 @@ void ElevationRaster::ExportPrepared(const std::filesystem::path& path, ExportIn
                         rgb[pixel * 3 + channel] = static_cast<unsigned char>(
                             std::lround(std::clamp(colors[site][channel], 0.0F, 1.0F) * 255));
                     }
+                    if (transparentColor) {
+                        colorAlpha[pixel] = static_cast<unsigned char>(
+                            std::lround(std::clamp(colors[site].a, 0.0F, 1.0F) * 255));
+                    }
                 }
             }
         });
@@ -560,7 +571,7 @@ void ElevationRaster::ExportPrepared(const std::filesystem::path& path, ExportIn
         const auto paths = ExportPaths(path);
         AtomicFile worldFile(paths[1]);
         AtomicFile projectionFile(paths[2]);
-        writeTiff(file.GetPath(), width, height, pixels, tiffSampleType, rgb, validity,
+        writeTiff(file.GetPath(), width, height, pixels, tiffSampleType, rgb, colorAlpha, validity,
                   activeLayerOnly, grayscale16);
         std::ofstream world(worldFile.GetPath());
         world.exceptions(std::ios::failbit | std::ios::badbit);
@@ -612,7 +623,7 @@ void ElevationRaster::ExportPrepared(const std::filesystem::path& path, ExportIn
     }
     const auto& opaqueImage = colorMap == nullptr ? grayscale : rgb;
     const int colorChannels = colorMap == nullptr ? 1 : 3;
-    const bool alpha = activeLayerOnly ||
+    const bool alpha = activeLayerOnly || transparentColor ||
         std::find(validity.begin(), validity.end(), 0) != validity.end();
     const int channels = alpha && extension == ".bmp"
         ? 4 : colorChannels + (alpha ? 1 : 0);
@@ -626,7 +637,8 @@ void ElevationRaster::ExportPrepared(const std::filesystem::path& path, ExportIn
                 std::copy_n(opaqueImage.data() + i * colorChannels, colorChannels,
                             image.data() + i * channels);
             }
-            image[i * channels + channels - 1] = validity[i] ? 255 : 0;
+            image[i * channels + channels - 1] = validity[i]
+                ? (colorAlpha.empty() ? 255 : colorAlpha[i]) : 0;
         }
     } else {
         image = opaqueImage;

@@ -499,6 +499,33 @@ void testImageExport() {
             }
         }
     }
+    const auto translucent = ColorMap::Create(
+        {{-32767, 1, 0, 0}, {32767, 0, 0, 1}}, {{-32767, 0.25F}, {32767, 0.25F}});
+    for (const auto* extension : {".png", ".bmp", ".tga", ".tif"}) {
+        const auto path = temporary.path / (std::string("alpha") + extension);
+        ElevationRaster::ExportImage(path, grid, translucent, nullptr, width, height);
+        std::vector<unsigned char> rgba(width * height * 4);
+        if (std::string_view(extension) == ".tif") {
+            std::unique_ptr<TIFF, decltype(&TIFFClose)> image(TIFFOpen(path.string().c_str(), "r"), TIFFClose);
+            std::uint16_t channels = 0;
+            check(image && TIFFGetField(image.get(), TIFFTAG_SAMPLESPERPIXEL, &channels) && channels == 4,
+                  "Transparent TIFF must include alpha.");
+            for (int y = 0; y < height; ++y) {
+                check(TIFFReadScanline(image.get(), rgba.data() + y * width * 4, y, 0) >= 0,
+                      "Cannot read transparent TIFF.");
+            }
+        } else {
+            int w = 0, h = 0, channels = 0;
+            std::unique_ptr<unsigned char, decltype(&stbi_image_free)> image(
+                stbi_load(path.string().c_str(), &w, &h, &channels, 4), stbi_image_free);
+            check(image && w == width && h == height && channels == 4,
+                  "Transparent image must include alpha.");
+            std::copy_n(image.get(), rgba.size(), rgba.data());
+        }
+        for (std::size_t i = 3; i < rgba.size(); i += 4) {
+            check(rgba[i] == 64, "Export did not preserve colour-map opacity.");
+        }
+    }
     grid.SetSelectionWeights(std::vector<float>(weights.size(), 0), false);
     const auto unchanged = grid.GetSnapshot();
     const auto plain = temporary.path / "plain.png";
@@ -591,7 +618,8 @@ void testLayerExport() {
     const auto mapPath = temporary.path / "layer.map";
     std::ofstream(mapPath) << "-32767 0.0 0.0 1.0\n32767 1.0 0.0 0.0\n";
     const auto map = ColorMap::Load(mapPath);
-    const auto verify = [&](const std::filesystem::path& path, bool color, bool allValid) {
+    const auto verify = [&](const std::filesystem::path& path, bool color, bool allValid,
+                            unsigned char validAlpha = 255) {
         std::vector<unsigned char> rgba(width * height * 4);
         if (path.extension() == ".tif") {
             std::unique_ptr<TIFF, decltype(&TIFFClose)> image(TIFFOpen(path.string().c_str(), "r"), TIFFClose);
@@ -631,7 +659,7 @@ void testLayerExport() {
                     std::cos(latitude) * std::sin(longitude), std::sin(latitude)});
                 const auto* pixel = rgba.data() + (y * width + x) * 4;
                 const bool valid = allValid || mask[index];
-                check(pixel[3] == (valid ? 255 : 0), "Layer alpha did not match its own mask.");
+                check(pixel[3] == (valid ? validAlpha : 0), "Layer alpha did not match its mask and colour map.");
                 if (!valid) { ++transparent; continue; }
                 ++opaque;
                 if (color) {
@@ -657,6 +685,13 @@ void testLayerExport() {
             ElevationRaster::ExportLayer(path, grid, color ? &map : nullptr, width, height);
             verify(path, color, false);
         }
+    }
+    const auto translucent = ColorMap::Create(
+        {{-32767, 0, 0, 1}, {32767, 1, 0, 0}}, {{0, 0.25F}});
+    for (const auto* extension : {".png", ".bmp", ".tga", ".tif"}) {
+        const auto path = temporary.path / (std::string("translucent-layer") + extension);
+        ElevationRaster::ExportLayer(path, grid, &translucent, width, height);
+        verify(path, true, false, 64);
     }
     layer.SetValidity(std::vector<std::uint8_t>(count, 1));
     for (const auto* extension : {".png", ".bmp", ".tga", ".tif"}) {

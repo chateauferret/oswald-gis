@@ -57,6 +57,17 @@ void testProjects() {
     source.SetSelectionWeights(std::vector<float>(1000, 0.75F));
     source.InstallSnapshot(source.GetSnapshot()->RefineSelectedRegion(5));
     const auto count = source.GetSnapshot()->GetVertices().size();
+    source.SaveSelectionAsExtent("Whole globe");
+    std::vector<float> alternateSelection(count, 0.25F);
+    alternateSelection[0] = 1.0F;
+    source.SetSelectionWeights(alternateSelection);
+    source.SaveSelectionAsExtent("Feathered");
+    source.SetSelectionWeights(std::vector<float>(count, 0.75F));
+    source.MoveNamedExtent(1, 0);
+    source.RenameNamedExtent(1, "Whole globe (saved)");
+    check(source.GetNamedExtents()[0].name == "Feathered" &&
+          source.GetNamedExtents()[1].name == "Whole globe (saved)",
+          "Named extent ordering or rename failed.");
     std::vector<float> base(count);
     for (std::size_t i = 0; i < count; ++i) {
         base[i] = static_cast<float>(i) - 500.5F;
@@ -115,6 +126,33 @@ void testProjects() {
     check(loaded->GetLayers().size() == 3 &&
           loaded->GetActiveLayer().GetName() == "Offset##1",
           "Layer order or active layer was not restored.");
+    check(loaded->GetNamedExtents().size() == 2 &&
+          loaded->GetNamedExtents()[0].name == "Feathered" &&
+          loaded->GetNamedExtents()[1].name == "Whole globe (saved)" &&
+          loaded->GetNamedExtentWeights(0) == alternateSelection &&
+          loaded->GetNamedExtentWeights(1) == std::vector<float>(count, 0.75F),
+          "Named extent data or ordering did not survive project save/load.");
+    SphericalGrid remapped({1000, 0.6, 456, 1, 3000.0});
+    const auto originalGeometry = remapped.GetSnapshot();
+    std::vector<float> hemisphere(originalGeometry->GetVertices().size());
+    for (std::size_t i = 0; i < hemisphere.size(); ++i) {
+        hemisphere[i] = originalGeometry->GetVertices()[i].position.x > 0.0F ? 1.0F : 0.0F;
+    }
+    remapped.SetSelectionWeights(hemisphere, true);
+    remapped.SaveSelectionAsExtent("Hemisphere");
+    const auto extentSource = remapped.GetNamedExtents()[0].sourceSnapshot;
+    SphericalGrid remappedTarget({1000, 0.6, 789, 1, 3000.0});
+    remapped.InstallSnapshot(remappedTarget.GetSnapshot());
+    const auto remappedSnapshot = remapped.GetSnapshot();
+    const auto remappedWeights = remapped.GetNamedExtentWeights(0);
+    check(remappedWeights.size() == remappedSnapshot->GetVertices().size(),
+          "Named extent weights did not follow changed mesh geometry.");
+    for (std::size_t i = 0; i < remappedWeights.size(); ++i) {
+        const auto nearest = extentSource->FindNearest(
+            glm::dvec3(remappedSnapshot->GetVertices()[i].position));
+        check(remappedWeights[i] == hemisphere[nearest],
+              "Named extent weights were not mapped from their captured geometry.");
+    }
     for (std::size_t i = 0; i < source.GetLayers().size(); ++i) {
         const auto& a = *source.GetLayers()[i];
         const auto& b = *loaded->GetLayers()[i];
@@ -150,6 +188,9 @@ void testProjects() {
     check(target.GetDocumentRevision() > targetRevision &&
               loaded->GetDocumentRevision() == oldRevision,
           "Project installation did not rebind layer revision tracking.");
+    check(target.GetNamedExtents().size() == 2 &&
+          target.GetNamedExtents()[0].name == "Feathered",
+          "Project installation did not restore its named extent roster.");
     check(target.GetSnapshot() == after && loaded->GetSnapshot() == oldSnapshot &&
           oldSnapshot->FindNearest(glm::dvec3(oldSnapshot->GetVertices()[10].position)) == 10,
           "Installing a project invalidated old readers or failed to replace the model.");
@@ -160,6 +201,11 @@ void testProjects() {
     check(!inactive->HasActiveLayer(), "Saving restored an unwanted active layer.");
     const auto validBytes = readBytes(path);
     const auto oldDate = source.GetMetadata().savedAt;
+    std::size_t extentFooterSize = sizeof(std::uint32_t);
+    for (const auto& extent : source.GetNamedExtents()) {
+        extentFooterSize += sizeof(std::uint32_t) + extent.name.size() +
+                            count * sizeof(float);
+    }
     metadata = source.GetMetadata();
     metadata.description.resize(1'048'577, 'x');
     source.SetMetadata(metadata);
@@ -187,14 +233,16 @@ void testProjects() {
     bytes[0] = 'X';
     reject(bytes);
     bytes = validBytes;
-    bytes[8] = 6;
+    bytes[8] = 7;
     reject(bytes);
     bytes = validBytes;
     bytes.push_back('X');
     reject(bytes);
     bytes = validBytes;
-    std::fill(bytes.end() - 8, bytes.end(), 0);
-    bytes[bytes.size() - 8] = 1;
+    const auto nextLayerIdPosition = bytes.size() - extentFooterSize - sizeof(std::uint64_t);
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(nextLayerIdPosition),
+              bytes.begin() + static_cast<std::ptrdiff_t>(nextLayerIdPosition + 8), 0);
+    bytes[nextLayerIdPosition] = 1;
     reject(bytes); // Next layer identity may not reuse a saved layer number.
     std::size_t cursor = 12;
     for (int i = 0; i < 3; ++i) {
@@ -250,7 +298,7 @@ void testProjects() {
                     bytes.begin() + static_cast<std::ptrdiff_t>(identityPosition + 8));
         layerCursor += 12 + count * sizeof(float) + count;
     }
-    bytes.erase(bytes.end() - 32, bytes.end());
+    bytes.erase(bytes.end() - static_cast<std::ptrdiff_t>(32 + extentFooterSize), bytes.end());
     bytes[8] = 3;
     const auto legacyV3 = temporary.path / "legacy-v3.oswald";
     {
@@ -301,6 +349,12 @@ void testProjects() {
     for (const auto& entry : std::filesystem::directory_iterator(temporary.path)) {
         check(!entry.is_directory(), "Project save leaked a temporary output directory.");
     }
+    const auto revisionBeforeDelete = target.GetDocumentRevision();
+    target.DeleteNamedExtent(0);
+    check(target.GetNamedExtents().size() == 1 &&
+              target.GetDocumentRevision() == revisionBeforeDelete + 1,
+          "Deleting a named extent did not update the roster and document revision.");
+    expectFailure([&] { target.DeleteNamedExtent(1); });
 }
 
 }

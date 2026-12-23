@@ -4,6 +4,7 @@
 
 #include "CameraController.hpp"
 #include "ApplicationConfig.hpp"
+#include "FileDialogTextures.hpp"
 #include "GlobeRenderer.hpp"
 #include "GraphicsStartup.hpp"
 #include "MemoryStatusBar.hpp"
@@ -18,7 +19,6 @@
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
 #include <imgui_internal.h>
-#include <ImFileDialog.h>
 
 #include <algorithm>
 #include <array>
@@ -33,8 +33,38 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 namespace {
+
+std::filesystem::path installationDirectory() {
+#if defined(_WIN32)
+    std::vector<wchar_t> buffer(32768);
+    const auto length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length == buffer.size()) {
+        throw std::runtime_error("Cannot determine the application executable path.");
+    }
+    return std::filesystem::canonical(std::filesystem::path(std::wstring(buffer.data(), length))).parent_path();
+#elif defined(__APPLE__)
+    std::uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::vector<char> buffer(size);
+    if (_NSGetExecutablePath(buffer.data(), &size) != 0) {
+        throw std::runtime_error("Cannot determine the application executable path.");
+    }
+    return std::filesystem::canonical(buffer.data()).parent_path();
+#elif defined(__linux__)
+    return std::filesystem::canonical("/proc/self/exe").parent_path();
+#else
+    throw std::runtime_error("Cannot determine the application executable path on this platform.");
+#endif
+}
 
 void reportGlfwError(int, const char* description) {
     std::cerr << "GLFW error: " << description << '\n';
@@ -151,36 +181,26 @@ struct ImGuiSession {
             ImGui::DestroyContext();
             throw std::runtime_error("Failed to initialize Dear ImGui OpenGL backend.");
         }
-        auto& picker = ifd::FileDialog::Instance();
-        picker.CreateTexture = [](std::uint8_t* pixels, int width, int height, char format) -> void* {
-            GLuint texture = 0;
-            glCreateTextures(GL_TEXTURE_2D, 1, &texture);
-            glTextureStorage2D(texture, 1, GL_RGBA8, width, height);
-            glTextureSubImage2D(texture, 0, 0, 0, width, height,
-                                format == 0 ? GL_BGRA : GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-            glTextureParameteri(texture, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTextureParameteri(texture, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTextureParameteri(texture, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTextureParameteri(texture, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            return reinterpret_cast<void*>(static_cast<std::uintptr_t>(texture));
-        };
-        picker.DeleteTexture = [](void* handle) {
-            const auto texture = static_cast<GLuint>(reinterpret_cast<std::uintptr_t>(handle));
-            glDeleteTextures(1, &texture);
-        };
+        textures_ = std::make_unique<FileDialogTextures>();
     }
     ~ImGuiSession() {
-        ifd::FileDialog::Instance().Close();
+        textures_.reset();
         ImGui_ImplOpenGL3_Shutdown();
         ImGui_ImplGlfw_Shutdown();
         ImGui::DestroyContext();
     }
+    void FlushFileDialogTextures() const { textures_->Flush(); }
+
+private:
+    std::unique_ptr<FileDialogTextures> textures_;
 };
 
 } // namespace
 
 int runApplication() {
     const auto config = ApplicationConfig::Load(OSWALD_CONFIG_FILE);
+    InitializeApplicationResourcesDirectory(
+        ResolveApplicationResourcesDirectory(config.applicationResourcesDirectory, installationDirectory()));
     glfwSetErrorCallback(reportGlfwError);
     if (glfwInit() != GLFW_TRUE) {
         std::cerr << "Failed to initialize GLFW.\n";
@@ -264,6 +284,7 @@ int runApplication() {
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        imgui.FlushFileDialogTextures();
         glfwSwapBuffers(window.get());
     }
     if (generationControl.IsCancelled()) {
@@ -281,16 +302,16 @@ int runApplication() {
 
     activeCamera = &camera;
 
-    const std::filesystem::path resources(OSWALD_RESOURCE_DIR);
+    const auto& resources = ApplicationResourcesDirectory();
     GlobeRenderer renderer(resources / "shaders");
     renderer.UploadGrid(*snapshot);
-    renderer.SetColorMap(ColorMap::Load(resources / "assets/colormaps/default.map"));
-    renderer.SetSelectionColorMap(ColorMap::Load(resources / "assets/colormaps/grayscale.map"));
-    renderer.SetDensityColorMap(ColorMap::Load(resources / "assets/colormaps/density.map"));
-    UIManager ui(snapshot->GetOptions(), resources / "assets/colormaps");
+    renderer.SetColorMap(ColorMap::Load(resources / "colormaps/default.map"));
+    renderer.SetSelectionColorMap(ColorMap::Load(resources / "colormaps/grayscale.map"));
+    renderer.SetDensityColorMap(ColorMap::Load(resources / "colormaps/density.map"));
+    UIManager ui(snapshot->GetOptions(), resources / "colormaps");
     activeUiManager = &ui;
     ui.SetCameraController(&camera);
-    ui.SetBrushScriptDirectory(OSWALD_BRUSH_SCRIPT_DIR);
+    ui.SetBrushScriptDirectory(resources / "brushes");
 #ifdef OSWALD_AUTOMATION_HOST
     auto automationOperations = ui.CreateOperationsService(*grid, renderer);
     automation::Host automationHost(automationOperations, config, [](std::string_view message) {
@@ -341,6 +362,7 @@ int runApplication() {
         memoryStatusBar.Render(ui.GetUndoStack(), &renderer);
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        imgui.FlushFileDialogTextures();
 
         glfwSwapBuffers(window.get());
     }

@@ -17,7 +17,7 @@ static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
 
 constexpr std::array<char, 8> magic{'O', 'S', 'W', 'A', 'L', 'D', '\r', '\n'};
-constexpr std::uint32_t version = 5;
+constexpr std::uint32_t version = 6;
 constexpr std::uint32_t maxString = 1'048'576;
 constexpr std::uint32_t maxLayers = 1024;
 constexpr auto noActiveLayer = std::numeric_limits<std::uint32_t>::max();
@@ -227,6 +227,18 @@ void ProjectFile::Save(const std::filesystem::path& path, SphericalGrid& grid) {
     writer.U64(grid.documentRevision_ + static_cast<std::uint64_t>(metadataChanged));
     writer.U64(grid.meshRevision_);
     writer.U64(grid.nextLayerId_);
+    if (grid.namedExtents_.size() > SphericalGrid::maximumNamedExtents ||
+        (!grid.namedExtents_.empty() &&
+         vertices.size() > SphericalGrid::maximumNamedExtentSamples / grid.namedExtents_.size())) {
+        throw std::length_error("Named extents exceed the project storage limit.");
+    }
+    writer.U32(static_cast<std::uint32_t>(grid.namedExtents_.size()));
+    for (std::size_t i = 0; i < grid.namedExtents_.size(); ++i) {
+        const auto& extent = grid.namedExtents_[i];
+        writer.String(extent.name);
+        const auto weights = grid.GetNamedExtentWeights(i);
+        for (const float weight : weights) writer.Float(weight);
+    }
     writer.Close();
     file.Commit();
     grid.SetMetadata(std::move(savedMetadata));
@@ -244,6 +256,7 @@ std::unique_ptr<SphericalGrid> ProjectFile::Load(const std::filesystem::path& pa
     std::uint64_t documentRevision = 0;
     std::uint64_t meshRevision = 0;
     std::uint64_t nextLayerId = 1;
+    std::vector<SphericalGrid::NamedExtent> namedExtents;
     ProjectMetadata metadata{reader.String(), reader.String(), reader.String()};
     GridOptions options;
     options.pointCount = reader.U32();
@@ -360,6 +373,36 @@ std::unique_ptr<SphericalGrid> ProjectFile::Load(const std::filesystem::path& pa
             throw std::runtime_error("Project document or layer identity is invalid.");
         }
     }
+    if (fileVersion >= 6) {
+        const auto extentCount = reader.U32();
+        if (extentCount > SphericalGrid::maximumNamedExtents ||
+            (extentCount != 0 &&
+             count > SphericalGrid::maximumNamedExtentSamples / extentCount)) {
+            throw std::runtime_error("Project named extent count exceeds its storage limit.");
+        }
+        reader.Require(std::uint64_t(extentCount) *
+                       (4 + std::uint64_t(count) * sizeof(float)));
+        std::set<std::string> extentNames;
+        namedExtents.reserve(extentCount);
+        for (std::size_t i = 0; i < extentCount; ++i) {
+            auto name = reader.String();
+            if (name.empty() || name.size() > SphericalGrid::maximumNamedExtentNameBytes ||
+                name.find('\0') != std::string::npos ||
+                std::any_of(name.begin(), name.end(), [](unsigned char ch) {
+                    return ch < 0x20 || ch == 0x7f;
+                }) || !extentNames.insert(name).second) {
+                throw std::runtime_error("Project contains an invalid or duplicate named extent.");
+            }
+            std::vector<float> weights(count);
+            for (float& weight : weights) {
+                weight = reader.Float();
+                if (!std::isfinite(weight) || weight < 0.0F || weight > 1.0F) {
+                    throw std::runtime_error("Project contains an invalid named extent weight.");
+                }
+            }
+            namedExtents.push_back({std::move(name), snapshot, std::move(weights)});
+        }
+    }
     reader.Finish();
     if (active != noActiveLayer) {
         if (!layers[active]->IsVisible()) {
@@ -385,6 +428,7 @@ std::unique_ptr<SphericalGrid> ProjectFile::Load(const std::filesystem::path& pa
     }
     grid->snapshot_.store(std::move(snapshot));
     grid->layers_ = std::move(layers);
+    grid->namedExtents_ = std::move(namedExtents);
     grid->BindLayerRevisions();
     grid->activeLayer_ = active == noActiveLayer ? nullptr : grid->layers_[active].get();
     grid->metadata_ = std::move(metadata);
@@ -398,6 +442,7 @@ void ProjectFile::Install(SphericalGrid& target, SphericalGrid& loaded) {
     auto previous = target.snapshot_.exchange(loaded.snapshot_.load());
     loaded.snapshot_.store(std::move(previous));
     target.layers_.swap(loaded.layers_);
+    target.namedExtents_.swap(loaded.namedExtents_);
     std::swap(target.activeLayer_, loaded.activeLayer_);
     std::swap(target.metadata_, loaded.metadata_);
     std::swap(target.documentId_, loaded.documentId_);

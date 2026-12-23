@@ -77,6 +77,39 @@ int main() {
               config.automationHistoryLimitBytes == 29 * mib,
               "Configured limits were not converted to bytes.");
         check(readText(fixture.Path()) == custom, "Existing configuration was modified.");
+        check(config.applicationResourcesDirectory.empty(), "Absent resources path must use the default.");
+        const auto install = fixture.Path().parent_path();
+        const auto fallback = install / "resources/assets";
+        check(ResolveApplicationResourcesDirectory({}, install) == fallback,
+              "Missing resources key did not select the installation fallback.");
+        check(ResolveApplicationResourcesDirectory("missing-oswald-resource-directory", install) == fallback,
+              "Missing configured directory did not select the installation fallback.");
+        check(std::filesystem::equivalent(ResolveApplicationResourcesDirectory(".", install), install),
+              "Relative resource directory was not resolved against the installation.");
+        check(ResolveApplicationResourcesDirectory(install, "/unused") == install,
+              "Existing absolute resource directory was not selected.");
+        try {
+            (void)ResolveApplicationResourcesDirectory(fixture.Path(), install);
+            throw std::runtime_error("A file was accepted as the resources directory.");
+        } catch (const std::runtime_error& error) {
+            check(std::string(error.what()).find("not a directory") != std::string::npos,
+                  "Invalid resources path did not produce an explicit error.");
+        }
+        fixture.Write(custom + "application_resources_directory = 'custom/resources'\n");
+        check(ApplicationConfig::Load(fixture.Path()).applicationResourcesDirectory == "custom/resources",
+              "Configured resource directory was not read.");
+        for (const auto* invalid : {"''", "42", "true"}) {
+            fixture.Write(custom + "application_resources_directory = " + invalid + "\n");
+            expectFailure(fixture.Path(), "application_resources_directory");
+        }
+        InitializeApplicationResourcesDirectory(fallback);
+        check(ApplicationResourcesDirectory() == fallback, "Global resources directory was not initialized.");
+        try {
+            InitializeApplicationResourcesDirectory(install);
+            throw std::runtime_error("Global resources directory was changed.");
+        } catch (const std::logic_error&) {
+        }
+        check(ApplicationResourcesDirectory() == fallback, "Global resources directory was not constant.");
         expectFailure(fixture.Path() / "missing-parent" / "oswald.toml",
                       "Cannot create default configuration");
         const auto shipped = ApplicationConfig::Load(OSWALD_CONFIG_FILE);

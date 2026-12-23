@@ -235,7 +235,12 @@ absent, the application creates it with the defaults below using exclusive
 creation; existing files are never overwritten or updated. Creation or write
 failures cause an explicit startup error. Its positive integer limits are in MiB;
 the checked-in initial values are 1024 MiB for preparation and 2048 MiB for
-automation-created history. Malformed TOML, missing keys, unknown, or invalid settings
+automation-created history. The optional `application_resources_directory` string
+selects the application resources directory at startup. Relative paths are resolved
+against the executable's directory; if the key is absent or the path does not exist,
+the application uses `resources/assets/` under that directory. The directory contains
+the `shaders`, `colormaps`, `brushes`, `python`, and `licenses` subdirectories.
+An existing path that is not a directory is an error. Malformed TOML, missing required keys, unknown, or invalid settings
 cause an explicit startup error. The Linux host initializes its preparation
 budget and history limit from this configuration. Preparation charges editor
 capture/commit estimates, input/output backing files, received vectors, and

@@ -1,4 +1,5 @@
 #include "AutomationHost.hpp"
+#include "ApplicationConfig.hpp"
 #include "AutomationManagedRunner.hpp"
 #include "CameraController.hpp"
 #include "GlobeRenderer.hpp"
@@ -1207,6 +1208,7 @@ void testMacroHistoryPreservesEarlierSuccess() {
 } // namespace
 
 int main() {
+    InitializeApplicationResourcesDirectory(std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets");
     if (glfwInit() != GLFW_TRUE) return 1;
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);

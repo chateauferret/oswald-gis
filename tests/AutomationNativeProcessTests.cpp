@@ -1,8 +1,11 @@
 #include "AutomationNativeProcess.hpp"
+#include "ApplicationConfig.hpp"
 #include "BrushScriptFile.hpp"
 #include "OperationsService.hpp"
 
 #include <iostream>
+#include <chrono>
+#include <fstream>
 #include <future>
 #include <stdexcept>
 #include <thread>
@@ -11,6 +14,43 @@ namespace {
 
 using namespace automation;
 constexpr std::size_t mib = 1024 * 1024;
+
+class ResourceFixture {
+public:
+    ResourceFixture()
+        : directory_(std::filesystem::temp_directory_path() /
+                     ("oswald-native-resources-" + std::to_string(
+                         std::chrono::steady_clock::now().time_since_epoch().count()))) {
+        std::filesystem::create_directories(directory_ / "brushes");
+        std::ofstream script(directory_ / "brushes/elevation.toml");
+        script << "name = 'Custom Elevation'\n"
+                  "application = 'elevation'\n"
+                  "output = 'elevation'\n"
+                  "script = 'Elevation + 3'\n"
+                  "[[parameter]]\n"
+                  "name = 'Operation'\n"
+                  "type = 'choice'\n"
+                  "choices = ['Replace', 'Minimum', 'Maximum']\n"
+                  "default = 'Replace'\n"
+                  "[[parameter]]\n"
+                  "name = 'Elevation'\n"
+                  "type = 'float'\n"
+                  "control = 'slider'\n"
+                  "min = -32767\n"
+                  "max = 32767\n"
+                  "default = 0\n";
+        if (!script) throw std::runtime_error("Could not write custom brush.");
+    }
+    ~ResourceFixture() {
+        std::error_code error;
+        std::filesystem::remove(directory_ / "brushes/elevation.toml", error);
+        std::filesystem::remove(directory_ / "brushes", error);
+        std::filesystem::remove(directory_, error);
+    }
+    const std::filesystem::path& Directory() const { return directory_; }
+private:
+    std::filesystem::path directory_;
+};
 
 void check(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
@@ -67,7 +107,7 @@ void testOperations() {
         check(budget.Reserved() == 0, "Native filter leaked its reservation.");
     }
     const auto definition = BrushScriptFile::Load(
-        std::filesystem::path(OSWALD_BRUSH_SCRIPT_DIR) / "elevation.toml");
+        ApplicationResourcesDirectory() / "brushes/elevation.toml");
     for (std::uint32_t mode = 0; mode < 3; ++mode) {
         ScriptedBrushTool brush;
         brush.SetScript(definition.script, definition.parameters);
@@ -148,7 +188,7 @@ void testGrowth() {
             check(current >= 0 && current <= 1, "Progress fraction was outside [0,1].");
         }
         check(retries + 1 == result.attempts, "Missing allocation-retry progress events.");
-        check(result.values.size() == snapshot.GetVertices().size() && result.values[0] == 123,
+        check(result.values.size() == snapshot.GetVertices().size() && result.values[0] == 126,
               "Grown preparation did not return the expected result.");
         MemoryBudget limited(32 * mib);
         expectFailure([&] {
@@ -177,6 +217,8 @@ void testGrowth() {
 
 int main() {
     try {
+        const ResourceFixture resources;
+        InitializeApplicationResourcesDirectory(resources.Directory());
         testOperations();
         testGrowth();
         std::cout << "Native preparation process tests passed.\n";

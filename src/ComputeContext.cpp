@@ -1065,8 +1065,9 @@ RasterExportSamples ComputeContext::SampleExport(
     const auto packStops = [](const ColorMap* map) {
         std::vector<std::array<float, 4>> result;
         if (map != nullptr) {
-            result.reserve(map->GetStops().size());
-            for (const auto& stop : map->GetStops()) {
+            const auto stops = map->PackRgbaStops();
+            result.reserve(stops.size());
+            for (const auto& stop : stops) {
                 result.push_back({stop.x, stop.y, stop.z, stop.w});
             }
         }
@@ -1143,9 +1144,9 @@ RasterExportSamples ComputeContext::SampleExport(
     glProgramUniform1i(program, glGetUniformLocation(program, "uUseSelectionColor"),
                        selectionColorMap != nullptr ? 1 : 0);
     glProgramUniform1i(program, glGetUniformLocation(program, "uColorStopCount"),
-                       static_cast<GLint>(colors.size()));
+                       static_cast<GLint>(colors.size() / 2));
     glProgramUniform1i(program, glGetUniformLocation(program, "uSelectionColorStopCount"),
-                       static_cast<GLint>(selectionColors.size()));
+                       static_cast<GLint>(selectionColors.size() / 2));
     ClearErrors();
     try {
         Dispatch1D(program, pixelCount);

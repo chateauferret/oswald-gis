@@ -1,4 +1,5 @@
 #include "UIManager.hpp"
+#include "ApplicationConfig.hpp"
 #include "PlanetDialog.hpp"
 #include "LatencyProfile.hpp"
 #include "ProjectFile.hpp"
@@ -86,7 +87,6 @@ const TextEditor::Palette& pythonEditorPalette(int colorScheme) {
     default: return TextEditor::GetDarkPalette();
     }
 }
-
 std::string pythonFontName(const ImFont* font) {
     if (!font) return "Default";
     std::string name = font->GetDebugName();
@@ -840,7 +840,7 @@ void UIManager::NavigateRasterDirectory(const std::filesystem::path& directory) 
         selectedRasterIsDirectory_ = false;
         errorMessage_.clear();
     } catch (const std::exception& error) {
-        errorMessage_ = error.what();
+        extentError_ = error.what();
     }
 }
 
@@ -2498,6 +2498,145 @@ void UIManager::RenderValueSelectionDialog(SphericalGrid& grid,
     }
 }
 
+void UIManager::RenderNamedExtents(SphericalGrid& grid, GlobeRenderer& renderer) {
+    if (saveExtentOpen_) {
+        ImGui::OpenPopup("Save Selection as Extent");
+        saveExtentOpen_ = false;
+    }
+    if (ImGui::BeginPopupModal("Save Selection as Extent", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("Name this selection extent:");
+        ImGui::SetNextItemWidth(300.0F);
+        ImGui::InputText("##ExtentName", &saveExtentName_);
+        if (!extentError_.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0F, 0.35F, 0.3F, 1.0F));
+            ImGui::TextWrapped("%s", extentError_.c_str());
+            ImGui::PopStyleColor();
+        }
+        if (ImGui::Button("Save")) {
+            try {
+                grid.SaveSelectionAsExtent(saveExtentName_);
+                selectedExtentIndex_ = grid.GetNamedExtents().size() - 1;
+                saveExtentName_.clear();
+                extentError_.clear();
+                ImGui::CloseCurrentPopup();
+            } catch (const std::exception& error) {
+                errorMessage_ = error.what();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            saveExtentName_.clear();
+            extentError_.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    if (manageExtentsOpen_) {
+        ImGui::SetNextWindowSize(ImVec2(520.0F, 360.0F), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Manage Extents", &manageExtentsOpen_)) {
+            const auto& extents = grid.GetNamedExtents();
+            if (selectedExtentIndex_ >= extents.size()) selectedExtentIndex_ = extents.empty() ? 0 : extents.size() - 1;
+            ImGui::TextUnformatted("Drag extents to reorder them.");
+            ImGui::BeginChild("ExtentList", ImVec2(240.0F, 250.0F), true);
+            for (std::size_t i = 0; i < extents.size(); ++i) {
+                ImGui::PushID(static_cast<int>(i));
+                const bool selected = selectedExtentIndex_ == i;
+                if (ImGui::Selectable(extents[i].name.c_str(), selected)) {
+                    selectedExtentIndex_ = i;
+                    extentNameBuffer_ = extents[i].name;
+                }
+                if (ImGui::BeginDragDropSource()) {
+                    ImGui::SetDragDropPayload("OSWALD_NAMED_EXTENT", &i, sizeof(i));
+                    ImGui::TextUnformatted(extents[i].name.c_str());
+                    ImGui::EndDragDropSource();
+                }
+                if (ImGui::BeginDragDropTarget()) {
+                    if (const auto* payload = ImGui::AcceptDragDropPayload("OSWALD_NAMED_EXTENT")) {
+                        if (payload->DataSize == sizeof(std::size_t)) {
+                            const auto from = *static_cast<const std::size_t*>(payload->Data);
+                            try {
+                                grid.MoveNamedExtent(from, i);
+                                if (selectedExtentIndex_ == from) selectedExtentIndex_ = i;
+                                else if (from < selectedExtentIndex_ && i >= selectedExtentIndex_) --selectedExtentIndex_;
+                                else if (from > selectedExtentIndex_ && i <= selectedExtentIndex_) ++selectedExtentIndex_;
+                            } catch (const std::exception& error) {
+                                errorMessage_ = error.what();
+                            }
+                        }
+                    }
+                    ImGui::EndDragDropTarget();
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndChild();
+            ImGui::SameLine();
+            ImGui::BeginGroup();
+            if (!extents.empty()) {
+                if (extentNameBuffer_.empty()) extentNameBuffer_ = extents[selectedExtentIndex_].name;
+                ImGui::TextUnformatted("Rename selected extent");
+                ImGui::SetNextItemWidth(220.0F);
+                ImGui::InputText("##RenameExtent", &extentNameBuffer_);
+                if (ImGui::Button("Rename")) {
+                    try {
+                        grid.RenameNamedExtent(selectedExtentIndex_, extentNameBuffer_);
+                        extentNameBuffer_ = grid.GetNamedExtents()[selectedExtentIndex_].name;
+                        extentError_.clear();
+                    } catch (const std::exception& error) {
+                        extentError_ = error.what();
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Delete...")) {
+                    deleteExtentIndex_ = selectedExtentIndex_;
+                    deleteExtentOpen_ = true;
+                }
+            } else {
+                ImGui::TextUnformatted("No named extents.");
+                extentNameBuffer_.clear();
+            }
+            if (!extentError_.empty()) {
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 220.0F);
+                ImGui::TextColored(ImVec4(1.0F, 0.35F, 0.3F, 1.0F), "%s", extentError_.c_str());
+                ImGui::PopTextWrapPos();
+            }
+            ImGui::EndGroup();
+        }
+        ImGui::End();
+    }
+
+    if (deleteExtentOpen_) {
+        ImGui::OpenPopup("Delete Extent");
+        deleteExtentOpen_ = false;
+    }
+    if (ImGui::BeginPopupModal("Delete Extent", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("Delete this named extent?");
+        if (ImGui::Button("Delete") && deleteExtentIndex_) {
+            try {
+                grid.DeleteNamedExtent(*deleteExtentIndex_);
+                if (selectedExtentIndex_ >= grid.GetNamedExtents().size() &&
+                    !grid.GetNamedExtents().empty()) selectedExtentIndex_ = grid.GetNamedExtents().size() - 1;
+                extentNameBuffer_.clear();
+                extentError_.clear();
+                deleteExtentIndex_.reset();
+                deleteExtentOpen_ = false;
+                ImGui::CloseCurrentPopup();
+            } catch (const std::exception& error) {
+                extentError_ = error.what();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            deleteExtentIndex_.reset();
+            deleteExtentOpen_ = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    (void)renderer;
+}
+
 void UIManager::StartGpuOperation(SphericalGrid& grid, std::string name,
                                   std::function<GpuCompletion(ComputeContext&)> prepare,
                                   GpuErrorTarget errorTarget, bool writesFile) {
@@ -2583,7 +2722,7 @@ void UIManager::StartGpuSelection(SphericalGrid& grid, SelectionComputeOperation
         const auto mask = grid.GetElevationLayer().GetValidity();
         validity.assign(mask.begin(), mask.end());
     }
-    const auto shaders = colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
+    const auto shaders = ApplicationResourcesDirectory() / "shaders/compute";
     const bool isPolygon = !polygon.empty();
     StartGpuOperation(grid, isPolygon ? "Polygon selection" : "Selection",
         [this, snapshot, polygon = std::move(polygon), validity = std::move(validity), operation, shaders,
@@ -2642,7 +2781,7 @@ void UIManager::StartFilter(const Filter& filter, SphericalGrid& grid, bool prev
     const bool createsData = dynamic_cast<const FillFilter*>(&filter) != nullptr ||
                              (noise != nullptr && noise->GetAmplitudeFeet() > 0.0F);
     const bool gpu = computeBackendPreference_ == ComputeBackendPreference::Gpu;
-    const auto shaderDirectory = colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
+    const auto shaderDirectory = ApplicationResourcesDirectory() / "shaders/compute";
     filterName_ = filter.GetName();
     filterDocument_ = grid.GetDocumentId();
     filterTarget_ = grid.GetActiveLayer().GetIdentity()->value;
@@ -3317,44 +3456,57 @@ void UIManager::OpenColorMapEditor(const std::string& name) {
 }
 
 void UIManager::LoadColorMapEditor(const std::string& name) {
+    if (colorMapDirectory_.empty()) {
+        throw std::runtime_error("No colour map directory configured.");
+    }
+    const auto map = ColorMap::Load(colorMapDirectory_ / name);
+    const auto stops = map.GetStops();
+    if (stops.size() > MarkerMax) {
+        throw std::runtime_error("Colour map has " + std::to_string(stops.size()) +
+                                 " stops; the editor supports at most " +
+                                 std::to_string(MarkerMax) + ".");
+    }
+    if (map.GetAlphaStops().size() > MarkerMax) {
+        throw std::runtime_error("Colour map has " + std::to_string(map.GetAlphaStops().size()) +
+                                 " alpha stops; the editor supports at most " +
+                                 std::to_string(MarkerMax) + ".");
+    }
+    ImGradientHDRState state{};
+    for (const auto& stop : stops) {
+        const float position = (stop.x + 32767.0F) / 65534.0F;
+        if (state.ColorCount > 0 && position <= state.Colors[state.ColorCount - 1].Position) {
+            throw std::runtime_error("Colour map stops are too close together for the editor.");
+        }
+        if (!state.AddColorMarker(position, {stop.y, stop.z, stop.w}, 1.0F)) {
+            throw std::runtime_error("Could not load colour map stops into the editor.");
+        }
+    }
+    for (const auto& stop : map.GetAlphaStops()) {
+        const float position = (stop.x + 32767.0F) / 65534.0F;
+        if (state.AlphaCount > 0 && position <= state.Alphas[state.AlphaCount - 1].Position) {
+            throw std::runtime_error("Colour map alpha stops are too close together for the editor.");
+        }
+        if (!state.AddAlphaMarker(position, stop.y)) {
+            throw std::runtime_error("Could not load colour map alpha stops into the editor.");
+        }
+    }
     colorMapEditorStatus_.clear();
     colorMapEditorName_ = name;
     colorMapEditorOriginalName_ = name;
     colorMapEditorNameBuffer_ = {};
     std::copy_n(name.c_str(), std::min(name.size(), colorMapEditorNameBuffer_.size() - 1),
                 colorMapEditorNameBuffer_.begin());
-    colorMapGradientState_.ColorCount = 0;
-    colorMapGradientState_.AlphaCount = 0;
+    colorMapGradientState_ = std::move(state);
     colorMapGradientTemporary_ = ImGradientHDRTemporaryState{};
     colorMapEditorDirty_ = false;
-
-    if (colorMapDirectory_.empty()) {
-        throw std::runtime_error("No colour map directory configured.");
-    }
-    const auto map = ColorMap::Load(colorMapDirectory_ / name);
-    const auto stops = map.GetStops();
-
-    std::vector<std::size_t> indices;
-    indices.reserve(std::min<std::size_t>(stops.size(), MarkerMax));
-    if (stops.size() <= MarkerMax) {
-        for (std::size_t i = 0; i < stops.size(); ++i) indices.push_back(i);
-    } else {
-        for (int i = 0; i < MarkerMax; ++i) {
-            indices.push_back(static_cast<std::size_t>(i) * (stops.size() - 1) /
-                              static_cast<std::size_t>(MarkerMax - 1));
-        }
-    }
-    for (const auto index : indices) {
-        const auto& stop = stops[index];
-        const float position = (stop.x + 32767.0F) / 65534.0F;
-        colorMapGradientState_.AddColorMarker(position,
-            {stop.y, stop.z, stop.w}, 1.0F);
-        colorMapGradientState_.AddAlphaMarker(position, 1.0F);
-    }
 }
 
-void UIManager::RefreshColorMapEditorPreview(SphericalGrid& grid, GlobeRenderer& renderer) {
-    if (colorMapEditorName_.empty()) return;
+bool UIManager::RefreshColorMapEditorPreview(SphericalGrid& grid, GlobeRenderer& renderer) {
+    if (colorMapEditorName_.empty()) {
+        legendError_ = "No colour map is selected.";
+        legendErrorOpen_ = true;
+        return false;
+    }
 
     std::vector<glm::vec4> stops;
     stops.reserve(colorMapGradientState_.ColorCount + 2);
@@ -3381,7 +3533,13 @@ void UIManager::RefreshColorMapEditorPreview(SphericalGrid& grid, GlobeRenderer&
     }
 
     try {
-        auto map = ColorMap::Create(std::move(stops));
+        std::vector<glm::vec2> alphaStops;
+        alphaStops.reserve(colorMapGradientState_.AlphaCount);
+        for (int i = 0; i < colorMapGradientState_.AlphaCount; ++i) {
+            const auto& marker = colorMapGradientState_.Alphas[i];
+            alphaStops.emplace_back(-32767.0F + marker.Position * 65534.0F, marker.Alpha);
+        }
+        auto map = ColorMap::Create(std::move(stops), std::move(alphaStops));
         colorMapCache_.insert_or_assign(colorMapEditorName_, std::move(map));
         const auto& cached = GetColorMap(colorMapEditorName_);
         for (const auto& layer : grid.GetLayers()) {
@@ -3404,9 +3562,11 @@ void UIManager::RefreshColorMapEditorPreview(SphericalGrid& grid, GlobeRenderer&
             }
         }
         SyncLayerStack(grid, renderer);
+        return true;
     } catch (const std::exception& error) {
         legendError_ = error.what();
         legendErrorOpen_ = true;
+        return false;
     }
 }
 
@@ -3446,7 +3606,10 @@ bool UIManager::CancelColorMapEditor(SphericalGrid& grid, GlobeRenderer& rendere
 
 bool UIManager::SaveColorMapEditor(SphericalGrid& grid, GlobeRenderer& renderer) {
     try {
-        RefreshColorMapEditorPreview(grid, renderer);
+        if (!RefreshColorMapEditorPreview(grid, renderer)) {
+            colorMapEditorStatus_ = "Save failed";
+            return false;
+        }
         std::string name(colorMapEditorNameBuffer_.data());
         if (name.empty()) throw std::runtime_error("Colour map file name cannot be empty.");
         if (name.find('/') != std::string::npos || name.find("\\") != std::string::npos)
@@ -3534,6 +3697,9 @@ void UIManager::RenderColorMapEditor(SphericalGrid& grid, GlobeRenderer& rendere
             if (!colorMapEditorStatus_.empty()) {
                 ImGui::TextDisabled("%s", colorMapEditorStatus_.c_str());
             }
+            ImGui::TextDisabled("Stops: colour %d/%d, alpha %d/%d",
+                                colorMapGradientState_.ColorCount, MarkerMax,
+                                colorMapGradientState_.AlphaCount, MarkerMax);
 
             const ImVec2 gradientOrigin = ImGui::GetCursorScreenPos();
             const float gradientWidth = std::max(1.0F,
@@ -3553,6 +3719,9 @@ void UIManager::RenderColorMapEditor(SphericalGrid& grid, GlobeRenderer& rendere
                             colorMapEditorDirty_ = true;
                             colorMapEditorStatus_ = "Unsaved changes";
                             RefreshColorMapEditorPreview(grid, renderer);
+                        } else {
+                            colorMapEditorStatus_ = "Maximum alpha stops reached (" +
+                                                    std::to_string(MarkerMax) + ").";
                         }
                     } else if (mouse.y >= gradientOrigin.y + topHalfHeight &&
                                mouse.y <= gradientOrigin.y + 50.0F) {
@@ -3565,6 +3734,9 @@ void UIManager::RenderColorMapEditor(SphericalGrid& grid, GlobeRenderer& rendere
                             colorMapEditorDirty_ = true;
                             colorMapEditorStatus_ = "Unsaved changes";
                             RefreshColorMapEditorPreview(grid, renderer);
+                        } else {
+                            colorMapEditorStatus_ = "Maximum colour stops reached (" +
+                                                    std::to_string(MarkerMax) + ").";
                         }
                     }
                 }
@@ -3615,6 +3787,7 @@ void UIManager::RenderColorMapEditor(SphericalGrid& grid, GlobeRenderer& rendere
                 if (marker && ImGui::SliderFloat("Alpha", &marker->Alpha, 0.0F, 1.0F)) {
                     colorMapEditorDirty_ = true;
                     colorMapEditorStatus_ = "Unsaved changes";
+                    RefreshColorMapEditorPreview(grid, renderer);
                 }
             }
 
@@ -3657,56 +3830,7 @@ void UIManager::RenderColorMapEditor(SphericalGrid& grid, GlobeRenderer& rendere
             }
             ImGui::SameLine();
             if (ImGui::Button("Save")) {
-                try {
-                    RefreshColorMapEditorPreview(grid, renderer);
-                    std::string name(colorMapEditorNameBuffer_.data());
-                    if (name.empty()) throw std::runtime_error("Colour map file name cannot be empty.");
-                    if (name.find('/') != std::string::npos || name.find("\\") != std::string::npos) {
-                        throw std::runtime_error("Colour map file name cannot contain a path.");
-                    }
-                    if (!name.ends_with(".map")) name += ".map";
-                    const auto path = colorMapDirectory_ / name;
-                    auto found = colorMapCache_.find(colorMapEditorName_);
-                    if (found == colorMapCache_.end()) {
-                        found = colorMapCache_.emplace(colorMapEditorName_,
-                            ColorMap::Load(colorMapDirectory_ / colorMapEditorName_)).first;
-                    }
-                    found->second.Save(path);
-                    colorMapCache_.insert_or_assign(name, ColorMap::Load(path));
-                    if (densityColorMapConfigured_ && densityColorMapName_ == name) {
-                        renderer.SetDensityColorMap(GetColorMap(name));
-                    }
-                    if (name != colorMapEditorName_) {
-                        colorMapEditorName_ = name;
-                        std::copy_n(name.c_str(), std::min(name.size(), colorMapEditorNameBuffer_.size() - 1),
-                                    colorMapEditorNameBuffer_.begin());
-                        colorMapEditorNameBuffer_[std::min(name.size(), colorMapEditorNameBuffer_.size() - 1)] = '\0';
-                    }
-                    for (const auto& layer : grid.GetLayers()) {
-                        if (std::string(layer->GetColorMap()) == name) {
-                            renderer.RefreshColorMap(GetColorMap(name), false);
-                        }
-                        if (std::string(layer->GetSelectionColorMap()) == name) {
-                            renderer.RefreshColorMap(GetColorMap(name), true);
-                        }
-                    }
-                    if (grid.HasActiveLayer()) {
-                        if (std::string(grid.GetActiveLayer().GetColorMap()) == name) {
-                            renderer.SetColorMap(GetColorMap(name));
-                        }
-                        if (std::string(grid.GetActiveLayer().GetSelectionColorMap()) == name) {
-                            renderer.SetSelectionColorMap(GetColorMap(name));
-                        }
-                    }
-                    SyncLayerStack(grid, renderer);
-                    colorMapEditorDirty_ = false;
-                    colorMapEditorOriginalName_ = name;
-                    colorMapEditorStatus_ = "Saved " + name + ".";
-                } catch (const std::exception& error) {
-                    colorMapEditorStatus_ = "Save failed";
-                    legendError_ = error.what();
-                    legendErrorOpen_ = true;
-                }
+                SaveColorMapEditor(grid, renderer);
             }
             ImGui::SameLine();
             if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
@@ -3794,24 +3918,24 @@ void UIManager::RenderLayerDisplayControls(ElevationLayer& layer, SphericalGrid&
     if (ImGui::BeginComboPreview()) {
         if (!colorMapDirectory_.empty()) {
             try {
-                const auto stops = GetColorMap(std::string(layer.GetColorMap())).GetStops();
+                const auto stops = GetColorMap(std::string(layer.GetColorMap())).PackRgbaStops();
                 const ImVec2 min = ImGui::GetCursorScreenPos();
                 const ImRect preview = ImGui::GetCurrentContext()->ComboPreviewData.PreviewRect;
                 const ImVec2 max(preview.Max.x - ImGui::GetStyle().FramePadding.x,
                                  preview.Max.y - ImGui::GetStyle().FramePadding.y);
                 const float gradientWidth = std::max(0.0F, max.x - min.x);
-                const auto color = [](const glm::vec4& stop) {
-                    return ImGui::GetColorU32(ImVec4(stop.y, stop.z, stop.w, 1.0F));
+                const auto color = [&](std::size_t index) {
+                    const auto& stop = stops[index * 2];
+                    return ImGui::GetColorU32(ImVec4(stop.y, stop.z, stop.w, stops[index * 2 + 1].x));
                 };
-                for (std::size_t i = 1; i < stops.size(); ++i) {
-                    const float left = min.x + gradientWidth * (stops[i - 1].x + 32767.0F) /
+                for (std::size_t i = 1; i < stops.size() / 2; ++i) {
+                    const float left = min.x + gradientWidth * (stops[(i - 1) * 2].x + 32767.0F) /
                                                    65534.0F;
-                    const float right = min.x + gradientWidth * (stops[i].x + 32767.0F) /
+                    const float right = min.x + gradientWidth * (stops[i * 2].x + 32767.0F) /
                                                     65534.0F;
                     ImGui::GetWindowDrawList()->AddRectFilledMultiColor(
                         ImVec2(left, min.y), ImVec2(right, max.y),
-                        color(stops[i - 1]), color(stops[i]), color(stops[i]),
-                        color(stops[i - 1]));
+                        color(i - 1), color(i), color(i), color(i - 1));
                 }
             } catch (const std::exception& error) {
                 layerError_ = error.what();
@@ -5212,7 +5336,7 @@ void UIManager::StartGpuRasterImport(SphericalGrid& grid, const std::filesystem:
     auto snapshot = grid.GetSnapshot();
     const auto mask = grid.GetElevationLayer().GetValidity();
     std::vector<std::uint8_t> beforeValidity(mask.begin(), mask.end());
-    const auto shaders = colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
+    const auto shaders = ApplicationResourcesDirectory() / "shaders/compute";
     StartGpuOperation(grid, "Raster import",
         [this, snapshot, beforeValidity = std::move(beforeValidity), previousRaster = raster_,
          previousPath = loadedRasterPath_, path, shaders](ComputeContext& compute) -> GpuCompletion {
@@ -5248,7 +5372,7 @@ void UIManager::StartGpuExport(SphericalGrid& grid, const std::filesystem::path&
     if (image && exportSelectionHighlight_) {
         selectionMap = GetColorMap(std::string(grid.GetActiveLayer().GetSelectionColorMap()));
     }
-    const auto shaders = colorMapDirectory_.parent_path().parent_path() / "shaders/compute";
+    const auto shaders = ApplicationResourcesDirectory() / "shaders/compute";
     StartGpuOperation(grid, "Raster export",
         [input = std::move(input), path, shaders, colorMap = std::move(colorMap),
          selectionMap = std::move(selectionMap), layerOnly, width = exportWidth_,
@@ -5970,7 +6094,7 @@ void UIManager::SavePythonEnvironment() {
 void UIManager::StartEnvironmentAction(const std::string& action) {
     try {
         if (macroActive_) throw std::runtime_error("A Python process is already running.");
-        const auto helper = std::filesystem::path(OSWALD_RESOURCE_DIR) / "python/managed_setup.py";
+        const auto helper = ApplicationResourcesDirectory() / "python/managed_setup.py";
         std::filesystem::path interpreter;
         std::string argument;
         if (action == "discover") {
@@ -6332,7 +6456,7 @@ void UIManager::StartMacroSetup(bool install) {
     try {
         const auto interpreter = std::filesystem::absolute(macroInterpreterPath_);
         const auto script = std::filesystem::absolute(macroScriptPath_);
-        const auto package = std::filesystem::path(OSWALD_RESOURCE_DIR) / "python";
+        const auto package = ApplicationResourcesDirectory() / "python";
         const auto helper = package / "managed_setup.py";
         if (!std::filesystem::is_regular_file(interpreter)) {
             throw std::invalid_argument("Select an explicit Python interpreter executable.");
@@ -6776,6 +6900,7 @@ bool UIManager::TryBeginAutomationEdit() {
         projectDialogOpen_ || planetDialog_.IsOpen() || projectErrorOpen_ || rasterOpen_ ||
         settingsOpen_ || layerDialogOpen_ || deleteLayerDialogOpen_ || layerPropertiesOpen_ ||
         valueSelectionOpen_ || fillFilterOpen_ || valueMappingOpen_ || inciseFlowOpen_ || precipitonOpen_ ||
+        saveExtentOpen_ || manageExtentsOpen_ || deleteExtentOpen_ ||
         thermalWeatheringOpen_ || glacialErosionOpen_ || cratonicGroovingOpen_ ||
         cratonicScourOpen_ || absoluteMagnitudeNoiseOpen_ || optimiseGridOpen_ ||
         legendErrorOpen_ || meshErrorOpen_ || fillBasinsErrorOpen_ || gridProgressOpen_) {
@@ -7078,6 +7203,39 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                         grid, renderer, std::move(before), snapshot->HasSelection(),
                         std::move(after), true));
                 }
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Save selection as extent", nullptr, false,
+                                grid.GetSnapshot()->HasSelection())) {
+                saveExtentName_.clear();
+                extentError_.clear();
+                saveExtentOpen_ = true;
+            }
+            const auto& extents = grid.GetNamedExtents();
+            if (ImGui::BeginMenu("Select extent", !extents.empty())) {
+                for (std::size_t i = 0; i < extents.size(); ++i) {
+                    if (ImGui::MenuItem(extents[i].name.c_str())) {
+                        try {
+                            const auto snapshot = grid.GetSnapshot();
+                            auto before = selectionWeightsOf(*snapshot);
+                            auto after = grid.GetNamedExtentWeights(i);
+                            if (!snapshot->HasSelection() || before != after) {
+                                SetSelectionMode(SelectionMode::None);
+                                undoStack_.Execute(std::make_unique<SelectionCommand>(
+                                    grid, renderer, std::move(before), snapshot->HasSelection(),
+                                    std::move(after), true));
+                            }
+                            valueSelectionError_.clear();
+                        } catch (const std::exception& error) {
+                            extentError_ = error.what();
+                        }
+                    }
+                }
+                ImGui::EndMenu();
+            }
+            if (ImGui::MenuItem("Manage extents...")) {
+                extentError_.clear();
+                manageExtentsOpen_ = true;
             }
             ImGui::EndMenu();
         }
@@ -7734,6 +7892,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         colorMapEditorOpen_;
     const bool valueSelectionDialog = valueSelectionOpen_ || ImGui::IsPopupOpen("Select By Value");
     RenderValueSelectionDialog(grid, renderer);
+    RenderNamedExtents(grid, renderer);
     const bool fillFilterDialog = fillFilterOpen_ || ImGui::IsPopupOpen("Fill Filter");
     RenderFillFilterDialog(grid, renderer);
     if (valueMappingOpen_) {

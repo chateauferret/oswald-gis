@@ -170,6 +170,14 @@ struct ProjectMetadata {
 
 class SphericalGrid {
 public:
+    struct NamedExtent {
+        std::string name;
+        std::shared_ptr<const SphericalGridSnapshot> sourceSnapshot;
+        std::vector<float> selectionWeights;
+    };
+    static constexpr std::size_t maximumNamedExtents = 256;
+    static constexpr std::size_t maximumNamedExtentSamples = 64 * 1024 * 1024;
+    static constexpr std::size_t maximumNamedExtentNameBytes = 128;
     struct LayerDescription {
         std::string id;
         std::string name;
@@ -220,6 +228,12 @@ public:
                       std::span<const std::uint8_t> validity);
     void SetPlanetRadius(double radiusKilometres);
     void SetSelectionWeights(std::span<const float> selectionWeights, bool active = true);
+    const std::vector<NamedExtent>& GetNamedExtents() const { return namedExtents_; }
+    std::vector<float> GetNamedExtentWeights(std::size_t index) const;
+    void SaveSelectionAsExtent(std::string name);
+    void RenameNamedExtent(std::size_t index, std::string name);
+    void MoveNamedExtent(std::size_t from, std::size_t to);
+    void DeleteNamedExtent(std::size_t index);
     std::shared_ptr<const SphericalGridSnapshot> GetSnapshot() const;
     const ProjectMetadata& GetMetadata() const { return metadata_; }
     void SetMetadata(ProjectMetadata metadata);
@@ -275,6 +289,7 @@ private:
     std::uint64_t nextLayerId_ = 1;
     std::atomic<std::shared_ptr<const SphericalGridSnapshot>> snapshot_;
     std::vector<std::unique_ptr<ElevationLayer>> layers_;
+    std::vector<NamedExtent> namedExtents_;
     ElevationLayer* activeLayer_ = nullptr;
 
     std::vector<float> ValuesForLayer(const ElevationLayer& layer,

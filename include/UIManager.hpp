@@ -239,6 +239,7 @@ private:
     void RescanScriptLibrary();
     void RenderSelectionPanel();
     void RenderValueSelectionDialog(SphericalGrid& grid, GlobeRenderer& renderer);
+    void RenderNamedExtents(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderFillFilterDialog(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderValueMappingDialog(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderInciseFlowDialog(SphericalGrid& grid, GlobeRenderer& renderer);
@@ -295,7 +296,7 @@ private:
     bool CancelColorMapEditor(SphericalGrid& grid, GlobeRenderer& renderer);
     void OpenColorMapEditor(const std::string& name = "");
     void LoadColorMapEditor(const std::string& name);
-    void RefreshColorMapEditorPreview(SphericalGrid& grid, GlobeRenderer& renderer);
+    bool RefreshColorMapEditorPreview(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderColorMapEditor(SphericalGrid& grid, GlobeRenderer& renderer);
     void ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
                            const glm::mat4& modelMatrix, float zoom);
@@ -435,6 +436,14 @@ private:
     std::vector<glm::dvec3> polygonPoints_;
     bool polygonAdditive_ = false;
     bool valueSelectionOpen_ = false;
+    bool saveExtentOpen_ = false;
+    bool manageExtentsOpen_ = false;
+    bool deleteExtentOpen_ = false;
+    std::optional<std::size_t> deleteExtentIndex_;
+    std::size_t selectedExtentIndex_ = 0;
+    std::string saveExtentName_;
+    std::string extentNameBuffer_;
+    std::string extentError_;
     double selectionLowerBound_ = -32767.0;
     double selectionUpperBound_ = 32767.0;
     float selectionFeatherPercent_ = 50.0F;

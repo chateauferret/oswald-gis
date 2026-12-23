@@ -77,6 +77,23 @@ set(IMGRADIENTHDR_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
 set(IMGRADIENTHDR_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(imgradienthdr)
 
+# Keep the widget and all consumers on the same larger marker capacity.
+set(OSWALD_GRADIENT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/imgradienthdr")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${imgradienthdr_SOURCE_DIR}/src/ImGradientHDR.h")
+file(READ "${imgradienthdr_SOURCE_DIR}/src/ImGradientHDR.h" OSWALD_GRADIENT_HEADER)
+string(REPLACE "const int32_t MarkerMax = 8;" "const int32_t MarkerMax = 64;"
+       OSWALD_GRADIENT_HEADER_EXPANDED "${OSWALD_GRADIENT_HEADER}")
+if(OSWALD_GRADIENT_HEADER_EXPANDED STREQUAL OSWALD_GRADIENT_HEADER)
+    message(FATAL_ERROR "Could not update the ImGradientHDR marker capacity.")
+endif()
+file(CONFIGURE OUTPUT "${OSWALD_GRADIENT_DIR}/ImGradientHDR.h"
+     CONTENT "${OSWALD_GRADIENT_HEADER_EXPANDED}" @ONLY)
+configure_file("${imgradienthdr_SOURCE_DIR}/src/ImGradientHDR.cpp"
+               "${OSWALD_GRADIENT_DIR}/ImGradientHDR.cpp" COPYONLY)
+set_property(TARGET ImGradientHDR PROPERTY SOURCES "${OSWALD_GRADIENT_DIR}/ImGradientHDR.cpp")
+set_property(TARGET ImGradientHDR PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${OSWALD_GRADIENT_DIR}")
+
 FetchContent_Declare(
     imgui_color_text_edit
     GIT_REPOSITORY https://github.com/BalazsJako/ImGuiColorTextEdit.git
@@ -207,8 +224,6 @@ add_library(oswald_scripting STATIC src/ScriptEngine.cpp src/ScriptedBrushTool.c
     src/BrushScriptFile.cpp)
 target_include_directories(oswald_scripting PUBLIC include)
 target_link_libraries(oswald_scripting PUBLIC oswald_model PRIVATE exprtk tomlplusplus_header)
-target_compile_definitions(oswald_scripting PUBLIC
-    OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes")
 if(MSVC)
     target_compile_options(oswald_scripting PRIVATE /bigobj)
 elseif(MINGW)
@@ -224,7 +239,7 @@ target_include_directories(oswald_operations PUBLIC include)
 target_link_libraries(oswald_operations PUBLIC oswald_model oswald_view)
 
 add_library(oswald_view STATIC src/GlobeRenderer.cpp src/ComputeContext.cpp)
-target_include_directories(oswald_view PUBLIC include "${imgradienthdr_SOURCE_DIR}/src")
+target_include_directories(oswald_view PUBLIC include "${OSWALD_GRADIENT_DIR}")
 target_link_libraries(oswald_view PUBLIC oswald_model glad_gl_core_45)
 
 add_library(oswald_graphics_startup STATIC src/GraphicsStartup.cpp)
@@ -247,10 +262,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/AutomationHost.cpp src/AutomationMutation.cpp src/AutomationNativeProcess.cpp
         src/AutomationRunLog.cpp src/AutomationManagedRunner.cpp)
     target_include_directories(oswald_automation_transport PUBLIC include)
-    target_link_libraries(oswald_automation_transport PUBLIC oswald_operations
+    target_link_libraries(oswald_automation_transport PUBLIC oswald_operations oswald_config
         PRIVATE nlohmann_json::nlohmann_json oswald_scripting)
-    target_compile_definitions(oswald_automation_transport PRIVATE
-        OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes")
     add_executable(oswald_native_worker src/NativePreparationMain.cpp)
     target_link_libraries(oswald_native_worker PRIVATE oswald_automation_transport oswald_model oswald_view)
 endif()
@@ -262,9 +275,14 @@ configure_file("${imgradienthdr_SOURCE_DIR}/LICENSE"
                "${OSWALD_RESOURCE_DIR}/licenses/ImGradientHDR.txt" COPYONLY)
 configure_file("${imfiledialog_pinned_SOURCE_DIR}/LICENSE"
                "${OSWALD_RESOURCE_DIR}/licenses/ImFileDialog.txt" COPYONLY)
+foreach(license ImGuiColorTextEdit ImGradientHDR ImFileDialog)
+    configure_file("${OSWALD_RESOURCE_DIR}/licenses/${license}.txt"
+                   "${OSWALD_RESOURCE_DIR}/assets/licenses/${license}.txt" COPYONLY)
+endforeach()
 foreach(resource shaders/globe.vert shaders/globe_vertex_only.vert shaders/globe.geom shaders/globe.frag shaders/wire.vert
                  shaders/wire.geom shaders/wire.frag shaders/elevation.comp shaders/terrain_normals.comp)
     configure_file("${resource}" "${OSWALD_RESOURCE_DIR}/${resource}" COPYONLY)
+    configure_file("${resource}" "${OSWALD_RESOURCE_DIR}/assets/${resource}" COPYONLY)
 endforeach()
 file(MAKE_DIRECTORY "${OSWALD_RESOURCE_DIR}/shaders/compute")
 foreach(resource shaders/compute/terrain.comp shaders/compute/selection.comp
@@ -272,6 +290,7 @@ foreach(resource shaders/compute/terrain.comp shaders/compute/selection.comp
                  shaders/compute/raster_sample.comp shaders/compute/raster_export.comp
                  shaders/compute/noise.glsl)
     configure_file("${resource}" "${OSWALD_RESOURCE_DIR}/${resource}" COPYONLY)
+    configure_file("${resource}" "${OSWALD_RESOURCE_DIR}/assets/${resource}" COPYONLY)
 endforeach()
 file(GLOB OSWALD_COLORMAP_FILES CONFIGURE_DEPENDS
      "${CMAKE_CURRENT_SOURCE_DIR}/assets/colormaps/*.map")
@@ -281,21 +300,26 @@ foreach(colormap IN LISTS OSWALD_COLORMAP_FILES)
                    COPYONLY)
 endforeach()
 
+file(GLOB OSWALD_BRUSH_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes/*.toml")
+foreach(brush IN LISTS OSWALD_BRUSH_FILES)
+    get_filename_component(brush_name "${brush}" NAME)
+    configure_file("${brush}" "${OSWALD_RESOURCE_DIR}/assets/brushes/${brush_name}" COPYONLY)
+endforeach()
+
 foreach(resource python/managed_setup.py python/pyproject.toml python/README.md
                  python/oswald/__init__.py python/oswald/_transport.py
                  python/oswald/client.py python/oswald/errors.py python/oswald/types.py
                  python/oswald/py.typed)
     configure_file("${resource}" "${OSWALD_RESOURCE_DIR}/${resource}" COPYONLY)
+    configure_file("${resource}" "${OSWALD_RESOURCE_DIR}/assets/${resource}" COPYONLY)
 endforeach()
 
-add_executable(oswald_gis src/main.cpp src/UIManager.cpp src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp
+add_executable(oswald_gis src/main.cpp src/FileDialogTextures.cpp src/UIManager.cpp src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp
     src/MemoryStatusBar.cpp)
-target_include_directories(oswald_gis PRIVATE "${imgradienthdr_SOURCE_DIR}/src")
+target_include_directories(oswald_gis PRIVATE "${OSWALD_GRADIENT_DIR}")
 target_link_libraries(oswald_gis PRIVATE imgui_color_text_edit_lib imfiledialog_lib)
 target_compile_definitions(oswald_gis PRIVATE
     GLFW_INCLUDE_NONE
-    OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}"
-    OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes"
     OSWALD_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/assets/oswald.toml"
 )
 target_link_libraries(oswald_gis PRIVATE
@@ -343,8 +367,7 @@ if(BUILD_TESTING)
         target_link_libraries(automation_native_process_tests PRIVATE oswald_automation_transport
             oswald_scripting)
         target_compile_definitions(automation_native_process_tests PRIVATE
-            OSWALD_NATIVE_WORKER="$<TARGET_FILE:oswald_native_worker>"
-            OSWALD_BRUSH_SCRIPT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes")
+            OSWALD_NATIVE_WORKER="$<TARGET_FILE:oswald_native_worker>")
         add_dependencies(automation_native_process_tests oswald_native_worker)
         add_test(NAME automation_native_process COMMAND automation_native_process_tests)
         set_tests_properties(automation_native_process PROPERTIES LABELS "cpu;automation" TIMEOUT 120)
@@ -399,9 +422,9 @@ if(BUILD_TESTING)
 
     add_executable(cursor_latency_profile tests/CursorLatencyProfile.cpp src/UIManager.cpp
         src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
-    target_include_directories(cursor_latency_profile PRIVATE src "${imgradienthdr_SOURCE_DIR}/src")
+    target_include_directories(cursor_latency_profile PRIVATE src "${OSWALD_GRADIENT_DIR}")
     target_link_libraries(cursor_latency_profile PRIVATE
-        oswald_graphics_startup oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib imgui_color_text_edit_lib imfiledialog_lib ImGradientHDR::ImGradientHDR glfw Threads::Threads)
+        oswald_graphics_startup oswald_view oswald_operations oswald_scripting oswald_controller oswald_config imgui_lib imgui_color_text_edit_lib imfiledialog_lib ImGradientHDR::ImGradientHDR glfw Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(cursor_latency_profile PRIVATE oswald_automation_transport)
     endif()
@@ -553,10 +576,10 @@ if(BUILD_TESTING)
     target_include_directories(undo_stack_tests PRIVATE include)
     add_test(NAME undo_stack COMMAND undo_stack_tests)
 
-    add_executable(ui_manager_tests tests/UIManagerTests.cpp src/UIManager.cpp src/ViewportControls.cpp
+    add_executable(ui_manager_tests tests/UIManagerTests.cpp src/FileDialogTextures.cpp src/UIManager.cpp src/ViewportControls.cpp
         src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
-    target_include_directories(ui_manager_tests PRIVATE src "${imgradienthdr_SOURCE_DIR}/src")
-    target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib imgui_color_text_edit_lib imfiledialog_lib ImGradientHDR::ImGradientHDR glfw Threads::Threads)
+    target_include_directories(ui_manager_tests PRIVATE src "${OSWALD_GRADIENT_DIR}")
+    target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_operations oswald_scripting oswald_controller oswald_config imgui_lib imgui_color_text_edit_lib imfiledialog_lib ImGradientHDR::ImGradientHDR glfw Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(ui_manager_tests PRIVATE oswald_automation_transport)
     endif()
@@ -567,6 +590,12 @@ if(BUILD_TESTING)
     )
     add_test(NAME raster_file_dialog COMMAND ui_manager_tests)
     set_tests_properties(raster_file_dialog PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME colourmap_stop_capacity COMMAND ui_manager_tests --colourmap-stops)
+    set_tests_properties(colourmap_stop_capacity PROPERTIES LABELS gpu TIMEOUT 30)
+    add_test(NAME raster_file_dialog_opengl COMMAND ui_manager_tests --raster-dialog-gl)
+    set_tests_properties(raster_file_dialog_opengl PROPERTIES LABELS gpu TIMEOUT 60)
+    add_test(NAME raster_file_dialog_opengl_gpu_import COMMAND ui_manager_tests --raster-dialog-gl-gpu)
+    set_tests_properties(raster_file_dialog_opengl_gpu_import PROPERTIES LABELS gpu TIMEOUT 60)
     add_test(NAME automation_macro_setup_ui COMMAND ui_manager_tests --macro-setup)
     set_tests_properties(automation_macro_setup_ui PROPERTIES LABELS "cpu;automation" TIMEOUT 30)
     add_test(NAME path_picker_ui COMMAND ui_manager_tests --path-picker)

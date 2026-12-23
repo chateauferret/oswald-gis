@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -13,6 +14,8 @@
 #include <system_error>
 
 namespace {
+
+std::optional<const std::filesystem::path> resourcesDirectory;
 
 void createDefaultsIfMissing(const std::filesystem::path& path) {
     constexpr std::string_view defaults =
@@ -62,11 +65,59 @@ ApplicationConfig ApplicationConfig::Load(const std::filesystem::path& path) {
     }
     for (const auto& [key, value] : table) {
         if (key.str() != "automation_preparation_limit_mib" &&
-            key.str() != "automation_history_limit_mib") {
+            key.str() != "automation_history_limit_mib" &&
+            key.str() != "application_resources_directory") {
             throw std::runtime_error(path.string() + ": unknown configuration key '" +
                                      std::string(key.str()) + "'.");
         }
     }
+    std::filesystem::path resources;
+    if (const auto* node = table.get("application_resources_directory")) {
+        const auto* value = node->as_string();
+        if (!value || value->get().empty()) {
+            throw std::runtime_error(path.string() +
+                                     ": application_resources_directory must be a non-empty string.");
+        }
+        resources = value->get();
+    }
     return {readLimit(table, "automation_preparation_limit_mib", path),
-            readLimit(table, "automation_history_limit_mib", path)};
+            readLimit(table, "automation_history_limit_mib", path), std::move(resources)};
+}
+
+std::filesystem::path ResolveApplicationResourcesDirectory(
+    const std::filesystem::path& configuredPath, const std::filesystem::path& installationDirectory) {
+    const auto fallback = installationDirectory / "resources/assets";
+    if (configuredPath.empty()) return fallback.lexically_normal();
+    const auto candidate = (configuredPath.is_absolute()
+        ? configuredPath : installationDirectory / configuredPath).lexically_normal();
+    std::error_code error;
+    const auto status = std::filesystem::status(candidate, error);
+    if (error == std::errc::no_such_file_or_directory || !std::filesystem::exists(status)) {
+        if (error && error != std::errc::no_such_file_or_directory) {
+            throw std::filesystem::filesystem_error("Cannot inspect resources directory", candidate, error);
+        }
+        return fallback.lexically_normal();
+    }
+    if (error) {
+        throw std::filesystem::filesystem_error("Cannot inspect resources directory", candidate, error);
+    }
+    if (!std::filesystem::is_directory(status)) {
+        throw std::runtime_error("Application resources path is not a directory: " + candidate.string());
+    }
+    return candidate;
+}
+
+void InitializeApplicationResourcesDirectory(const std::filesystem::path& directory) {
+    if (resourcesDirectory) {
+        throw std::logic_error("Application resources directory was already initialized.");
+    }
+    if (directory.empty()) throw std::invalid_argument("Application resources directory is empty.");
+    resourcesDirectory.emplace(directory);
+}
+
+const std::filesystem::path& ApplicationResourcesDirectory() {
+    if (!resourcesDirectory) {
+        throw std::logic_error("Application resources directory has not been initialized.");
+    }
+    return *resourcesDirectory;
 }

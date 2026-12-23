@@ -99,6 +99,34 @@ void testColorMap() {
           encodings.GetStops()[5] == glm::vec4(300, 0, 1.0F / 255.0F, 0) &&
           encodings.GetStops()[6] == glm::vec4(32767, 1, 1, 1),
           "RGB encodings, whitespace or trailing comments parsed incorrectly.");
+    check(encodings.IsOpaque() && encodings.SampleAlpha(0) == 1.0F,
+          "Legacy RGB maps must default to opaque.");
+    const auto packed = map.PackRgbaStops();
+    check(packed.size() == map.GetStops().size() * 2, "Opaque map gained unexpected breakpoints.");
+    for (std::size_t i = 0; i < map.GetStops().size(); ++i) {
+        check(packed[2 * i] == map.GetStops()[i] && packed[2 * i + 1].x == 1.0F,
+              "Packing changed an original opaque colour-map stop.");
+    }
+    const auto alphaMap = ColorMap::Load(temporary.write("alpha.map",
+        "-32767 FF000080\n0 0.0 1.0 0.0 0.25\n32767 0 0 255 255\n"));
+    check(std::abs(alphaMap.SampleAlpha(-32767) - 128.0F / 255.0F) < 1e-6F &&
+          alphaMap.SampleAlpha(0) == 0.25F && alphaMap.SampleAlpha(32767) == 1.0F,
+          "Inline alpha encodings were not loaded.");
+    const auto independent = ColorMap::Load(temporary.write("independent.map",
+        "-32767 FF0000\n32767 0000FF\nalpha -10000 0.2\nalpha 10000 0.8\n"));
+    check(independent.GetStops().size() == 2 && independent.GetAlphaStops().size() == 2 &&
+          std::abs(independent.SampleAlpha(0) - 0.5F) < 1e-6F &&
+          independent.SampleAlpha(-32767) == 0.2F && independent.SampleAlpha(32767) == 0.8F,
+          "Independent alpha markers were not interpolated or clamped.");
+    independent.Save(temporary.path / "roundtrip.map");
+    const auto roundtrip = ColorMap::Load(temporary.path / "roundtrip.map");
+    check(roundtrip.GetStops().size() == 2 && roundtrip.GetStops()[0] == independent.GetStops()[0] &&
+          roundtrip.GetAlphaStops().size() == 2 && roundtrip.GetAlphaStops()[0] == independent.GetAlphaStops()[0],
+          "Saving did not preserve RGB and independent alpha stops.");
+    const std::vector<glm::vec4> validStops{{-32767, 0, 0, 0}, {32767, 1, 1, 1}};
+    expectFailure([&] { ColorMap::Create(validStops, {{NAN, 1.0F}, {0, 0.5F}}); });
+    expectFailure([&] { ColorMap::Create(validStops, {{0, NAN}}); });
+    expectFailure([&] { ColorMap::Create(validStops, {{0, 0.2F}, {0, 0.8F}}); });
     for (const auto invalid : {
              "", "-32767 0 0 0\n", "0 0 0 0\n1 1 1 1\n",
              "[ocean]\n", "[land]\n", "[unknown]\n", "-32767 0 0 0 extra\n",
@@ -108,6 +136,10 @@ void testColorMap() {
              "-32767 FFFFF\n", "-32767 FFFFFFF\n", "-32767 GG0000\n",
              "-32767 0x0000FF\n", "-32767 0000FF extra\n", "-32767\n",
              "-32767 0 0 1.1\n", "-32767 nan 0 0\n", "-32767 0 inf 0\n",
+             "-32767 0.0 0 0 1.1\n32767 FFFFFF\n",
+             "-32767 FFFFFF\n32767 FFFFFF\nalpha 0 -0.1\n",
+             "-32767 FFFFFF\n32767 FFFFFF\nalpha 1 0.5\nalpha 0 0.5\n",
+             "-32767 FFFFFFFF\n32767 FFFFFF\nalpha 0 0.5\n",
              "nan 0 0 0\n", "inf 0 0 0\n", "-32768 0 0 0\n", "32768 0 0 0\n",
              "-32767 0 0 0\n0 0 0 0\n0 1 1 1\n32767 1 1 1\n",
              "-32767 0 0 0\n100 0 0 0\n-100 1 1 1\n32767 1 1 1\n",
@@ -1296,11 +1328,11 @@ void testGpu(bool hillOnly = false) {
         }
         return count;
     };
-    const auto wireColorGain = [&](float weight, bool red) {
+    const auto wireColorGain = [&](float weight, bool red, bool active = true) {
         for (auto& vertex : selectionVertices) {
             vertex.selectionWeight = weight;
         }
-        renderer.UpdateSelection(selectionVertices, true);
+        renderer.UpdateSelection(selectionVertices, active);
         clear();
         renderer.Draw(width, height);
         const int without = countWireColor(red);
@@ -1311,10 +1343,16 @@ void testGpu(bool hillOnly = false) {
         renderer.SetWireframeEnabled(false);
         return with - without;
     };
-    check(wireColorGain(1.0F, true) > 50 && wireColorGain(1.0F, false) < 10,
-          "Wireframe ignored a fully weighted selection made while it was hidden.");
-    check(wireColorGain(0.0F, false) > 50 && wireColorGain(0.0F, true) < 10,
-          "Wireframe kept stale weights after a selection change made while it was hidden.");
+    for (const bool equirectangular : {false, true}) {
+        renderer.SetEquirectangular(equirectangular);
+        check(wireColorGain(1.0F, true) > 50 && wireColorGain(1.0F, false) < 10,
+              "Wireframe ignored a fully weighted selection made while it was hidden.");
+        check(wireColorGain(0.0F, false) > 50 && wireColorGain(0.0F, true) < 10,
+              "Wireframe kept stale weights after a selection change made while it was hidden.");
+        check(wireColorGain(0.0F, true, false) > 50 && wireColorGain(0.0F, false, false) < 10,
+              "Wireframe used selection colours when selection was inactive.");
+    }
+    renderer.SetEquirectangular(false);
     renderer.SetWireframeColors(glm::vec3(1.0F, 1.0F, 0.0F), glm::vec3(0.5F, 0.5F, 0.0F));
 
     grid.SetSelectionWeights(std::vector<float>(selectionVertices.size(), 0.0F), true);

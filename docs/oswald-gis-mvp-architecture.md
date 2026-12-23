@@ -459,9 +459,9 @@ default; the Equator and Prime Meridian are white by default. Both RGB colours
 are configurable in `File -> Settings`.
 
 Colour values and stop positions are external shader data, not GLSL constants.
-Each palette is uploaded as a dynamic RGBA32F 1D texture whose texels store
-ordered elevation/RGB stops. The fragment shader binary-searches the texture
-and interpolates adjacent colours exactly. `View -> Legend` lists `.map` files
+Each palette is uploaded as a dynamic RGBA32F 1D texture storing merged colour
+and alpha breakpoints. The fragment shader binary-searches the texture and
+interpolates adjacent colours and alpha. `View -> Legend` lists `.map` files
 from the configured colour-map directory and changes the unselected and
 selected palettes independently without rebuilding the mesh or shader.
 Elevation is clamped to [-32767, +32767]. Zero is treated like any other
@@ -471,7 +471,7 @@ elevation: there is no ocean/land split or implicit sea-level threshold.
 
 [default.map](../assets/colormaps/default.map) retains the original colours,
 with an explicit narrow blue-to-green transition. Each map contains a single
-list of elevation/RGB stops, without section headers:
+list of elevation/RGB stops and optional independent alpha stops:
 
 ```text
 # elevation red green blue
@@ -481,15 +481,18 @@ list of elevation/RGB stops, without section headers:
 13106.8 0.72 0.68 0.42
 26213.6 0.45 0.38 0.30
 +32767 0.95 0.95 0.98
+alpha -32767 0.0
+alpha 0 0.5
+alpha 32767 1.0
 ```
 
 Elevations are finite values in [-32767, +32767], nominally in feet, and may
-be fractional. Each line accepts either three finite normalized RGB floats
-in [0, 1], three decimal byte integers in [0, 255], or one six-digit hexadecimal
-`RRGGBB` colour (case-insensitive, without a prefix). For example, `0000FF`,
+be fractional. Each colour line accepts three or four finite normalized RGB(A) floats
+in [0, 1], three or four decimal byte integers in [0, 255], or one hexadecimal
+`RRGGBB` or `RRGGBBAA` colour (case-insensitive, without a prefix). For example, `0000FF`,
 `0 0 255`, and `0.0 0.0 1.0` all specify pure blue. A decimal point or exponent
-in any of the three components selects normalized floats for that line;
-otherwise all three are decimal bytes (`0 0 1` means blue intensity 1/255).
+in any component selects normalized floats for that line;
+otherwise all components are decimal bytes (`0 0 1` means blue intensity 1/255).
 Encodings may differ between lines. Values may be separated by any whitespace,
 including spaces and tabs. Hex colours must be a single token. The
 list needs at least two strictly increasing elevations, with endpoints exactly
@@ -497,9 +500,19 @@ list needs at least two strictly increasing elevations, with endpoints exactly
 be placed at any elevation. Blank lines and `#` comments (including trailing
 comments) are supported. Section headers, extra fields, missing endpoints,
 and invalid numbers are explicit errors with the file path and line number.
+Separate `alpha elevation opacity` lines preserve independently positioned alpha
+markers; elevations must be strictly increasing and opacity is a normalized
+number in [0, 1]. Alpha is interpolated linearly and clamped outside the first
+and last marker. Do not mix separate alpha lines with inline RGBA values.
+Legacy RGB-only maps default to fully opaque.
+The colourmap editor supports up to 64 colour stops and 64 alpha markers.
+Maps with more than 64 colour or alpha stops can be loaded for rendering but
+cannot be opened in the editor; they are rejected without discarding stops.
+The globe composites map alpha with layer opacity. Image and colour layer exports
+preserve transparency in PNG, BMP, TGA and TIFF, with invalid pixels transparent.
 
 `ColorMap::Load(path)` parses and validates the file without an OpenGL context.
-`ColorMap::GetStops()` exposes the ordered elevation/RGB list.
+`ColorMap::GetStops()` and `GetAlphaStops()` expose the ordered independent tracks.
 `GlobeRenderer::SetColorMap(map)` replaces the unselected palette texture;
 `SetSelectionColorMap(map)` independently replaces the selected palette
 texture. Maps must fit the GPU's 1D texture-size limit, which is checked
@@ -552,7 +565,14 @@ Dear ImGui provides the main application interface overlay.
 ```
 
 The main menu also includes `Select -> Radius Selection`, `Polygon Selection`,
-`Clear Selection`, and `Invert Selection`. Radius selection has outer-radius
+`Clear Selection`, and `Invert Selection`. Save an active mask with
+`Save selection as extent`, then select it from the `Select extent` submenu.
+Named extents are ordered, uniquely named, stored with the project, and restored
+when the project is reopened. `Manage extents...` supports drag reordering,
+renaming, and confirmed deletion. Applying an extent replaces the current mask
+and creates one undoable selection edit. If mesh geometry changes, saved masks
+are remapped to the current vertices by nearest spherical vertex.
+Radius selection has outer-radius
 and feather controls. Brush and radius-selection outer radii are capped at
 500 km (about 310.7 miles) in their panels, because interactive brushes are for
 local edits; large areas are filled by other means. Polygon selection accepts globe clicks and finishes on

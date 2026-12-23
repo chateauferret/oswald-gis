@@ -35,24 +35,25 @@ vec4 GetStop(sampler1D lut, int index) {
     return texelFetch(lut, index, 0);
 }
 
-vec3 GetHypsometricColor(float elevation, sampler1D lut) {
-    int count = textureSize(lut, 0);
-    float t = clamp(elevation, GetStop(lut, 0).x, GetStop(lut, count - 1).x);
+vec4 GetHypsometricColor(float elevation, sampler1D lut) {
+    int count = textureSize(lut, 0) / 2;
+    float t = clamp(elevation, GetStop(lut, 0).x, GetStop(lut, (count - 1) * 2).x);
 
     int low = 0;
     int high = count - 1;
     while (high - low > 1) {
         int middle = low + (high - low) / 2;
-        if (t < GetStop(lut, middle).x) {
+        if (t < GetStop(lut, middle * 2).x) {
             high = middle;
         } else {
             low = middle;
         }
     }
-    vec4 lowStop = GetStop(lut, low);
-    vec4 highStop = GetStop(lut, high);
+    vec4 lowStop = GetStop(lut, low * 2);
+    vec4 highStop = GetStop(lut, high * 2);
     float blend = (t - lowStop.x) / (highStop.x - lowStop.x);
-    return mix(lowStop.yzw, highStop.yzw, blend);
+    return mix(vec4(lowStop.yzw, GetStop(lut, low * 2 + 1).x),
+               vec4(highStop.yzw, GetStop(lut, high * 2 + 1).x), blend);
 }
 
 float gridLine(float coordinate) {
@@ -71,14 +72,15 @@ void main() {
         discard;
     }
     float elevation = gElevation / gValidity;
-    vec3 color = GetHypsometricColor(elevation, uColorLut);
+    vec4 mapped = GetHypsometricColor(elevation, uColorLut);
     if (uSelectionActive) {
-        color = mix(GetHypsometricColor(elevation, uSelectionColorLut), color,
+        mapped = mix(GetHypsometricColor(elevation, uSelectionColorLut), mapped,
                 clamp(gSelectionWeight, 0.0, 1.0));
     }
+    vec3 color = mapped.rgb;
     if (uDensityEnabled) {
-        vec3 densityColor = GetHypsometricColor(-32767.0 + gDensity, uDensityColorLut);
-        color = mix(color, densityColor, clamp(uDensityOpacity, 0.0, 1.0));
+        vec4 densityColor = GetHypsometricColor(-32767.0 + gDensity, uDensityColorLut);
+        color = mix(color, densityColor.rgb, clamp(uDensityOpacity * densityColor.a, 0.0, 1.0));
     }
     vec3 normal = normalize(gObjectPosition);
     if (uHillShadingEnabled) {
@@ -119,6 +121,6 @@ void main() {
         float rim = pow(1.0 - facing, 3.0);
         color = mix(color, vec3(0.24, 0.62, 0.95), rim * 0.35);
     }
-    FragColor = vec4(color, uLayerStack
-        ? uLayerOpacity * gLayerWeight / gCumulativeWeight : 1.0);
+    FragColor = vec4(color, mapped.a * (uLayerStack
+        ? uLayerOpacity * gLayerWeight / gCumulativeWeight : 1.0));
 }

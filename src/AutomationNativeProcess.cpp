@@ -1,5 +1,6 @@
 #include "AutomationNativeProcess.hpp"
 
+#include "ApplicationConfig.hpp"
 #include "BrushScriptFile.hpp"
 #include "OperationsService.hpp"
 
@@ -324,7 +325,7 @@ NativeResult PrepareInNativeProcess(
     const bool selection = settings.operation == NativeOperation::ClearSelection ||
                            settings.operation == NativeOperation::SelectByValue ||
                            settings.operation == NativeOperation::SelectByRadius;
-    const auto brushPath = std::filesystem::path(OSWALD_BRUSH_SCRIPT_DIR) / "elevation.toml";
+    const auto brushPath = ApplicationResourcesDirectory() / "brushes/elevation.toml";
     const auto scriptBytes = settings.operation == NativeOperation::Elevation
         ? std::filesystem::file_size(brushPath) : 0;
     if (scriptBytes > 1024 * 1024) throw std::length_error("Native brush definition is too large.");

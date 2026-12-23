@@ -909,7 +909,7 @@ void GlobeRenderer::SetHillShadingParameters(float sunDirectionDegrees,
 }
 
 void GlobeRenderer::UploadColorMap(const ColorMap& map, GLuint texture) {
-    const auto stops = map.GetStops();
+    const auto stops = map.PackRgbaStops();
     if (stops.size() < 2) {
         throw std::invalid_argument("Colour map must contain at least two stops.");
     }
@@ -1125,7 +1125,8 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
             for (std::size_t i = 0; i < renderLayers.size(); ++i) {
                 const auto* layer = renderLayers[i]->layer;
                 if (layer != validityPreviewLayer_ && layer->HasAllData() &&
-                    layer->GetOpacity() == 1.0F) {
+                    layer->GetOpacity() == 1.0F && renderLayers[i]->colorMap->IsOpaque() &&
+                    (!selectionActive_ || renderLayers[i]->selectionColorMap->IsOpaque())) {
                     firstLayer = i;
                 }
             }
@@ -1162,10 +1163,14 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
         glBindTextureUnit(2, resources_.selectionColorTexture);
         glProgramUniform1i(program, locations.selectionActive,
                            selectionActive_ ? 1 : 0);
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         {
             const LatencyGpuProfileScope timing(LatencyGpuStage::Globe);
             glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
         }
+        glDisable(GL_BLEND);
     }
     glVertexArrayVertexBuffer(resources_.vao, 1, resources_.elevationBuffer, 0, sizeof(float));
     glDisableVertexArrayAttrib(resources_.vao, 4);
@@ -1175,6 +1180,7 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
 
     if (wireframeEnabled_ && wireVertexCount_ > 0 &&
         (!layerStackEnabled_ || renderedLayer)) {
+        if (wireWeightsDirty_) UploadWireWeights();
         glUseProgram(resources_.wireProgram);
         glProgramUniformMatrix4fv(resources_.wireProgram, wireMatrixLocation_, 1, GL_FALSE,
                                   glm::value_ptr(matrix));
@@ -1191,7 +1197,10 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glEnable(GL_LINE_SMOOTH);
         glBindVertexArray(resources_.wireVao);
-        glDrawArrays(GL_LINES, 0, wireVertexCount_);
+        {
+            const LatencyGpuProfileScope timing(LatencyGpuStage::Wireframe);
+            glDrawArrays(GL_LINES, 0, wireVertexCount_);
+        }
         glBindVertexArray(0);
         glDisable(GL_LINE_SMOOTH);
         glDisable(GL_BLEND);
@@ -1199,4 +1208,3 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     glUseProgram(0);
     checkGl("Drawing globe");
 }
-

@@ -1,4 +1,5 @@
 #include "CameraController.hpp"
+#include "ApplicationConfig.hpp"
 #include "GlobeRenderer.hpp"
 #include "GraphicsStartup.hpp"
 #include "MemoryStatusBar.hpp"
@@ -763,6 +764,7 @@ void run(const Options& options, SphericalGrid& grid) {
 
 int main(int argc, char** argv) {
     try {
+        InitializeApplicationResourcesDirectory(std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets");
         const auto probe = PrepareGraphicsStartup(argc, argv);
         if (probe >= 0) return probe;
         const auto options = parseOptions(argc, argv);

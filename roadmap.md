@@ -51,7 +51,7 @@ boundaries, script format, and build/test details.
 
    15.2. Implement a versioned, little-endian `.oswald` binary project format preserving exact point locations, triangle geometry, adaptive refinement provenance, selection, all raw layer values and properties, stack order, active layer (or none), and metadata. File -> Open (Ctrl+O), Save (Ctrl+S), and Save As... (Ctrl+Shift+S) use an in-app file browser with filename/folder entry, navigation, errors, and overwrite confirmation. Failed reads do not replace the current project; writes use a temporary sibling file and atomic rename. Open reconstructs topology/spatial indexing and clears old undo/tool/import state. File -> Export writes cumulative elevations through the active layer as north-up, equirectangular PNG/BMP/TGA/TIFF. PNG/BMP/TGA use 8-bit grayscale, mapping [-32767, 32767] to [0, 255]. TIFF offers user-selectable 8-bit grayscale, direct signed 16-bit elevations rounded to whole units, or direct Float32 elevations (default, preserving fractional values). TIFF embeds WGS 84 (EPSG:4326) GeoTIFF georeferencing and also includes a `.tfw` world file and a `.tif.aux.xml`/`.tiff.aux.xml` CRS sidecar for QGIS; overwrite checks include sidecars. Export defaults to 2048 x 1024 with selectable 2:1 resolution up to 8192 x 4096 and nearest-site sampling. Raster import remains available as Open Raster... (Ctrl+Shift+O), including unsigned integer TIFF imagery and stripped single-band Int16/Float32 TIFF elevations via libtiff, preserving numeric precision. Imports assume global equirectangular rasters, without regional reprojection or NoData masking. CPU round-trip/corrupt-file/export tests and GPU-backed dialog interaction tests cover both parts, including sample precision and sidecar overwrite handling.
 
-   Export is now a File submenu with **Export data...** for numeric/grayscale output and **Export Image...** for RGB artwork through the active layer's colourmap. Both sample cumulative data through the active layer and support PNG/BMP/TGA/TIFF at the same global equirectangular resolutions. Image export offers optional selection highlighting using the layer's two colourmaps and selection weights, matching the globe; it omits lighting/graticules/UI overlays. RGB TIFF always uses three unsigned 8-bit channels with the same GeoTIFF georeferencing and sidecars, independent of the numeric TIFF precision choice. Neither export mutates model data or selection.
+   Export is now a File submenu with **Export data...** for numeric/grayscale output and **Export Image...** for colourmapped artwork through the active layer's colourmap. Both sample cumulative data through the active layer and support PNG/BMP/TGA/TIFF at the same global equirectangular resolutions. Image export offers optional selection highlighting using the layer's two colourmaps and selection weights, matching the globe; it omits lighting/graticules/UI overlays. Colour TIFF uses unsigned 8-bit RGB, adding an alpha channel for transparency or no-data, with the same GeoTIFF georeferencing and sidecars, independent of the numeric TIFF precision choice. Neither export mutates model data or selection.
 
 16. **Phase 16: Additional Tools**. Originally implemented three one-shot native `BrushTool` subclasses; their menu entries now use TOML scripts and generated parameter controls (requirement 19.5). Each tool edits the active layer, respects the shared brush radius, falloff, and selection weight, and records the completed stroke as one undoable action:
 
@@ -283,11 +283,10 @@ boundaries, script format, and build/test details.
 
    33.2. When "Select extent" is invoked. bring up a sub-menu listing the extents in the roster; when one is picked, replace any existing selection with that extent.
 
-   33.3. Place a further item "Manage extents..." on the Select menu. When invoked, this brings up a dialog with a list of the extents in the roster by name, and allows them to be reordered (by dragging) or deleted (with confirmation).
+   33.3. Place a further item "Manage extents..." on the Select menu. When invoked, this brings up a dialog with a list of the extents in the roster by name, and allows them to be reordered (by dragging), renamed, or deleted (with confirmation).
 
-34. **Layer folders**.
+34. **Splash screen**.
 
 35. **Default paths**.
 
 36. **Graticule parameters**.
-

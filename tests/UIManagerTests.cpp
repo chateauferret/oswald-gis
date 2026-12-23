@@ -1,4 +1,6 @@
 #include "UIManager.hpp"
+#include "ApplicationConfig.hpp"
+#include "FileDialogTextures.hpp"
 #include "AutomationHost.hpp"
 #include "BrushScriptFile.hpp"
 #include "MemoryStatusBar.hpp"
@@ -8,6 +10,7 @@
 #include <GLFW/glfw3.h>
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <imgui_impl_opengl3.h>
 #include <ImFileDialog.h>
 #include <TextEditor.h>
 
@@ -16,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -37,6 +41,14 @@
 
 class UIManagerTestAccess {
 public:
+    static void loadColorMapEditor(UIManager& ui, const std::string& name) {
+        ui.LoadColorMapEditor(name);
+    }
+    static ImGradientHDRState& gradientState(UIManager& ui) { return ui.colorMapGradientState_; }
+    static bool saveColorMapEditor(UIManager& ui, SphericalGrid& grid, GlobeRenderer& renderer) {
+        return ui.SaveColorMapEditor(grid, renderer);
+    }
+    static const std::string& legendError(const UIManager& ui) { return ui.legendError_; }
     static void configureMacro(UIManager& ui, const std::filesystem::path& interpreter,
                                const std::filesystem::path& script) {
         ui.macroInterpreterPath_ = interpreter.string();
@@ -284,6 +296,9 @@ public:
     static void gpuImport(UIManager& ui, SphericalGrid& grid, const std::filesystem::path& path) {
         ui.StartGpuRasterImport(grid, path);
     }
+    static void cpuImport(UIManager& ui, SphericalGrid& grid, const std::filesystem::path& path) {
+        ui.StartCpuRasterImport(grid, path);
+    }
     static void gpuExport(UIManager& ui, SphericalGrid& grid, const std::filesystem::path& path,
                           int kind, int sample = 2, bool color = false, bool selection = false) {
         ui.projectAction_ = kind == 0 ? UIManager::ProjectAction::Export :
@@ -464,17 +479,17 @@ struct ImGuiSession {
 };
 
 // The upstream dialog needs textures even when there is no renderer or GL context.
-struct FileDialogTextures {
+struct MockFileDialogTextures {
     ifd::FileDialog& dialog = ifd::FileDialog::Instance();
     decltype(dialog.CreateTexture) create = dialog.CreateTexture;
     decltype(dialog.DeleteTexture) destroy = dialog.DeleteTexture;
 
-    FileDialogTextures() {
+    MockFileDialogTextures() {
         dialog.SetZoom(1.0F);
         dialog.CreateTexture = [](uint8_t*, int, int, char) -> void* { return new unsigned char; };
         dialog.DeleteTexture = [](void* texture) { delete static_cast<unsigned char*>(texture); };
     }
-    ~FileDialogTextures() {
+    ~MockFileDialogTextures() {
         dialog.Close();
         dialog.CreateTexture = std::move(create);
         dialog.DeleteTexture = std::move(destroy);
@@ -938,7 +953,7 @@ void testPathPicker() {
     TemporaryDirectory temporary;
     std::ofstream(temporary.path / "macro##file.PY") << "# fixture\n";
     const ImGuiSession imgui;
-    const FileDialogTextures textures;
+    const MockFileDialogTextures textures;
     UIManager ui(GridOptions{1000, 0.0, 43});
     std::string path = (temporary.path / "macro##file.PY").string();
     bool directory = false;
@@ -1139,6 +1154,234 @@ std::unique_ptr<GLFWwindow, decltype(&glfwDestroyWindow)> createTestWindow() {
     check(gladLoadGL(glfwGetProcAddress) != 0 && GLAD_GL_VERSION_4_5,
           "UI test requires OpenGL 4.5.");
     return window;
+}
+
+void testColorMapStopCapacity() {
+    const GlfwSession glfw;
+    const auto window = createTestWindow();
+    const ImGuiSession imgui;
+    const TemporaryDirectory temporary;
+    const auto colorMaps = temporary.path / "colormaps";
+    std::filesystem::create_directory(colorMaps);
+    const auto shippedMaps = std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets/colormaps";
+    std::filesystem::copy_file(shippedMaps / "default.map", colorMaps / "default.map");
+    std::filesystem::copy_file(shippedMaps / "grayscale.map", colorMaps / "grayscale.map");
+    const auto writeMap = [&](const char* name, int count) {
+        std::vector<glm::vec4> stops;
+        for (int i = 0; i < count; ++i) {
+            const float p = static_cast<float>(i) / static_cast<float>(count - 1);
+            stops.emplace_back(i == count - 1 ? 32767.0F : -32767.0F + p * 65534.0F,
+                               p, 1.0F - p, p * 0.5F);
+        }
+        ColorMap::Create(std::move(stops)).Save(colorMaps / name);
+    };
+    writeMap("many.map", 50);
+    writeMap("maximum.map", 64);
+    writeMap("too-many.map", 65);
+
+    SphericalGrid grid({1000, 0.0, 42});
+    GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
+    renderer.UploadGrid(*grid.GetSnapshot());
+    const auto translucentRed = ColorMap::Create(
+        {{-32767, 1, 0, 0}, {32767, 1, 0, 0}}, {{-32767, 0.25F}, {32767, 0.25F}});
+    const auto opaqueBlue = ColorMap::Create({{-32767, 0, 0, 1}, {32767, 0, 0, 1}});
+    renderer.SetColorMap(translucentRed);
+    renderer.SetGraticuleEnabled(false);
+    renderer.SetEquirectangular(true);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    renderer.Draw(256, 256);
+    std::array<unsigned char, 4> pixel{};
+    glReadPixels(128, 128, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data());
+    check(std::abs(static_cast<int>(pixel[0]) - 64) <= 2 && pixel[1] == 0 && pixel[2] == 0,
+          "Transparent colour map did not blend over the globe background.");
+    const auto count = grid.GetSnapshot()->GetVertices().size();
+    ElevationLayer base("Base", "base.map", "base.map", std::vector<float>(count, 0));
+    ElevationLayer top("Top", "top.map", "top.map", std::vector<float>(count, 0));
+    renderer.SetLayerStack({GlobeRenderLayer(top, translucentRed, translucentRed),
+                            GlobeRenderLayer(base, opaqueBlue, opaqueBlue)});
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    renderer.Draw(256, 256);
+    glReadPixels(128, 128, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data());
+    check(std::abs(static_cast<int>(pixel[0]) - 64) <= 2 &&
+          std::abs(static_cast<int>(pixel[2]) - 191) <= 2,
+          "Transparent upper colour map did not blend with the lower layer.");
+    {
+        ComputeContext compute;
+        std::vector<float> elevations(count, 0), selection(count, 1);
+        const auto sampled = compute.SampleExport(grid.GetSnapshot(), elevations, selection, 64, 32,
+            &translucentRed, nullptr, std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders/compute");
+        check(sampled.rgb.size() == 64 * 32 &&
+              std::all_of(sampled.rgb.begin(), sampled.rgb.end(),
+                  [](std::uint32_t color) { return color == 0x40ff0000u; }),
+              "GPU export did not preserve colour-map opacity.");
+        const auto shaderDirectory = std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders/compute";
+        const auto cpuPath = temporary.path / "cpu-alpha.png";
+        const auto gpuPath = temporary.path / "gpu-alpha.png";
+        ElevationRaster::ExportImage(cpuPath, grid, translucentRed, nullptr, 64, 32);
+        ElevationRaster::ExportImage(gpuPath, grid, translucentRed, nullptr, 64, 32,
+                                     compute, shaderDirectory);
+        std::ifstream cpu(cpuPath, std::ios::binary), gpu(gpuPath, std::ios::binary);
+        check(cpu && gpu &&
+              std::string(std::istreambuf_iterator<char>(cpu), {}) ==
+                  std::string(std::istreambuf_iterator<char>(gpu), {}),
+              "CPU and GPU transparent image exports differ.");
+        const auto varying = ColorMap::Create(
+            {{-32767, 1, 0, 0}, {10000, 0, 1, 0}, {32767, 0, 0, 1}},
+            {{-20000, 0.1F}, {5000, 0.8F}, {30000, 0.4F}});
+        for (std::size_t i = 0; i < count; ++i) {
+            elevations[i] = -30000.0F + static_cast<float>(i % 61) * 1000.0F;
+            selection[i] = static_cast<float>(i % 5) * 0.25F;
+        }
+        const auto selected = std::make_shared<SphericalGridSnapshot>(
+            *grid.GetSnapshot(), elevations, selection, true);
+        const auto varied = compute.SampleExport(selected, elevations, selection, 64, 32,
+                                                  &varying, &translucentRed, shaderDirectory);
+        const double pi = std::acos(-1.0);
+        for (int y = 0; y < 32; ++y) {
+            const double latitude = pi * (0.5 - (y + 0.5) / 32);
+            for (int x = 0; x < 64; ++x) {
+                const double longitude = 2 * pi * ((x + 0.5) / 64 - 0.5);
+                const auto site = selected->FindNearest({std::cos(latitude) * std::cos(longitude),
+                                                         std::cos(latitude) * std::sin(longitude),
+                                                         std::sin(latitude)});
+                const auto expected = glm::mix(translucentRed.SampleRgba(elevations[site]),
+                                               varying.SampleRgba(elevations[site]), selection[site]);
+                const auto actual = varied.rgb[static_cast<std::size_t>(y) * 64 + x];
+                for (int channel = 0; channel < 4; ++channel) {
+                    const int shift = channel == 3 ? 24 : 16 - channel * 8;
+                    const int value = static_cast<int>((actual >> shift) & 255);
+                    check(std::abs(value - static_cast<int>(std::lround(expected[channel] * 255))) <= 1,
+                          "GPU colour or alpha interpolation differed from CPU sampling.");
+                }
+            }
+        }
+    }
+    UIManager ui(grid.GetSnapshot()->GetOptions(), colorMaps);
+    {
+        ImGradientHDRState widget{};
+        ImGradientHDRTemporaryState temporaryState;
+        for (int i = 0; i < 8; ++i) {
+            const float p = static_cast<float>(i) / 16.0F;
+            check(widget.AddColorMarker(p, {p, p, p}, 1.0F) && widget.AddAlphaMarker(p, p),
+                  "Could not initialize widget stops.");
+        }
+        ImVec2 origin;
+        float width = 0;
+        const auto frame = [&] {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(20, 20), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(800, 200), ImGuiCond_Always);
+            ImGui::Begin("Gradient capacity test");
+            origin = ImGui::GetCursorScreenPos();
+            width = ImGui::GetContentRegionAvail().x - 10.0F;
+            ImGradientHDR(123, widget, temporaryState);
+            ImGui::End();
+            ImGui::Render();
+        };
+        frame();
+        const auto click = [&](float y) {
+            auto& io = ImGui::GetIO();
+            io.AddMousePosEvent(origin.x + width * 0.75F, origin.y + y);
+            frame();
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            frame();
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            frame();
+        };
+        click(5.0F);
+        click(50.0F);
+        check(widget.AlphaCount == 9 && widget.ColorCount == 9,
+              "The gradient widget did not accept colour and alpha clicks beyond eight stops: " +
+              std::to_string(widget.ColorCount) + " colours, " +
+              std::to_string(widget.AlphaCount) + " alphas.");
+    }
+    UIManagerTestAccess::loadColorMapEditor(ui, "many.map");
+    auto& state = UIManagerTestAccess::gradientState(ui);
+    check(MarkerMax == 64 && state.ColorCount == 50 && state.AlphaCount == 2,
+          "Editor did not preserve all 50 colours and independent alpha capacity.");
+    for (int i = 0; i < 62; ++i) {
+        const float p = static_cast<float>(i + 1) / 63.0F;
+        check(state.AddAlphaMarker(p, p), "Could not add an alpha stop within the capacity.");
+    }
+    check(state.AlphaCount == 64 && !state.AddAlphaMarker(0.5F, 0.5F),
+          "Alpha stop capacity was not enforced at 64.");
+    for (int i = 0; i < 14; ++i) {
+        const float p = (static_cast<float>(i) + 0.5F) / 50.0F;
+        check(state.AddColorMarker(p, {p, 1.0F - p, 0.5F}, 1.0F),
+              "Could not add a colour stop within the capacity.");
+    }
+    check(state.ColorCount == 64 && !state.AddColorMarker(0.5F, {1, 1, 1}, 1),
+          "Colour stop capacity was not enforced at 64.");
+
+    UIManagerTestAccess::loadColorMapEditor(ui, "maximum.map");
+    check(state.ColorCount == 64 && state.AlphaCount == 2,
+          "A maximum-size map did not load completely.");
+    for (int i = 0; i < 62; ++i) {
+        const float p = static_cast<float>(i + 1) / 63.0F;
+        check(state.AddAlphaMarker(p, p), "Could not add an alpha marker.");
+    }
+    check(UIManagerTestAccess::saveColorMapEditor(ui, grid, renderer),
+          "Saving a 64-stop colour map failed: " + UIManagerTestAccess::legendError(ui));
+    UIManagerTestAccess::loadColorMapEditor(ui, "maximum.map");
+    check(state.ColorCount == 64 && state.AlphaCount == 64,
+          "Saving and reloading a maximum-size map discarded stops.");
+    try {
+        UIManagerTestAccess::loadColorMapEditor(ui, "too-many.map");
+        throw std::runtime_error("An oversized map was accepted.");
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()).find("at most 64") != std::string_view::npos,
+              "Oversized map did not report the editor limit.");
+    }
+    check(state.ColorCount == 64 && state.AlphaCount == 64,
+          "Rejecting an oversized map changed the current editor state.");
+    const auto closeMap = ColorMap::Create({
+        {-32767.0F, 0, 0, 0}, {0, 0.1F, 0.2F, 0.3F},
+        {0.0001F, 0.2F, 0.3F, 0.4F}, {32767.0F, 1, 1, 1}});
+    closeMap.Save(colorMaps / "close.map");
+    try {
+        UIManagerTestAccess::loadColorMapEditor(ui, "close.map");
+        throw std::runtime_error("A map with unrepresentable stop positions was accepted.");
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()).find("too close") != std::string_view::npos,
+              "Unrepresentable stop positions were not reported.");
+    }
+    check(state.ColorCount == 64, "Rejecting close stops changed the current editor state.");
+
+    UIManagerTestAccess::loadColorMapEditor(ui, "many.map");
+    const auto original = ColorMap::Load(colorMaps / "many.map");
+    check(UIManagerTestAccess::saveColorMapEditor(ui, grid, renderer),
+          "Saving a 50-stop colour map failed: " + UIManagerTestAccess::legendError(ui));
+    const auto saved = ColorMap::Load(colorMaps / "many.map");
+    check(saved.GetStops().size() == 50, "Saving a colour map discarded stops.");
+    for (std::size_t i = 0; i < saved.GetStops().size(); ++i) {
+        for (glm::length_t j = 0; j < 4; ++j) {
+            const float tolerance = j == 0 ? 0.01F : 0.00001F;
+            check(std::abs(saved.GetStops()[i][j] - original.GetStops()[i][j]) < tolerance,
+                  "Saving a 50-stop colour map changed a stop.");
+        }
+    }
+    const auto alphaMap = ColorMap::Create(
+        {{-32767, 1, 0, 0}, {32767, 0, 0, 1}},
+        {{-20000, 0.1F}, {5000, 0.8F}, {30000, 0.4F}});
+    alphaMap.Save(colorMaps / "independent.map");
+    UIManagerTestAccess::loadColorMapEditor(ui, "independent.map");
+    check(state.ColorCount == 2 && state.AlphaCount == 3,
+          "The editor did not restore independent alpha markers.");
+    check(UIManagerTestAccess::saveColorMapEditor(ui, grid, renderer),
+          "Saving independent alpha markers failed: " + UIManagerTestAccess::legendError(ui));
+    const auto alphaSaved = ColorMap::Load(colorMaps / "independent.map");
+    check(alphaSaved.GetAlphaStops().size() == 3, "Saving discarded alpha markers.");
+    for (std::size_t i = 0; i < alphaSaved.GetAlphaStops().size(); ++i) {
+        check(std::abs(alphaSaved.GetAlphaStops()[i].x - alphaMap.GetAlphaStops()[i].x) < 0.01F &&
+              std::abs(alphaSaved.GetAlphaStops()[i].y - alphaMap.GetAlphaStops()[i].y) < 0.00001F,
+              "Saving changed an alpha marker.");
+    }
+    state.Alphas[1].Position = state.Alphas[0].Position;
+    check(!UIManagerTestAccess::saveColorMapEditor(ui, grid, renderer),
+          "Invalid alpha positions were accepted by Save.");
+    check(ColorMap::Load(colorMaps / "independent.map").GetAlphaStops().size() == 3,
+          "Failed alpha save overwrote the existing colour map.");
 }
 
 void testMemoryStatusBarWithDriver() {
@@ -1627,7 +1870,7 @@ void testLayerDisplayControls() {
 
 void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly = false,
                 bool editBufferDragOnly = false, bool affineOnly = false,
-                bool layerExportOnly = false, bool gpuBackend = false) {
+                bool layerExportOnly = false, bool gpuBackend = false, bool realRenderer = false) {
     const GlfwSession glfw;
     const auto window = createTestWindow();
     GlobeRenderer renderer(std::filesystem::path(OSWALD_RESOURCE_DIR) / "shaders");
@@ -1639,11 +1882,44 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     ui.SetBrushScriptDirectory(OSWALD_BRUSH_SCRIPT_DIR);
     const ImGuiSession imgui;
     const TemporaryDirectory temporary;
-    const FileDialogTextures textures;
+    std::optional<MockFileDialogTextures> textures;
+    if (!realRenderer) textures.emplace();
+    struct Backend {
+        bool active;
+        std::unique_ptr<FileDialogTextures> textures;
+        explicit Backend(bool enabled) : active(enabled) {
+            if (active) {
+                check(ImGui_ImplOpenGL3_Init("#version 450 core"), "Cannot initialize ImGui renderer.");
+                textures = std::make_unique<FileDialogTextures>();
+                auto& picker = ifd::FileDialog::Instance();
+                std::array<std::uint8_t, 4> pixel{255, 255, 255, 255};
+                const auto handle = picker.CreateTexture(pixel.data(), 1, 1, 1);
+                const auto texture = static_cast<GLuint>(reinterpret_cast<std::uintptr_t>(handle));
+                picker.DeleteTexture(handle);
+                check(glIsTexture(texture), "File dialog texture was deleted before rendering.");
+                textures->Flush();
+                check(!glIsTexture(texture), "File dialog texture was not deleted after rendering.");
+            }
+        }
+        ~Backend() {
+            if (active) {
+                textures.reset();
+                ImGui_ImplOpenGL3_Shutdown();
+            }
+        }
+    } backend(realRenderer);
     auto frame = [&] {
+        if (realRenderer) ImGui_ImplOpenGL3_NewFrame();
         ImGui::NewFrame();
         check(!ui.Render(grid, renderer), "Dialog unexpectedly requested application exit.");
+        if (realRenderer) renderer.Draw(256, 256);
         ImGui::Render();
+        if (realRenderer) {
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            check(glGetError() == GL_NO_ERROR, "File dialog rendering generated an OpenGL error.");
+            backend.textures->Flush();
+            check(glGetError() == GL_NO_ERROR, "File dialog texture cleanup generated an OpenGL error.");
+        }
         const bool computing = UIManagerTestAccess::filterBusy(ui) || UIManagerTestAccess::gpuBusy(ui) ||
                               UIManagerTestAccess::stampBusy(ui) || UIManagerTestAccess::stampAssetsBusy(ui);
         UIManagerTestAccess::awaitEdit(ui, grid, renderer);
@@ -3220,6 +3496,22 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
           "Selecting a compatible raster did not close the dialog.");
     check(grid.GetSnapshot()->GetVertices()[0].elevation == 32767.0F,
           "Selected raster did not update grid elevations.");
+    if (realRenderer) {
+        if (const char* path = std::getenv("OSWALD_TEST_RASTER"); path && *path) {
+            const auto expected = ElevationRaster::Load(path).SampleElevations(*grid.GetSnapshot());
+            if (gpuBackend) UIManagerTestAccess::gpuImport(ui, grid, path);
+            else UIManagerTestAccess::cpuImport(ui, grid, path);
+            frame();
+            frame();
+            const auto& vertices = grid.GetSnapshot()->GetVertices();
+            check(vertices.size() == expected.size(), "Imported raster has an incorrect vertex count.");
+            for (std::size_t i = 0; i < vertices.size(); ++i) {
+                check(std::abs(vertices[i].elevation - expected[i]) < 0.1F,
+                      "Imported raster values differ from CPU sampling.");
+            }
+        }
+        return;
+    }
     const auto paintedSnapshot = grid.GetSnapshot();
     selectMenuItem(0, 6, "Settings...");
     auto* settings = ImGui::FindWindowByName("Settings");
@@ -6772,6 +7064,7 @@ void testOperationsService() {
 } // namespace
 
 int main(int argc, char** argv) {
+    InitializeApplicationResourcesDirectory(std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets");
     const bool dataValueOnly = argc == 2 && std::string_view(argv[1]) == "--data-value";
     const bool pythonEditorOnly = argc == 2 && std::string_view(argv[1]) == "--python-editor";
     const bool pathPickerOnly = argc == 2 && std::string_view(argv[1]) == "--path-picker";
@@ -6792,7 +7085,13 @@ int main(int argc, char** argv) {
     const bool backgroundStampsOnly = argc == 2 && std::string_view(argv[1]) == "--background-stamps";
     const bool backgroundPasteOnly = argc == 2 && std::string_view(argv[1]) == "--background-paste";
     const bool backgroundGpuOnly = argc == 2 && std::string_view(argv[1]) == "--background-gpu";
-    const bool gpuDialogsOnly = argc == 2 && std::string_view(argv[1]) == "--gpu-dialogs";
+    const bool rasterDialogGl = argc == 2 &&
+        (std::string_view(argv[1]) == "--raster-dialog-gl" ||
+         std::string_view(argv[1]) == "--raster-dialog-gl-gpu");
+    const bool colorMapStopsOnly = argc == 2 && std::string_view(argv[1]) == "--colourmap-stops";
+    const bool gpuDialogsOnly = argc == 2 &&
+        (std::string_view(argv[1]) == "--gpu-dialogs" ||
+         std::string_view(argv[1]) == "--raster-dialog-gl-gpu");
     const bool layerExportOnly = argc == 2 && std::string_view(argv[1]) == "--layer-export";
     const bool layerBordersOnly = argc == 2 && std::string_view(argv[1]) == "--layer-borders";
     const bool layerNamesOnly = argc == 2 && std::string_view(argv[1]) == "--layer-names";
@@ -6811,7 +7110,9 @@ int main(int argc, char** argv) {
                         layerNamesOnly ? "Layer names" :
                         layerControlsOnly ? "Layer controls" : "Raster file dialog";
     try {
-        if (valueMappingOnly) {
+        if (colorMapStopsOnly) {
+            testColorMapStopCapacity();
+        } else if (valueMappingOnly) {
             testValueMappingDialog();
         } else if (dataValueOnly) {
             testAutomationDataValue();
@@ -6850,7 +7151,7 @@ int main(int argc, char** argv) {
             testMemoryStatusBarWithDriver();
         } else {
             testDialog(densityOnly, stampOnly, brushScrollOnly, editBufferDragOnly, affineOnly,
-                       layerExportOnly, gpuDialogsOnly);
+                       layerExportOnly, gpuDialogsOnly, rasterDialogGl);
         }
         std::cout << suite << " tests passed.\n";
         return 0;

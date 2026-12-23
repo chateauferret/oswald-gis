@@ -1,0 +1,30 @@
+// ImGradientHDR.cpp
+
+bool ImGradientHDR(...)
+{
+    // ... existing code ...
+
+    if (/* some condition for alpha result */)
+    {
+        // ... existing code ...
+
+-       if (!resultAlpha.isHovered && ImGui::IsMouseClicked(0))
++       if (!resultAlpha.isHovered && ImGui::IsMouseDoubleClicked(0))
+        {
+            // ... handle the double-click for resultAlpha ...
+        }
+    }
+
+    if (/* some condition for color result */)
+    {
+        // ... existing code ...
+
+-       if (!resultColor.isHovered && ImGui::IsMouseClicked(0))
++       if (!resultColor.isHovered && ImGui::IsMouseDoubleClicked(0))
+        {
+            // ... handle the double-click for resultColor ...
+        }
+    }
+
+    // ... existing code ...
+}

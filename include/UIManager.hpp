@@ -15,6 +15,7 @@
 #include "PlanetDialog.hpp"
 #include "CameraController.hpp"
 #include "OperationsService.hpp"
+#include <ImGradientHDR.h>
 
 #include <filesystem>
 #include <array>
@@ -290,6 +291,12 @@ private:
     void RenameLayer(SphericalGrid& grid, ElevationLayer& layer, const std::string& name);
     void ApplyActiveLayerColorMaps(SphericalGrid& grid, GlobeRenderer& renderer);
     const ColorMap& GetColorMap(const std::string& name);
+    bool SaveColorMapEditor(SphericalGrid& grid, GlobeRenderer& renderer);
+    bool CancelColorMapEditor(SphericalGrid& grid, GlobeRenderer& renderer);
+    void OpenColorMapEditor(const std::string& name = "");
+    void LoadColorMapEditor(const std::string& name);
+    void RefreshColorMapEditorPreview(SphericalGrid& grid, GlobeRenderer& renderer);
+    void RenderColorMapEditor(SphericalGrid& grid, GlobeRenderer& renderer);
     void ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
                            const glm::mat4& modelMatrix, float zoom);
     void RenderHoverReadout(const SphericalGrid& grid, const glm::mat4& modelMatrix, float zoom);
@@ -579,6 +586,14 @@ private:
     std::string selectionColorMapName_ = "grayscale.map";
     std::string legendError_;
     bool legendErrorOpen_ = false;
+    bool colorMapEditorOpen_ = false;
+    bool colorMapEditorDirty_ = false;
+    std::string colorMapEditorStatus_;
+    std::string colorMapEditorName_;
+    std::string colorMapEditorOriginalName_;
+    std::array<char, 128> colorMapEditorNameBuffer_{};
+    ImGradientHDRState colorMapGradientState_;
+    ImGradientHDRTemporaryState colorMapGradientTemporary_;
     bool layerDialogOpen_ = false;
     bool deleteLayerDialogOpen_ = false;
     std::array<char, 128> newLayerName_{};

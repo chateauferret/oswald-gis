@@ -3305,6 +3305,420 @@ const ColorMap& UIManager::GetColorMap(const std::string& name) {
     return inserted->second;
 }
 
+void UIManager::OpenColorMapEditor(const std::string& name) {
+    colorMapEditorStatus_.clear();
+    std::string initial = name;
+    if (initial.empty()) {
+        if (!colorMapName_.empty()) initial = colorMapName_;
+        else initial = "default.map";
+    }
+    if (!initial.empty()) LoadColorMapEditor(initial);
+    colorMapEditorOpen_ = true;
+}
+
+void UIManager::LoadColorMapEditor(const std::string& name) {
+    colorMapEditorStatus_.clear();
+    colorMapEditorName_ = name;
+    colorMapEditorOriginalName_ = name;
+    colorMapEditorNameBuffer_ = {};
+    std::copy_n(name.c_str(), std::min(name.size(), colorMapEditorNameBuffer_.size() - 1),
+                colorMapEditorNameBuffer_.begin());
+    colorMapGradientState_.ColorCount = 0;
+    colorMapGradientState_.AlphaCount = 0;
+    colorMapGradientTemporary_ = ImGradientHDRTemporaryState{};
+    colorMapEditorDirty_ = false;
+
+    if (colorMapDirectory_.empty()) {
+        throw std::runtime_error("No colour map directory configured.");
+    }
+    const auto map = ColorMap::Load(colorMapDirectory_ / name);
+    const auto stops = map.GetStops();
+
+    std::vector<std::size_t> indices;
+    indices.reserve(std::min<std::size_t>(stops.size(), MarkerMax));
+    if (stops.size() <= MarkerMax) {
+        for (std::size_t i = 0; i < stops.size(); ++i) indices.push_back(i);
+    } else {
+        for (int i = 0; i < MarkerMax; ++i) {
+            indices.push_back(static_cast<std::size_t>(i) * (stops.size() - 1) /
+                              static_cast<std::size_t>(MarkerMax - 1));
+        }
+    }
+    for (const auto index : indices) {
+        const auto& stop = stops[index];
+        const float position = (stop.x + 32767.0F) / 65534.0F;
+        colorMapGradientState_.AddColorMarker(position,
+            {stop.y, stop.z, stop.w}, 1.0F);
+        colorMapGradientState_.AddAlphaMarker(position, 1.0F);
+    }
+}
+
+void UIManager::RefreshColorMapEditorPreview(SphericalGrid& grid, GlobeRenderer& renderer) {
+    if (colorMapEditorName_.empty()) return;
+
+    std::vector<glm::vec4> stops;
+    stops.reserve(colorMapGradientState_.ColorCount + 2);
+    for (int i = 0; i < colorMapGradientState_.ColorCount; ++i) {
+        const auto& marker = colorMapGradientState_.Colors[i];
+        const float elevation = -32767.0F + marker.Position * 65534.0F;
+        const float r = std::clamp(marker.Color[0] * marker.Intensity, 0.0F, 1.0F);
+        const float g = std::clamp(marker.Color[1] * marker.Intensity, 0.0F, 1.0F);
+        const float b = std::clamp(marker.Color[2] * marker.Intensity, 0.0F, 1.0F);
+        if (!stops.empty() && std::abs(stops.back().x - elevation) < 0.0001F) continue;
+        stops.emplace_back(elevation, r, g, b);
+    }
+    if (stops.empty() || stops.front().x > -32767.0F) {
+        const glm::vec4 end = stops.empty() ? glm::vec4(-32767.0F, 0.0F, 0.0F, 0.0F)
+                                            : stops.front();
+        stops.insert(stops.begin(), glm::vec4(-32767.0F, end.y, end.z, end.w));
+    } else if (stops.front().x < -32767.0F) {
+        stops.front().x = -32767.0F;
+    }
+    if (stops.back().x < 32767.0F) {
+        stops.emplace_back(32767.0F, stops.back().y, stops.back().z, stops.back().w);
+    } else if (stops.back().x > 32767.0F) {
+        stops.back().x = 32767.0F;
+    }
+
+    try {
+        auto map = ColorMap::Create(std::move(stops));
+        colorMapCache_.insert_or_assign(colorMapEditorName_, std::move(map));
+        const auto& cached = GetColorMap(colorMapEditorName_);
+        for (const auto& layer : grid.GetLayers()) {
+            if (std::string(layer->GetColorMap()) == colorMapEditorName_) {
+                renderer.RefreshColorMap(cached, false);
+            }
+            if (std::string(layer->GetSelectionColorMap()) == colorMapEditorName_) {
+                renderer.RefreshColorMap(cached, true);
+            }
+        }
+        if (densityColorMapConfigured_ && densityColorMapName_ == colorMapEditorName_) {
+            renderer.SetDensityColorMap(cached);
+        }
+        if (grid.HasActiveLayer()) {
+            if (std::string(grid.GetActiveLayer().GetColorMap()) == colorMapEditorName_) {
+                renderer.SetColorMap(cached);
+            }
+            if (std::string(grid.GetActiveLayer().GetSelectionColorMap()) == colorMapEditorName_) {
+                renderer.SetSelectionColorMap(cached);
+            }
+        }
+        SyncLayerStack(grid, renderer);
+    } catch (const std::exception& error) {
+        legendError_ = error.what();
+        legendErrorOpen_ = true;
+    }
+}
+
+bool UIManager::CancelColorMapEditor(SphericalGrid& grid, GlobeRenderer& renderer) {
+    try {
+        const std::string name = colorMapEditorOriginalName_.empty()
+            ? colorMapEditorName_ : colorMapEditorOriginalName_;
+        if (name.empty()) throw std::runtime_error("No colour map is selected.");
+        auto restored = ColorMap::Load(colorMapDirectory_ / name);
+        colorMapCache_.insert_or_assign(name, std::move(restored));
+        const auto& cached = GetColorMap(name);
+        for (const auto& layer : grid.GetLayers()) {
+            if (std::string(layer->GetColorMap()) == name)
+                renderer.RefreshColorMap(cached, false);
+            if (std::string(layer->GetSelectionColorMap()) == name)
+                renderer.RefreshColorMap(cached, true);
+        }
+        if (densityColorMapConfigured_ && densityColorMapName_ == name)
+            renderer.SetDensityColorMap(cached);
+        if (grid.HasActiveLayer()) {
+            if (std::string(grid.GetActiveLayer().GetColorMap()) == name)
+                renderer.SetColorMap(cached);
+            if (std::string(grid.GetActiveLayer().GetSelectionColorMap()) == name)
+                renderer.SetSelectionColorMap(cached);
+        }
+        LoadColorMapEditor(name);
+        SyncLayerStack(grid, renderer);
+        colorMapEditorDirty_ = false;
+        return true;
+    } catch (const std::exception& error) {
+        colorMapEditorStatus_ = "Cancel failed";
+        legendError_ = error.what();
+        legendErrorOpen_ = true;
+        return false;
+    }
+}
+
+bool UIManager::SaveColorMapEditor(SphericalGrid& grid, GlobeRenderer& renderer) {
+    try {
+        RefreshColorMapEditorPreview(grid, renderer);
+        std::string name(colorMapEditorNameBuffer_.data());
+        if (name.empty()) throw std::runtime_error("Colour map file name cannot be empty.");
+        if (name.find('/') != std::string::npos || name.find("\\") != std::string::npos)
+            throw std::runtime_error("Colour map file name cannot contain a path.");
+        if (!name.ends_with(".map")) name += ".map";
+        const auto path = colorMapDirectory_ / name;
+        const auto found = colorMapCache_.find(colorMapEditorName_);
+        if (found == colorMapCache_.end())
+            throw std::runtime_error("The edited colour map is not loaded.");
+        found->second.Save(path);
+        auto saved = ColorMap::Load(path);
+        colorMapCache_.insert_or_assign(name, std::move(saved));
+        const auto& cached = GetColorMap(name);
+        if (densityColorMapConfigured_ && densityColorMapName_ == name)
+            renderer.SetDensityColorMap(cached);
+        for (const auto& layer : grid.GetLayers()) {
+            if (std::string(layer->GetColorMap()) == name)
+                renderer.RefreshColorMap(cached, false);
+            if (std::string(layer->GetSelectionColorMap()) == name)
+                renderer.RefreshColorMap(cached, true);
+        }
+        if (grid.HasActiveLayer()) {
+            if (std::string(grid.GetActiveLayer().GetColorMap()) == name)
+                renderer.SetColorMap(cached);
+            if (std::string(grid.GetActiveLayer().GetSelectionColorMap()) == name)
+                renderer.SetSelectionColorMap(cached);
+        }
+        if (name != colorMapEditorName_) {
+            colorMapEditorName_ = name;
+            colorMapEditorNameBuffer_ = {};
+            std::copy_n(name.c_str(), std::min(name.size(), colorMapEditorNameBuffer_.size() - 1),
+                        colorMapEditorNameBuffer_.begin());
+        }
+        colorMapEditorOriginalName_ = name;
+        SyncLayerStack(grid, renderer);
+        colorMapEditorDirty_ = false;
+        colorMapEditorStatus_ = "Saved " + name + ".";
+        return true;
+    } catch (const std::exception& error) {
+        colorMapEditorStatus_ = "Save failed";
+        legendError_ = error.what();
+        legendErrorOpen_ = true;
+        return false;
+    }
+}
+
+void UIManager::RenderColorMapEditor(SphericalGrid& grid, GlobeRenderer& renderer) {
+    if (colorMapEditorOpen_) {
+        ImGui::OpenPopup("Colourmap Editor");
+        colorMapEditorOpen_ = false;
+    }
+    if (ImGui::BeginPopupModal("Colourmap Editor", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (colorMapDirectory_.empty()) {
+            ImGui::TextDisabled("No colour map directory configured");
+        } else {
+            std::vector<std::filesystem::path> maps;
+            try {
+                for (const auto& entry : std::filesystem::directory_iterator(colorMapDirectory_)) {
+                    if (entry.is_regular_file() && entry.path().extension() == ".map") {
+                        maps.push_back(entry.path());
+                    }
+                }
+                std::sort(maps.begin(), maps.end());
+                if (ImGui::BeginCombo("Colour map", colorMapEditorName_.c_str())) {
+                    for (const auto& path : maps) {
+                        const auto name = path.filename().string();
+                        if (ImGui::Selectable(name.c_str(), name == colorMapEditorName_)) {
+                            try { LoadColorMapEditor(name); }
+                            catch (const std::exception& error) {
+                                legendError_ = error.what();
+                                legendErrorOpen_ = true;
+                            }
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            } catch (const std::exception& error) {
+                ImGui::TextWrapped("%s", error.what());
+            }
+
+            ImGui::SetNextItemWidth(260.0F);
+            ImGui::InputText("File name", colorMapEditorNameBuffer_.data(),
+                             colorMapEditorNameBuffer_.size());
+            if (!colorMapEditorStatus_.empty()) {
+                ImGui::TextDisabled("%s", colorMapEditorStatus_.c_str());
+            }
+
+            const ImVec2 gradientOrigin = ImGui::GetCursorScreenPos();
+            const float gradientWidth = std::max(1.0F,
+                ImGui::GetContentRegionAvail().x - 10.0F);
+            const float topHalfHeight = 25.0F;
+            const ImVec2 mouse = ImGui::GetIO().MousePos;
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                if (mouse.x >= gradientOrigin.x && mouse.x <= gradientOrigin.x + gradientWidth) {
+                    const float position = std::clamp((mouse.x - gradientOrigin.x) / gradientWidth,
+                                                      0.0F, 1.0F);
+                    if (mouse.y >= gradientOrigin.y &&
+                        mouse.y < gradientOrigin.y + topHalfHeight) {
+                        const int countBefore = colorMapGradientState_.AlphaCount;
+                        const float alpha = colorMapGradientState_.GetAlpha(position);
+                        colorMapGradientState_.AddAlphaMarker(position, alpha);
+                        if (colorMapGradientState_.AlphaCount != countBefore) {
+                            colorMapEditorDirty_ = true;
+                            colorMapEditorStatus_ = "Unsaved changes";
+                            RefreshColorMapEditorPreview(grid, renderer);
+                        }
+                    } else if (mouse.y >= gradientOrigin.y + topHalfHeight &&
+                               mouse.y <= gradientOrigin.y + 50.0F) {
+                        const int countBefore = colorMapGradientState_.ColorCount;
+                        const auto color = colorMapGradientState_.GetColorAndIntensity(position);
+                        colorMapGradientState_.AddColorMarker(position,
+                                                              {color[0], color[1], color[2]},
+                                                              color[3]);
+                        if (colorMapGradientState_.ColorCount != countBefore) {
+                            colorMapEditorDirty_ = true;
+                            colorMapEditorStatus_ = "Unsaved changes";
+                            RefreshColorMapEditorPreview(grid, renderer);
+                        }
+                    }
+                }
+            }
+
+            if (ImGradientHDR(reinterpret_cast<int32_t>(0x434D4150),
+                              colorMapGradientState_, colorMapGradientTemporary_, true)) {
+                colorMapEditorDirty_ = true;
+                colorMapEditorStatus_ = "Unsaved changes";
+                RefreshColorMapEditorPreview(grid, renderer);
+            }
+
+            if (colorMapGradientTemporary_.selectedMarkerType == ImGradientHDRMarkerType::Color) {
+                auto* marker = colorMapGradientState_.GetColorMarker(
+                    colorMapGradientTemporary_.selectedIndex);
+                if (marker) {
+                    float elevation = -32767.0F + marker->Position * 65534.0F;
+                    if (ImGui::DragFloat("Elevation", &elevation, 16.0F, -32767.0F, 32767.0F, "%.1f")) {
+                        marker->Position = std::clamp((elevation + 32767.0F) / 65534.0F, 0.0F, 1.0F);
+                        colorMapEditorDirty_ = true;
+                        colorMapEditorStatus_ = "Unsaved changes";
+                        RefreshColorMapEditorPreview(grid, renderer);
+                    }
+                    if (ImGui::ColorEdit3("Colour", marker->Color.data())) {
+                        colorMapEditorDirty_ = true;
+                        colorMapEditorStatus_ = "Unsaved changes";
+                        RefreshColorMapEditorPreview(grid, renderer);
+                    }
+                    if (ImGui::SliderFloat("Intensity", &marker->Intensity, 0.0F, 4.0F)) {
+                        colorMapEditorDirty_ = true;
+                        colorMapEditorStatus_ = "Unsaved changes";
+                        RefreshColorMapEditorPreview(grid, renderer);
+                    }
+                    if (ImGui::Button("Remove selected colour stop") &&
+                        colorMapGradientState_.ColorCount > 2) {
+                        colorMapGradientState_.RemoveColorMarker(
+                            colorMapGradientTemporary_.selectedIndex);
+                        colorMapGradientTemporary_.selectedMarkerType = ImGradientHDRMarkerType::Unknown;
+                        colorMapGradientTemporary_.selectedIndex = -1;
+                        colorMapEditorDirty_ = true;
+                        colorMapEditorStatus_ = "Unsaved changes";
+                        RefreshColorMapEditorPreview(grid, renderer);
+                    }
+                }
+            } else if (colorMapGradientTemporary_.selectedMarkerType == ImGradientHDRMarkerType::Alpha) {
+                auto* marker = colorMapGradientState_.GetAlphaMarker(
+                    colorMapGradientTemporary_.selectedIndex);
+                if (marker && ImGui::SliderFloat("Alpha", &marker->Alpha, 0.0F, 1.0F)) {
+                    colorMapEditorDirty_ = true;
+                    colorMapEditorStatus_ = "Unsaved changes";
+                }
+            }
+
+            const auto cancelEditor = [&]() {
+                try {
+                    const std::string name = colorMapEditorOriginalName_.empty()
+                        ? colorMapEditorName_ : colorMapEditorOriginalName_;
+                    if (name.empty()) throw std::runtime_error("No colour map is selected.");
+                    auto restored = ColorMap::Load(colorMapDirectory_ / name);
+                    colorMapCache_.insert_or_assign(name, std::move(restored));
+                    const auto& cached = GetColorMap(name);
+                    for (const auto& layer : grid.GetLayers()) {
+                        if (std::string(layer->GetColorMap()) == name)
+                            renderer.RefreshColorMap(cached, false);
+                        if (std::string(layer->GetSelectionColorMap()) == name)
+                            renderer.RefreshColorMap(cached, true);
+                    }
+                    if (densityColorMapConfigured_ && densityColorMapName_ == name)
+                        renderer.SetDensityColorMap(cached);
+                    if (grid.HasActiveLayer()) {
+                        if (std::string(grid.GetActiveLayer().GetColorMap()) == name)
+                            renderer.SetColorMap(cached);
+                        if (std::string(grid.GetActiveLayer().GetSelectionColorMap()) == name)
+                            renderer.SetSelectionColorMap(cached);
+                    }
+                    LoadColorMapEditor(name);
+                    SyncLayerStack(grid, renderer);
+                    colorMapEditorDirty_ = false;
+                    ImGui::CloseCurrentPopup();
+                } catch (const std::exception& error) {
+                    colorMapEditorStatus_ = "Cancel failed";
+                    legendError_ = error.what();
+                    legendErrorOpen_ = true;
+                }
+            };
+
+            if (ImGui::Button("OK")) {
+                colorMapEditorDirty_ = false;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Save")) {
+                try {
+                    RefreshColorMapEditorPreview(grid, renderer);
+                    std::string name(colorMapEditorNameBuffer_.data());
+                    if (name.empty()) throw std::runtime_error("Colour map file name cannot be empty.");
+                    if (name.find('/') != std::string::npos || name.find("\\") != std::string::npos) {
+                        throw std::runtime_error("Colour map file name cannot contain a path.");
+                    }
+                    if (!name.ends_with(".map")) name += ".map";
+                    const auto path = colorMapDirectory_ / name;
+                    auto found = colorMapCache_.find(colorMapEditorName_);
+                    if (found == colorMapCache_.end()) {
+                        found = colorMapCache_.emplace(colorMapEditorName_,
+                            ColorMap::Load(colorMapDirectory_ / colorMapEditorName_)).first;
+                    }
+                    found->second.Save(path);
+                    colorMapCache_.insert_or_assign(name, ColorMap::Load(path));
+                    if (densityColorMapConfigured_ && densityColorMapName_ == name) {
+                        renderer.SetDensityColorMap(GetColorMap(name));
+                    }
+                    if (name != colorMapEditorName_) {
+                        colorMapEditorName_ = name;
+                        std::copy_n(name.c_str(), std::min(name.size(), colorMapEditorNameBuffer_.size() - 1),
+                                    colorMapEditorNameBuffer_.begin());
+                        colorMapEditorNameBuffer_[std::min(name.size(), colorMapEditorNameBuffer_.size() - 1)] = '\0';
+                    }
+                    for (const auto& layer : grid.GetLayers()) {
+                        if (std::string(layer->GetColorMap()) == name) {
+                            renderer.RefreshColorMap(GetColorMap(name), false);
+                        }
+                        if (std::string(layer->GetSelectionColorMap()) == name) {
+                            renderer.RefreshColorMap(GetColorMap(name), true);
+                        }
+                    }
+                    if (grid.HasActiveLayer()) {
+                        if (std::string(grid.GetActiveLayer().GetColorMap()) == name) {
+                            renderer.SetColorMap(GetColorMap(name));
+                        }
+                        if (std::string(grid.GetActiveLayer().GetSelectionColorMap()) == name) {
+                            renderer.SetSelectionColorMap(GetColorMap(name));
+                        }
+                    }
+                    SyncLayerStack(grid, renderer);
+                    colorMapEditorDirty_ = false;
+                    colorMapEditorOriginalName_ = name;
+                    colorMapEditorStatus_ = "Saved " + name + ".";
+                } catch (const std::exception& error) {
+                    colorMapEditorStatus_ = "Save failed";
+                    legendError_ = error.what();
+                    legendErrorOpen_ = true;
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                if (CancelColorMapEditor(grid, renderer)) {
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+        }
+        ImGui::EndPopup();
+    }
+}
+
 void UIManager::OpenLayerProperties(ElevationLayer& layer) {
     propertiesLayerIdentity_ = layer.GetIdentity();
     propertiesNameEditing_ = false;
@@ -6846,6 +7260,14 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 }
                 ImGui::EndMenu();
             }
+            if (ImGui::MenuItem("Colourmap editor...")) {
+                try {
+                    OpenColorMapEditor(colorMapName_);
+                } catch (const std::exception& error) {
+                    legendError_ = error.what();
+                    legendErrorOpen_ = true;
+                }
+            }
             if (ImGui::MenuItem("Density map", nullptr, densityMapEnabled_)) {
                 densityMapEnabled_ = !densityMapEnabled_;
                 renderer.SetDensityEnabled(densityMapEnabled_);
@@ -6911,6 +7333,15 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 };
                 renderColorMapChoices("Unselected points", true);
                 renderColorMapChoices("Selected points", false);
+                ImGui::Separator();
+                if (ImGui::MenuItem("Colourmap editor...")) {
+                    try {
+                        OpenColorMapEditor(colorMapName_);
+                    } catch (const std::exception& error) {
+                        legendError_ = error.what();
+                        legendErrorOpen_ = true;
+                    }
+                }
                 ImGui::EndMenu();
             }
             ImGui::EndDisabled();
@@ -7289,6 +7720,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     if (!gridFuture_.valid()) {
         RenderProjectDialogs(grid, renderer);
     }
+    RenderColorMapEditor(grid, renderer);
     RenderMacroDialog();
     RenderMacroEditor();
     if (gpuFuture_.valid()) return requestExit;
@@ -7298,6 +7730,8 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     }
     const bool projectModal = ImGui::IsPopupOpen("Project File") ||
         ImGui::IsPopupOpen("Planet") || ImGui::IsPopupOpen("Project Error");
+    const bool colourMapEditorModal = ImGui::IsPopupOpen("Colourmap Editor") ||
+        colorMapEditorOpen_;
     const bool valueSelectionDialog = valueSelectionOpen_ || ImGui::IsPopupOpen("Select By Value");
     RenderValueSelectionDialog(grid, renderer);
     const bool fillFilterDialog = fillFilterOpen_ || ImGui::IsPopupOpen("Fill Filter");
@@ -7350,7 +7784,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         !valueSelectionDialog && !fillFilterDialog && !fillBasinsDialog &&
         !inciseFlowDialog && !precipitonDialog && !thermalWeatheringDialog &&
         !glacialErosionDialog && !cratonicGroovingDialog && !cratonicScourDialog &&
-        !noiseDialog && !optimiseDialog && !projectModal) {
+        !noiseDialog && !optimiseDialog && !projectModal && !colourMapEditorModal) {
         if (!pasteActive_) {
             ImGui::BeginDisabled(automationEditActive_);
             RenderBrushPanel(grid, renderer);
@@ -7383,7 +7817,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         !valueSelectionDialog && !fillFilterDialog && !fillBasinsDialog &&
         !inciseFlowDialog && !precipitonDialog && !thermalWeatheringDialog &&
         !glacialErosionDialog && !cratonicGroovingDialog && !cratonicScourDialog &&
-        !noiseDialog && !optimiseDialog && !projectModal) {
+        !noiseDialog && !optimiseDialog && !projectModal && !colourMapEditorModal) {
         if (pasteActive_) {
             ProcessPasteInput(grid, renderer, modelMatrix, zoom);
         } else {

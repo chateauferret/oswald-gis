@@ -5,12 +5,69 @@
 #include <charconv>
 #include <cmath>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 ColorMap::ColorMap(std::vector<glm::vec4> stops) : stops_(std::move(stops)) {}
+
+ColorMap ColorMap::Create(std::vector<glm::vec4> stops) {
+    if (stops.size() < 2) {
+        throw std::invalid_argument("A colour map needs at least two stops.");
+    }
+    std::sort(stops.begin(), stops.end(), [](const glm::vec4& a, const glm::vec4& b) {
+        return a.x < b.x;
+    });
+    if (stops.front().x != -32767.0F || stops.back().x != 32767.0F) {
+        throw std::invalid_argument("A colour map must span -32767 to +32767.");
+    }
+    for (std::size_t i = 0; i < stops.size(); ++i) {
+        if (!std::isfinite(stops[i].x) || stops[i].x < -32767.0F || stops[i].x > 32767.0F) {
+            throw std::invalid_argument("Colour-map elevations must be finite and in [-32767, +32767].");
+        }
+        for (glm::length_t component = 1; component < 4; ++component) {
+            if (!std::isfinite(stops[i][component]) || stops[i][component] < 0.0F || stops[i][component] > 1.0F) {
+                throw std::invalid_argument("Colour-map RGB components must be finite and in [0, 1].");
+            }
+        }
+        if (i > 0 && stops[i].x <= stops[i - 1].x) {
+            throw std::invalid_argument("Colour-map stop elevations must be strictly increasing.");
+        }
+    }
+    return ColorMap(std::move(stops));
+}
+
+void ColorMap::Save(const std::filesystem::path& path) const {
+    const auto temporary = path.parent_path() / (path.filename().string() + ".tmp");
+    {
+        std::ofstream output(temporary, std::ios::trunc);
+        if (!output) {
+            throw std::runtime_error("Cannot open colour map for writing: " + temporary.string());
+        }
+        output << "# Elevation (nominally feet) and normalized RGB components.\n";
+        output << "# Keep the endpoints -32767 and +32767 for a complete colour map.\n";
+        output << std::setprecision(9);
+        for (const auto& stop : stops_) {
+            output << stop.x << ' '
+                   << stop.y << ' ' << stop.z << ' ' << stop.w << '\n';
+        }
+        if (!output) {
+            throw std::runtime_error("Failed to write colour map: " + temporary.string());
+        }
+    }
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    if (error) {
+        throw std::runtime_error("Cannot replace colour map: " + path.string());
+    }
+    std::filesystem::rename(temporary, path, error);
+    if (error) {
+        std::filesystem::remove(temporary, error);
+        throw std::runtime_error("Cannot replace colour map: " + path.string());
+    }
+}
 
 glm::vec3 ColorMap::Sample(float elevation) const {
     if (!std::isfinite(elevation)) {

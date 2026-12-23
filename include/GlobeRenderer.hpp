@@ -54,6 +54,7 @@ public:
     void SetColorMap(const ColorMap& map);
     void SetSelectionColorMap(const ColorMap& map);
     void SetDensityColorMap(const ColorMap& map);
+    void RefreshColorMap(const ColorMap& map, bool selection = false);
     void SetDensityEnabled(bool enabled);
     bool IsDensityEnabled() const { return densityEnabled_; }
     void SetDensityOpacity(float opacity);

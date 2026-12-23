@@ -9,6 +9,9 @@
 class ColorMap {
 public:
     static ColorMap Load(const std::filesystem::path& path);
+    static ColorMap Create(std::vector<glm::vec4> stops);
+
+    void Save(const std::filesystem::path& path) const;
 
     // Each stop contains elevation (nominally feet), followed by normalized RGB.
     std::span<const glm::vec4> GetStops() const { return stops_; }

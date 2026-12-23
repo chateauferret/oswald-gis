@@ -65,6 +65,17 @@ target_include_directories(imgui_lib PUBLIC
     ${imgui_SOURCE_DIR}/backends
 )
 target_link_libraries(imgui_lib PUBLIC glfw)
+add_library(imgui ALIAS imgui_lib)
+
+FetchContent_Declare(
+    imgradienthdr
+    GIT_REPOSITORY https://github.com/effekseer/ImGradientHDR.git
+    GIT_TAG caf3c488d37f81a572d9674a059b5fe01d605c8d
+    GIT_SHALLOW TRUE
+)
+set(IMGRADIENTHDR_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
+set(IMGRADIENTHDR_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(imgradienthdr)
 
 FetchContent_Declare(
     imgui_color_text_edit
@@ -82,7 +93,6 @@ FetchContent_Declare(
     # The next revision uses the newer ImGui AddPolyline argument order.
     GIT_TAG fb2fc9b745091301f29a1aff2eb03c581858c483
     GIT_SUBMODULES ""
-    PATCH_COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/cmake/imcurve-fixed-viewport.patch"
 )
 FetchContent_MakeAvailable(imcurve)
 
@@ -214,7 +224,7 @@ target_include_directories(oswald_operations PUBLIC include)
 target_link_libraries(oswald_operations PUBLIC oswald_model oswald_view)
 
 add_library(oswald_view STATIC src/GlobeRenderer.cpp src/ComputeContext.cpp)
-target_include_directories(oswald_view PUBLIC include)
+target_include_directories(oswald_view PUBLIC include "${imgradienthdr_SOURCE_DIR}/src")
 target_link_libraries(oswald_view PUBLIC oswald_model glad_gl_core_45)
 
 add_library(oswald_graphics_startup STATIC src/GraphicsStartup.cpp)
@@ -248,6 +258,8 @@ endif()
 set(OSWALD_RESOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/resources")
 configure_file("${imgui_color_text_edit_SOURCE_DIR}/LICENSE"
                "${OSWALD_RESOURCE_DIR}/licenses/ImGuiColorTextEdit.txt" COPYONLY)
+configure_file("${imgradienthdr_SOURCE_DIR}/LICENSE"
+               "${OSWALD_RESOURCE_DIR}/licenses/ImGradientHDR.txt" COPYONLY)
 configure_file("${imfiledialog_pinned_SOURCE_DIR}/LICENSE"
                "${OSWALD_RESOURCE_DIR}/licenses/ImFileDialog.txt" COPYONLY)
 foreach(resource shaders/globe.vert shaders/globe_vertex_only.vert shaders/globe.geom shaders/globe.frag shaders/wire.vert
@@ -278,6 +290,7 @@ endforeach()
 
 add_executable(oswald_gis src/main.cpp src/UIManager.cpp src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp
     src/MemoryStatusBar.cpp)
+target_include_directories(oswald_gis PRIVATE "${imgradienthdr_SOURCE_DIR}/src")
 target_link_libraries(oswald_gis PRIVATE imgui_color_text_edit_lib imfiledialog_lib)
 target_compile_definitions(oswald_gis PRIVATE
     GLFW_INCLUDE_NONE
@@ -297,6 +310,7 @@ target_link_libraries(oswald_gis PRIVATE
     glad_gl_core_45
     glm::glm
     imgui_lib
+    ImGradientHDR::ImGradientHDR
     nanoflann::nanoflann
     OpenGL::GL
     Threads::Threads
@@ -385,8 +399,9 @@ if(BUILD_TESTING)
 
     add_executable(cursor_latency_profile tests/CursorLatencyProfile.cpp src/UIManager.cpp
         src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
+    target_include_directories(cursor_latency_profile PRIVATE src "${imgradienthdr_SOURCE_DIR}/src")
     target_link_libraries(cursor_latency_profile PRIVATE
-        oswald_graphics_startup oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib imgui_color_text_edit_lib imfiledialog_lib glfw Threads::Threads)
+        oswald_graphics_startup oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib imgui_color_text_edit_lib imfiledialog_lib ImGradientHDR::ImGradientHDR glfw Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(cursor_latency_profile PRIVATE oswald_automation_transport)
     endif()
@@ -540,8 +555,8 @@ if(BUILD_TESTING)
 
     add_executable(ui_manager_tests tests/UIManagerTests.cpp src/UIManager.cpp src/ViewportControls.cpp
         src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
-    target_include_directories(ui_manager_tests PRIVATE src)
-    target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib imgui_color_text_edit_lib imfiledialog_lib glfw Threads::Threads)
+    target_include_directories(ui_manager_tests PRIVATE src "${imgradienthdr_SOURCE_DIR}/src")
+    target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_operations oswald_scripting oswald_controller imgui_lib imgui_color_text_edit_lib imfiledialog_lib ImGradientHDR::ImGradientHDR glfw Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(ui_manager_tests PRIVATE oswald_automation_transport)
     endif()
@@ -615,7 +630,7 @@ if(BUILD_TESTING)
     add_test(NAME color_map COMMAND globe_renderer_tests)
     add_test(NAME globe_renderer COMMAND globe_renderer_tests --gpu)
     set_tests_properties(globe_renderer PROPERTIES LABELS gpu TIMEOUT 60)
-    add_test(NAME hill_shading COMMAND globe_renderer_tests --hill-shading)
+    add_test(NAME hill_shading COMMAND globe_renderer_tests --hill_shading)
     set_tests_properties(hill_shading PROPERTIES LABELS gpu TIMEOUT 60)
 
     add_executable(glacial_link_probe tests/GlacialLinkProbe.cpp)

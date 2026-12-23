@@ -932,6 +932,20 @@ void GlobeRenderer::UploadColorMap(const ColorMap& map, GLuint texture) {
     checkGl("Uploading colour map");
 }
 
+void GlobeRenderer::RefreshColorMap(const ColorMap& map, bool selection) {
+    auto& textures = selection ? resources_.layerSelectionColorTextures
+                               : resources_.layerColorTextures;
+    const auto found = textures.find(&map);
+    if (found != textures.end()) {
+        UploadColorMap(map, found->second);
+    }
+    if (selection) {
+        SetSelectionColorMap(map);
+    } else {
+        SetColorMap(map);
+    }
+}
+
 void GlobeRenderer::UpdateTerrainNormals(bool layerStack) {
     if (!hillShadingEnabled_ || (!normalsDirty_ && normalsForLayerStack_ == layerStack)) return;
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);

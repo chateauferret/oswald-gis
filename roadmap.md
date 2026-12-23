@@ -277,11 +277,11 @@ boundaries, script format, and build/test details.
 
 32. **Colourmap editor**. Implement a colourmap editor using the ImGradientHDR library. Save and load colourmaps in the format of the flies in assets/colormaps. If an colormap in use is edited, update the globe display to use the changed colormap. If a colormap assigned to any layer is edited, update the colormap icos for that layer in the layer's panel in the layer list.
 
-33. **Named extents**. On the Select menu, add an item "Save as Extent" and an item "Select Extent". Create a roster (key-value pair store) which holds extents (selections) mapped to their names. Persist and retrieve this roster with the project when saved and opened.
+33. **Named extents**. On the Select menu, add an item "Save selection as extent" and an item "Select extent". Create a roster (key-value pair store) which holds extents (selections) mapped to their names. Persist and retrieve this roster with the project when saved and opened.
 
-   33.1. When "Save as Extent" is invoked, capture a name for the extent and add it to the extents roster.
+   33.1. When "Save as selection extent" is invoked, capture a name for the extent and add it to the extents roster.
 
-   33.2. When "Select Extent" is invoked. bring up a sub-menu listing the extents in the roster; when one is picked, replace any existing selection with that extent.
+   33.2. When "Select extent" is invoked. bring up a sub-menu listing the extents in the roster; when one is picked, replace any existing selection with that extent.
 
    33.3. Place a further item "Manage extents..." on the Select menu. When invoked, this brings up a dialog with a list of the extents in the roster by name, and allows them to be reordered (by dragging) or deleted (with confirmation).
 

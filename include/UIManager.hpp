@@ -48,8 +48,11 @@ struct GLFWwindow;
 
 class UIManager {
 public:
+    enum class StartupChoice { Waiting, NewProject, NewProjectFromMap, OpenProject, CloseOswald };
+
     explicit UIManager(const GridOptions& options,
-                       std::filesystem::path colorMapDirectory = {});
+                       std::filesystem::path colorMapDirectory = {},
+                       bool showSplash = false);
     ~UIManager();
     UIManager(const UIManager&) = delete;
     UIManager& operator=(const UIManager&) = delete;
@@ -59,6 +62,9 @@ public:
 
     bool Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 const glm::mat4& modelMatrix = glm::mat4(1.0F), float zoom = 1.0F);
+    StartupChoice RenderStartup();
+    const GridOptions& GetStartupGridOptions() const { return startupGridOptions_; }
+    void StartStartupAction(StartupChoice choice, SphericalGrid& grid, GlobeRenderer& renderer);
     // The host acquires this gate before capturing operation inputs and releases
     // it only after preparation has stopped and commit/discard has completed.
     // Both calls must run on the UI thread, between frames.
@@ -94,6 +100,28 @@ private:
     friend class BrushStrokeCommand;
     friend class CursorLatencyProfileAccess;
     friend class UIManagerTestAccess;
+
+    enum class SplashAction { None, Planet, OpenProject, OpenRaster };
+    void RenderSplashPanel();
+    void RenderSplashBackground();
+    void RenderAboutPanel();
+    void ResetSplash();
+    void CompleteSplashAction();
+    bool splashOpen_ = true;
+    bool splashOptionsVisible_ = true;
+    StartupChoice startupChoice_ = StartupChoice::Waiting;
+    StartupChoice selectedStartupChoice_ = StartupChoice::NewProject;
+    GridOptions startupGridOptions_;
+    std::optional<PlanetApplyRequest> startupPlanetRequest_;
+    bool startupSettingsStarted_ = false;
+    std::string aboutText_;
+    bool startupAboutOpen_ = false;
+    bool applicationAboutOpen_ = false;
+    SplashAction splashAction_ = SplashAction::None;
+    bool splashActionPending_ = false;
+    GLuint splashTexture_ = 0;
+    int splashTextureWidth_ = 0;
+    int splashTextureHeight_ = 0;
 
     struct Stroke {
         std::vector<float> original;

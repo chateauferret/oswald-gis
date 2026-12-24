@@ -2061,9 +2061,9 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     auto selectMenuItem = [&](int menu, int row, const char* label) {
         auto* bar = ImGui::FindWindowByName("##MainMenuBar");
         check(bar != nullptr && bar->Active, "Main menu bar was not rendered.");
-        constexpr std::array names{"File", "Automation", "Edit", "Select", "Brushes", "Filter", "Mesh",
-                                   "View", "Layer"};
-        const int menuIndex = menu == 0 ? 0 : menu + 1;
+        constexpr std::array names{"File", "Automation", "Help", "Edit", "Select", "Brushes",
+                                   "Filter", "Mesh", "View", "Layer"};
+        const int menuIndex = menu == 0 ? 0 : menu + 2;
         float x = bar->DC.CursorStartPos.x + ImGui::GetStyle().ItemSpacing.x * 0.5F;
         for (int i = 0; i < menuIndex; ++i) {
             x += ImGui::CalcTextSize(names[i]).x + ImGui::GetStyle().ItemSpacing.x * 2.0F;
@@ -2379,6 +2379,8 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
             const auto spacing = ImGui::GetStyle().ItemSpacing.x;
             const float x = bar->DC.CursorStartPos.x + spacing * 0.5F +
                 ImGui::CalcTextSize("File").x + spacing * 2.0F +
+                ImGui::CalcTextSize("Automation").x + spacing * 2.0F +
+                ImGui::CalcTextSize("Help").x + spacing * 2.0F +
                 ImGui::CalcTextSize("Edit").x * 0.5F;
             click(x, bar->Pos.y + bar->Size.y * 0.5F);
             frame();
@@ -2895,6 +2897,8 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
             const auto spacing = ImGui::GetStyle().ItemSpacing.x;
             click(bar->DC.CursorStartPos.x + spacing * 0.5F +
                       ImGui::CalcTextSize("File").x + spacing * 2.0F +
+                      ImGui::CalcTextSize("Automation").x + spacing * 2.0F +
+                      ImGui::CalcTextSize("Help").x + spacing * 2.0F +
                       ImGui::CalcTextSize("Edit").x * 0.5F,
                   bar->Pos.y + bar->Size.y * 0.5F);
             frame();
@@ -4858,7 +4862,7 @@ void testDialog(bool densityOnly, bool stampOnly = false, bool brushScrollOnly =
     const auto toolsMenuHas = [&](const char* label) {
         auto* bar = ImGui::FindWindowByName("##MainMenuBar");
         float x = bar->DC.CursorStartPos.x + ImGui::GetStyle().ItemSpacing.x * 0.5F;
-        for (const auto* name : {"File", "Automation", "Edit", "Select"}) {
+        for (const auto* name : {"File", "Automation", "Help", "Edit", "Select"}) {
             x += ImGui::CalcTextSize(name).x + ImGui::GetStyle().ItemSpacing.x * 2.0F;
         }
         click(x + ImGui::CalcTextSize("Brushes").x * 0.5F, bar->Pos.y + bar->Size.y * 0.5F);
@@ -6556,7 +6560,7 @@ void testValueMappingDialog() {
     auto* menuBar = ImGui::FindWindowByName("##MainMenuBar");
     check(menuBar && menuBar->Active, "Main menu bar was not rendered.");
     float menuX = menuBar->DC.CursorStartPos.x + ImGui::GetStyle().ItemSpacing.x * 0.5F;
-    for (const auto* name : {"File", "Automation", "Edit", "Select", "Brushes"}) {
+    for (const auto* name : {"File", "Automation", "Help", "Edit", "Select", "Brushes"}) {
         menuX += ImGui::CalcTextSize(name).x + ImGui::GetStyle().ItemSpacing.x * 2.0F;
     }
     click(ImVec2(menuX + ImGui::CalcTextSize("Filter").x * 0.5F,

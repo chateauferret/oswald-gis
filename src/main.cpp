@@ -199,8 +199,10 @@ private:
 
 int runApplication() {
     const auto config = ApplicationConfig::Load(OSWALD_CONFIG_FILE);
+    const auto installDirectory = installationDirectory();
     InitializeApplicationResourcesDirectory(
-        ResolveApplicationResourcesDirectory(config.applicationResourcesDirectory, installationDirectory()));
+        ResolveApplicationResourcesDirectory(config.applicationResourcesDirectory, installDirectory),
+        installDirectory / "resources/assets");
     glfwSetErrorCallback(reportGlfwError);
     if (glfwInit() != GLFW_TRUE) {
         std::cerr << "Failed to initialize GLFW.\n";
@@ -246,6 +248,42 @@ int runApplication() {
 
     GridOptions gridOptions;
     gridOptions.relaxationIterations = 5;
+    const auto& resources = ApplicationResourcesDirectory();
+    UIManager ui(gridOptions, resources / "colormaps", true);
+    activeCamera = &camera;
+    activeUiManager = &ui;
+    ui.SetCameraController(&camera);
+    ui.SetBrushScriptDirectory(resources / "brushes");
+    UIManager::StartupChoice startupChoice = UIManager::StartupChoice::Waiting;
+    while (startupChoice == UIManager::StartupChoice::Waiting) {
+        glfwPollEvents();
+        if (glfwWindowShouldClose(window.get()) == GLFW_TRUE) {
+            activeCamera = nullptr;
+            activeUiManager = nullptr;
+            return 0;
+        }
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+        startupChoice = ui.RenderStartup();
+        glfwGetFramebufferSize(window.get(), &framebufferWidth, &framebufferHeight);
+        glClearColor(0.06F, 0.08F, 0.12F, 1.0F);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        ImGui::Render();
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        imgui.FlushFileDialogTextures();
+        glfwSwapBuffers(window.get());
+    }
+    if (startupChoice == UIManager::StartupChoice::CloseOswald) {
+        activeCamera = nullptr;
+        activeUiManager = nullptr;
+        return 0;
+    }
+    if (startupChoice == UIManager::StartupChoice::NewProject ||
+        startupChoice == UIManager::StartupChoice::NewProjectFromMap) {
+        gridOptions = ui.GetStartupGridOptions();
+    }
+
     GridGenerationControl generationControl;
     auto gridFuture = std::async(std::launch::async, [&] {
         return std::make_unique<SphericalGrid>(gridOptions, &generationControl);
@@ -300,18 +338,12 @@ int runApplication() {
               << snapshot->GetTriangleIndices().size() / 3 << " spherical faces.\n"
               << std::flush;
 
-    activeCamera = &camera;
-
-    const auto& resources = ApplicationResourcesDirectory();
-    GlobeRenderer renderer(resources / "shaders");
+    GlobeRenderer renderer(ApplicationShadersDirectory());
     renderer.UploadGrid(*snapshot);
     renderer.SetColorMap(ColorMap::Load(resources / "colormaps/default.map"));
     renderer.SetSelectionColorMap(ColorMap::Load(resources / "colormaps/grayscale.map"));
     renderer.SetDensityColorMap(ColorMap::Load(resources / "colormaps/density.map"));
-    UIManager ui(snapshot->GetOptions(), resources / "colormaps");
-    activeUiManager = &ui;
-    ui.SetCameraController(&camera);
-    ui.SetBrushScriptDirectory(resources / "brushes");
+    ui.StartStartupAction(startupChoice, *grid, renderer);
 #ifdef OSWALD_AUTOMATION_HOST
     auto automationOperations = ui.CreateOperationsService(*grid, renderer);
     automation::Host automationHost(automationOperations, config, [](std::string_view message) {

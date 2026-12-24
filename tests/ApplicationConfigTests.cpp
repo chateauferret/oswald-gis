@@ -95,6 +95,34 @@ int main() {
             check(std::string(error.what()).find("not a directory") != std::string::npos,
                   "Invalid resources path did not produce an explicit error.");
         }
+        const auto missingProgramDirectory =
+            std::filesystem::path(fixture.Path().string() + ".missing");
+        check(ResolveProgramResourceDirectory(missingProgramDirectory, install) == install,
+              "Missing configured program resources did not select the bundle.");
+        check(ResolveProgramResourceDirectory(install, missingProgramDirectory) == install,
+              "Configured program resources did not take precedence.");
+        check(ResolveProgramResourceDirectory(missingProgramDirectory, {}) == missingProgramDirectory,
+              "Absent bundle changed the configured program resource path.");
+        const auto bundledAssets = std::filesystem::path(OSWALD_RESOURCE_DIR) / "assets";
+        const auto shaders = ResolveProgramResourceDirectory(
+            missingProgramDirectory / "shaders", bundledAssets / "shaders");
+        const auto python = ResolveProgramResourceDirectory(
+            missingProgramDirectory / "python", bundledAssets / "python");
+        check(shaders == bundledAssets / "shaders" &&
+              std::filesystem::is_regular_file(shaders / "globe.vert") &&
+              std::filesystem::is_regular_file(shaders / "compute/terrain.comp"),
+              "Bundled rendering and compute shaders were not resolved.");
+        check(python == bundledAssets / "python" &&
+              std::filesystem::is_regular_file(python / "managed_setup.py") &&
+              std::filesystem::is_regular_file(python / "pyproject.toml"),
+              "Bundled Python resources were not resolved.");
+        try {
+            (void)ResolveProgramResourceDirectory(fixture.Path(), install);
+            throw std::runtime_error("A file was accepted as a program resource directory.");
+        } catch (const std::runtime_error& error) {
+            check(std::string(error.what()).find("not a directory") != std::string::npos,
+                  "Invalid program resource path did not produce an explicit error.");
+        }
         fixture.Write(custom + "application_resources_directory = 'custom/resources'\n");
         check(ApplicationConfig::Load(fixture.Path()).applicationResourcesDirectory == "custom/resources",
               "Configured resource directory was not read.");
@@ -102,14 +130,18 @@ int main() {
             fixture.Write(custom + "application_resources_directory = " + invalid + "\n");
             expectFailure(fixture.Path(), "application_resources_directory");
         }
-        InitializeApplicationResourcesDirectory(fallback);
-        check(ApplicationResourcesDirectory() == fallback, "Global resources directory was not initialized.");
+        InitializeApplicationResourcesDirectory(missingProgramDirectory, bundledAssets);
+        check(ApplicationResourcesDirectory() == missingProgramDirectory,
+              "Global resources directory was not initialized.");
+        check(ApplicationShadersDirectory() == shaders && ApplicationPythonDirectory() == python,
+              "Program resources did not use the resolved bundled directories.");
         try {
             InitializeApplicationResourcesDirectory(install);
             throw std::runtime_error("Global resources directory was changed.");
         } catch (const std::logic_error&) {
         }
-        check(ApplicationResourcesDirectory() == fallback, "Global resources directory was not constant.");
+        check(ApplicationResourcesDirectory() == missingProgramDirectory,
+              "Global resources directory was not constant.");
         expectFailure(fixture.Path() / "missing-parent" / "oswald.toml",
                       "Cannot create default configuration");
         const auto shipped = ApplicationConfig::Load(OSWALD_CONFIG_FILE);

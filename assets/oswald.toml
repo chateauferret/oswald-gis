@@ -1,4 +1,4 @@
 # Limits for automation operations, in mebibytes (MiB).
 automation_preparation_limit_mib = 1024
 automation_history_limit_mib = 2048
-application_resources_directory = "/home/ferret/src/oswald-gis/build/resources/assets/"
+application_resources_directory = "/home/ferret/src/oswald-gis/assets/"

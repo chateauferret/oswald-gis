@@ -306,6 +306,15 @@ foreach(brush IN LISTS OSWALD_BRUSH_FILES)
     configure_file("${brush}" "${OSWALD_RESOURCE_DIR}/assets/brushes/${brush_name}" COPYONLY)
 endforeach()
 
+file(MAKE_DIRECTORY "${OSWALD_RESOURCE_DIR}/assets/help")
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/assets/help/about.txt"
+               "${OSWALD_RESOURCE_DIR}/assets/help/about.txt" COPYONLY)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/images/splash.png")
+    file(MAKE_DIRECTORY "${OSWALD_RESOURCE_DIR}/assets/images")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/assets/images/splash.png"
+                   "${OSWALD_RESOURCE_DIR}/assets/images/splash.png" COPYONLY)
+endif()
+
 foreach(resource python/managed_setup.py python/pyproject.toml python/README.md
                  python/oswald/__init__.py python/oswald/_transport.py
                  python/oswald/client.py python/oswald/errors.py python/oswald/types.py
@@ -317,6 +326,7 @@ endforeach()
 add_executable(oswald_gis src/main.cpp src/FileDialogTextures.cpp src/UIManager.cpp src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp
     src/MemoryStatusBar.cpp)
 target_include_directories(oswald_gis PRIVATE "${OSWALD_GRADIENT_DIR}")
+target_include_directories(oswald_gis PRIVATE "${stb_SOURCE_DIR}")
 target_link_libraries(oswald_gis PRIVATE imgui_color_text_edit_lib imfiledialog_lib)
 target_compile_definitions(oswald_gis PRIVATE
     GLFW_INCLUDE_NONE
@@ -355,7 +365,8 @@ if(BUILD_TESTING)
     add_executable(application_config_tests tests/ApplicationConfigTests.cpp)
     target_link_libraries(application_config_tests PRIVATE oswald_config)
     target_compile_definitions(application_config_tests PRIVATE
-        OSWALD_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/assets/oswald.toml")
+        OSWALD_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/assets/oswald.toml"
+        OSWALD_RESOURCE_DIR="${OSWALD_RESOURCE_DIR}")
     add_test(NAME application_config COMMAND application_config_tests)
     set_tests_properties(application_config PROPERTIES LABELS cpu TIMEOUT 30)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -422,7 +433,7 @@ if(BUILD_TESTING)
 
     add_executable(cursor_latency_profile tests/CursorLatencyProfile.cpp src/UIManager.cpp
         src/ViewportControls.cpp src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
-    target_include_directories(cursor_latency_profile PRIVATE src "${OSWALD_GRADIENT_DIR}")
+    target_include_directories(cursor_latency_profile PRIVATE src "${OSWALD_GRADIENT_DIR}" "${stb_SOURCE_DIR}")
     target_link_libraries(cursor_latency_profile PRIVATE
         oswald_graphics_startup oswald_view oswald_operations oswald_scripting oswald_controller oswald_config imgui_lib imgui_color_text_edit_lib imfiledialog_lib ImGradientHDR::ImGradientHDR glfw Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -578,7 +589,7 @@ if(BUILD_TESTING)
 
     add_executable(ui_manager_tests tests/UIManagerTests.cpp src/FileDialogTextures.cpp src/UIManager.cpp src/ViewportControls.cpp
         src/PlanetDialog.cpp src/RasterFileBrowser.cpp src/MemoryStatusBar.cpp)
-    target_include_directories(ui_manager_tests PRIVATE src "${OSWALD_GRADIENT_DIR}")
+    target_include_directories(ui_manager_tests PRIVATE src "${OSWALD_GRADIENT_DIR}" "${stb_SOURCE_DIR}")
     target_link_libraries(ui_manager_tests PRIVATE oswald_view oswald_operations oswald_scripting oswald_controller oswald_config imgui_lib imgui_color_text_edit_lib imfiledialog_lib ImGradientHDR::ImGradientHDR glfw Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(ui_manager_tests PRIVATE oswald_automation_transport)

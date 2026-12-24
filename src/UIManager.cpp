@@ -8,6 +8,7 @@
 #include <TextEditor.h>
 #include <imcurve_editor.hpp>
 #include <ImFileDialog.h>
+#include <stb_image.h>
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -26,6 +27,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <limits>
 #include <numbers>
@@ -613,9 +615,40 @@ std::vector<float> selectionWeightsOf(const SphericalGridSnapshot& snapshot) {
     return weights;
 }
 
-UIManager::UIManager(const GridOptions& options, std::filesystem::path colorMapDirectory)
+UIManager::UIManager(const GridOptions& options, std::filesystem::path colorMapDirectory,
+                     bool showSplash)
     : options_(options), previousOptions_(options),
       colorMapDirectory_(std::move(colorMapDirectory)) {
+    splashOpen_ = showSplash;
+    splashOptionsVisible_ = showSplash;
+    startupGridOptions_ = options;
+    const auto aboutPath = ApplicationResourcesDirectory() / "help/about.txt";
+    std::ifstream aboutInput(aboutPath, std::ios::binary);
+    if (!aboutInput) {
+        throw std::runtime_error("Could not read About information: " + aboutPath.string());
+    }
+    aboutText_.assign(std::istreambuf_iterator<char>(aboutInput), std::istreambuf_iterator<char>());
+    if (aboutInput.bad()) {
+        throw std::runtime_error("Could not read About information: " + aboutPath.string());
+    }
+    if (showSplash && glfwGetCurrentContext() != nullptr) {
+        const auto splashPath = ApplicationResourcesDirectory() / "images/splash.png";
+        int channels = 0;
+        unsigned char* pixels = stbi_load(splashPath.string().c_str(), &splashTextureWidth_,
+                                          &splashTextureHeight_, &channels, STBI_rgb_alpha);
+        if (pixels) {
+            glGenTextures(1, &splashTexture_);
+            glBindTexture(GL_TEXTURE_2D, splashTexture_);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, splashTextureWidth_, splashTextureHeight_,
+                         0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            stbi_image_free(pixels);
+        }
+    }
     auto scripted = std::make_unique<ScriptedBrushTool>();
     scriptedTool_ = scripted.get();
     brushTools_.RegisterTool(std::move(scripted));
@@ -644,6 +677,10 @@ void UIManager::SetBrushScriptDirectory(std::filesystem::path directory) {
 
 UIManager::~UIManager() {
     StopManagedMacro();
+    if (splashTexture_) {
+        glDeleteTextures(1, &splashTexture_);
+        splashTexture_ = 0;
+    }
     if (editFuture_.valid()) editFuture_.wait();
     if (editTextureFuture_.valid()) editTextureFuture_.wait();
     if (stampFuture_.valid()) stampFuture_.wait();
@@ -668,6 +705,171 @@ UIManager::~UIManager() {
     }
     if (editBufferTexture_) {
         glDeleteTextures(1, &editBufferTexture_);
+    }
+}
+
+void UIManager::ResetSplash() {
+    splashOpen_ = true;
+    splashOptionsVisible_ = true;
+    startupChoice_ = StartupChoice::Waiting;
+    splashActionPending_ = false;
+    splashAction_ = SplashAction::None;
+}
+
+void UIManager::CompleteSplashAction() {
+    splashActionPending_ = false;
+    splashAction_ = SplashAction::None;
+    splashOpen_ = false;
+    splashOptionsVisible_ = false;
+}
+
+void UIManager::RenderSplashPanel() {
+    if (!splashOpen_) return;
+
+    RenderSplashBackground();
+    if (startupAboutOpen_) {
+        RenderAboutPanel();
+        return;
+    }
+    if (!splashOptionsVisible_) return;
+
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    int splashChoice = static_cast<int>(selectedStartupChoice_);
+    ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5F,
+                                   viewport->Pos.y + viewport->Size.y * 0.5F),
+                            ImGuiCond_Always, ImVec2(0.5F, 0.5F));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.75F);
+    ImGui::SetNextWindowSize(ImVec2(360.0F, 0.0F), ImGuiCond_Always);
+    if (ImGui::Begin("Initial Oswald Options", nullptr,
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse |
+                         ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::RadioButton("New project", &splashChoice,
+                           static_cast<int>(StartupChoice::NewProject));
+        ImGui::RadioButton("New project from map", &splashChoice,
+                           static_cast<int>(StartupChoice::NewProjectFromMap));
+        ImGui::RadioButton("Open existing project", &splashChoice,
+                           static_cast<int>(StartupChoice::OpenProject));
+        ImGui::RadioButton("Close Oswald", &splashChoice,
+                           static_cast<int>(StartupChoice::CloseOswald));
+        selectedStartupChoice_ = static_cast<StartupChoice>(splashChoice);
+        ImGui::Separator();
+        if (ImGui::Button("OK")) {
+            splashOptionsVisible_ = false;
+            startupChoice_ = selectedStartupChoice_;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("About Oswald...")) {
+            splashOptionsVisible_ = false;
+            startupAboutOpen_ = true;
+        }
+        ImGui::End();
+    }
+    ImGui::PopStyleVar();
+}
+
+void UIManager::RenderSplashBackground() {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->Pos);
+    ImGui::SetNextWindowSize(viewport->Size);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0F);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0F);
+    ImGui::Begin("Oswald Splash", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    if (splashTexture_) {
+        const ImVec2 windowPos = ImGui::GetWindowPos();
+        ImGui::GetWindowDrawList()->AddImage(
+            reinterpret_cast<ImTextureID>(static_cast<std::uintptr_t>(splashTexture_)),
+            windowPos, ImVec2(windowPos.x + viewport->Size.x, windowPos.y + viewport->Size.y),
+            ImVec2(0.0F, 0.0F), ImVec2(1.0F, 1.0F));
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+}
+
+void UIManager::RenderAboutPanel() {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5F,
+                                   viewport->Pos.y + viewport->Size.y * 0.5F),
+                            ImGuiCond_Always, ImVec2(0.5F, 0.5F));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.75F);
+    ImGui::SetNextWindowSize(ImVec2(520.0F, 0.0F), ImGuiCond_Always);
+    if (ImGui::Begin("About Oswald...", nullptr,
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse |
+                         ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextWrapped("%s", aboutText_.c_str());
+        ImGui::Spacing();
+        if (ImGui::Button("OK")) {
+            if (startupAboutOpen_) {
+                startupAboutOpen_ = false;
+                splashOptionsVisible_ = true;
+            } else {
+                applicationAboutOpen_ = false;
+            }
+        }
+        ImGui::End();
+    }
+    ImGui::PopStyleVar();
+}
+
+UIManager::StartupChoice UIManager::RenderStartup() {
+    RenderSplashPanel();
+    if (startupChoice_ == StartupChoice::NewProject ||
+        startupChoice_ == StartupChoice::NewProjectFromMap) {
+        if (!startupSettingsStarted_) {
+            planetDialog_.OpenNewProject(startupGridOptions_);
+            startupSettingsStarted_ = true;
+        }
+        bool cancelled = false;
+        const auto request = planetDialog_.RenderNewProject(colorMapDirectory_, cancelled);
+        if (request) {
+            startupGridOptions_ = request->options;
+            startupPlanetRequest_ = request;
+            startupChoice_ = selectedStartupChoice_;
+        } else if (cancelled) {
+            startupSettingsStarted_ = false;
+            startupChoice_ = StartupChoice::Waiting;
+            ResetSplash();
+        } else {
+            return StartupChoice::Waiting;
+        }
+    }
+    return startupChoice_;
+}
+
+void UIManager::StartStartupAction(StartupChoice choice, SphericalGrid& grid,
+                                   GlobeRenderer& renderer) {
+    splashOpen_ = false;
+    splashOptionsVisible_ = false;
+    const bool settingsAlreadyApplied = startupPlanetRequest_.has_value();
+    if (startupPlanetRequest_) {
+        auto metadata = grid.GetMetadata();
+        metadata.description = startupPlanetRequest_->metadata.description;
+        metadata.author = startupPlanetRequest_->metadata.author;
+        grid.SetMetadata(std::move(metadata));
+        if (!colorMapDirectory_.empty()) {
+            densityColorMapName_ = startupPlanetRequest_->densityColorMap;
+            renderer.SetDensityColorMap(GetColorMap(densityColorMapName_));
+            densityColorMapConfigured_ = true;
+        }
+        startupPlanetRequest_.reset();
+    }
+    if (choice == StartupChoice::NewProjectFromMap && settingsAlreadyApplied) {
+        splashAction_ = SplashAction::OpenRaster;
+        splashActionPending_ = true;
+        rasterDialogTarget_ = RasterDialogTarget::Global;
+        rasterOpen_ = true;
+    } else if (choice == StartupChoice::NewProject && settingsAlreadyApplied) {
+        CompleteSplashAction();
+    } else if (choice == StartupChoice::NewProject ||
+               choice == StartupChoice::NewProjectFromMap) {
+        splashAction_ = SplashAction::Planet;
+        splashActionPending_ = true;
+        planetDialog_.Open(grid);
+    } else if (choice == StartupChoice::OpenProject) {
+        splashAction_ = SplashAction::OpenProject;
+        splashActionPending_ = true;
+        BeginProjectDialog(ProjectAction::Open);
     }
 }
 
@@ -2722,7 +2924,7 @@ void UIManager::StartGpuSelection(SphericalGrid& grid, SelectionComputeOperation
         const auto mask = grid.GetElevationLayer().GetValidity();
         validity.assign(mask.begin(), mask.end());
     }
-    const auto shaders = ApplicationResourcesDirectory() / "shaders/compute";
+    const auto shaders = ApplicationShadersDirectory() / "compute";
     const bool isPolygon = !polygon.empty();
     StartGpuOperation(grid, isPolygon ? "Polygon selection" : "Selection",
         [this, snapshot, polygon = std::move(polygon), validity = std::move(validity), operation, shaders,
@@ -2781,7 +2983,7 @@ void UIManager::StartFilter(const Filter& filter, SphericalGrid& grid, bool prev
     const bool createsData = dynamic_cast<const FillFilter*>(&filter) != nullptr ||
                              (noise != nullptr && noise->GetAmplitudeFeet() > 0.0F);
     const bool gpu = computeBackendPreference_ == ComputeBackendPreference::Gpu;
-    const auto shaderDirectory = ApplicationResourcesDirectory() / "shaders/compute";
+    const auto shaderDirectory = ApplicationShadersDirectory() / "compute";
     filterName_ = filter.GetName();
     filterDocument_ = grid.GetDocumentId();
     filterTarget_ = grid.GetActiveLayer().GetIdentity()->value;
@@ -5336,7 +5538,7 @@ void UIManager::StartGpuRasterImport(SphericalGrid& grid, const std::filesystem:
     auto snapshot = grid.GetSnapshot();
     const auto mask = grid.GetElevationLayer().GetValidity();
     std::vector<std::uint8_t> beforeValidity(mask.begin(), mask.end());
-    const auto shaders = ApplicationResourcesDirectory() / "shaders/compute";
+    const auto shaders = ApplicationShadersDirectory() / "compute";
     StartGpuOperation(grid, "Raster import",
         [this, snapshot, beforeValidity = std::move(beforeValidity), previousRaster = raster_,
          previousPath = loadedRasterPath_, path, shaders](ComputeContext& compute) -> GpuCompletion {
@@ -5372,7 +5574,7 @@ void UIManager::StartGpuExport(SphericalGrid& grid, const std::filesystem::path&
     if (image && exportSelectionHighlight_) {
         selectionMap = GetColorMap(std::string(grid.GetActiveLayer().GetSelectionColorMap()));
     }
-    const auto shaders = ApplicationResourcesDirectory() / "shaders/compute";
+    const auto shaders = ApplicationShadersDirectory() / "compute";
     StartGpuOperation(grid, "Raster export",
         [input = std::move(input), path, shaders, colorMap = std::move(colorMap),
          selectionMap = std::move(selectionMap), layerOnly, width = exportWidth_,
@@ -5463,6 +5665,9 @@ void UIManager::PerformProjectAction(SphericalGrid& grid, GlobeRenderer& rendere
             ApplyActiveLayerColorMaps(grid, renderer);
         }
         projectPath_ = std::filesystem::absolute(path);
+        if (splashAction_ == SplashAction::OpenProject) {
+            CompleteSplashAction();
+        }
     }
 }
 
@@ -5483,6 +5688,15 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
             } else {
                 grid.SetPlanetRadius(request.options.planetRadius);
                 previousOptions_ = options_;
+            }
+            if (splashAction_ == SplashAction::Planet) {
+                if (selectedStartupChoice_ == StartupChoice::NewProjectFromMap) {
+                    splashAction_ = SplashAction::OpenRaster;
+                    rasterOpen_ = true;
+                    rasterDialogTarget_ = RasterDialogTarget::Global;
+                } else {
+                    CompleteSplashAction();
+                }
             }
             return true;
         });
@@ -6094,7 +6308,7 @@ void UIManager::SavePythonEnvironment() {
 void UIManager::StartEnvironmentAction(const std::string& action) {
     try {
         if (macroActive_) throw std::runtime_error("A Python process is already running.");
-        const auto helper = ApplicationResourcesDirectory() / "python/managed_setup.py";
+        const auto helper = ApplicationPythonDirectory() / "managed_setup.py";
         std::filesystem::path interpreter;
         std::string argument;
         if (action == "discover") {
@@ -6456,7 +6670,7 @@ void UIManager::StartMacroSetup(bool install) {
     try {
         const auto interpreter = std::filesystem::absolute(macroInterpreterPath_);
         const auto script = std::filesystem::absolute(macroScriptPath_);
-        const auto package = ApplicationResourcesDirectory() / "python";
+        const auto package = ApplicationPythonDirectory();
         const auto helper = package / "managed_setup.py";
         if (!std::filesystem::is_regular_file(interpreter)) {
             throw std::invalid_argument("Select an explicit Python interpreter executable.");
@@ -6924,6 +7138,20 @@ void UIManager::EndAutomationEdit() {
 
 bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                        const glm::mat4& modelMatrix, float zoom) {
+    if (applicationAboutOpen_) {
+        RenderSplashBackground();
+        RenderAboutPanel();
+        return false;
+    }
+    if (splashOpen_ && splashOptionsVisible_) {
+        RenderSplashPanel();
+        if (startupChoice_ == StartupChoice::Waiting) return false;
+        const auto choice = startupChoice_;
+        startupChoice_ = StartupChoice::Waiting;
+        if (choice == StartupChoice::CloseOswald) return true;
+        StartStartupAction(choice, grid, renderer);
+        return false;
+    }
     PollManagedMacro();
     RenderAutomationDataValue();
     renderer.SetEquirectangular(camera_ != nullptr &&
@@ -7144,6 +7372,12 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         if (ImGui::BeginMenu("Automation", !automationEditActive_ && !macroActive_)) {
             if (ImGui::MenuItem("Managed Python Macro...")) {
                 macroDialogOpen_ = true;
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Help")) {
+            if (ImGui::MenuItem("About ...")) {
+                applicationAboutOpen_ = true;
             }
             ImGui::EndMenu();
         }
@@ -7580,6 +7814,11 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         }
         ImGui::EndMainMenuBar();
     }
+    if (applicationAboutOpen_) {
+        RenderSplashBackground();
+        RenderAboutPanel();
+        return false;
+    }
     if (editFuture_.valid() || gpuFuture_.valid()) return requestExit;
 
     RenderLayerPanel(grid, renderer);
@@ -7702,6 +7941,9 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                         StartCpuRasterImport(grid, path);
                     }
                     errorMessage_.clear();
+                    if (splashAction_ == SplashAction::OpenRaster) {
+                        CompleteSplashAction();
+                    }
                     closeRaster = true;
                 } catch (const std::exception& error) {
                     errorMessage_ = error.what();
@@ -7719,6 +7961,9 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             rasterPickerRequested_ = false;
             errorMessage_.clear();
             ImGui::CloseCurrentPopup();
+            if (splashActionPending_ && splashAction_ == SplashAction::OpenRaster) {
+                ResetSplash();
+            }
         }
         ImGui::EndPopup();
     }
@@ -7877,6 +8122,13 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     }
     if (!gridFuture_.valid()) {
         RenderProjectDialogs(grid, renderer);
+    }
+    if (splashActionPending_ && splashAction_ == SplashAction::Planet &&
+        !ImGui::IsPopupOpen("Planet")) {
+        ResetSplash();
+    } else if (splashActionPending_ && splashAction_ == SplashAction::OpenProject &&
+               !ImGui::IsPopupOpen("Project File")) {
+        ResetSplash();
     }
     RenderColorMapEditor(grid, renderer);
     RenderMacroDialog();

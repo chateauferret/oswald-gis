@@ -13,5 +13,12 @@ struct ApplicationConfig {
 
 std::filesystem::path ResolveApplicationResourcesDirectory(
     const std::filesystem::path& configuredPath, const std::filesystem::path& installationDirectory);
-void InitializeApplicationResourcesDirectory(const std::filesystem::path& directory);
+std::filesystem::path ResolveProgramResourceDirectory(
+    const std::filesystem::path& configuredDirectory,
+    const std::filesystem::path& bundledDirectory);
+void InitializeApplicationResourcesDirectory(
+    const std::filesystem::path& directory,
+    const std::filesystem::path& bundledDirectory = {});
 const std::filesystem::path& ApplicationResourcesDirectory();
+const std::filesystem::path& ApplicationShadersDirectory();
+const std::filesystem::path& ApplicationPythonDirectory();

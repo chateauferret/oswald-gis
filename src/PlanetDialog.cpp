@@ -9,9 +9,11 @@
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 void PlanetDialog::Open(const SphericalGrid& grid) {
+    newProjectResult_.reset();
     pendingMetadata_ = grid.GetMetadata();
     pendingPlanetRadius_ = grid.GetSnapshot()->GetOptions().planetRadius;
     pendingPointCount_ = static_cast<int>(grid.GetSnapshot()->GetOptions().pointCount);
@@ -21,10 +23,40 @@ void PlanetDialog::Open(const SphericalGrid& grid) {
     open_ = true;
 }
 
+void PlanetDialog::OpenNewProject(const GridOptions& options) {
+    initialOptions_ = options;
+    pendingMetadata_ = {};
+    pendingPlanetRadius_ = options.planetRadius;
+    pendingPointCount_ = static_cast<int>(options.pointCount);
+    pendingRelaxationIterations_ = static_cast<int>(options.relaxationIterations);
+    newProjectResult_.reset();
+    error_.clear();
+    open_ = true;
+}
+
 bool PlanetDialog::Render(SphericalGrid& grid, GlobeRenderer& renderer, UndoStack& history,
                           const std::filesystem::path& colorMapDirectory,
                           std::function<bool(const PlanetApplyRequest&)> apply) {
     (void)renderer;
+    bool cancelled = false;
+    return RenderDialog(&grid, &history, colorMapDirectory, std::move(apply), cancelled);
+}
+
+std::optional<PlanetApplyRequest> PlanetDialog::RenderNewProject(
+    const std::filesystem::path& colorMapDirectory, bool& cancelled) {
+    cancelled = false;
+    RenderDialog(nullptr, nullptr, colorMapDirectory,
+        [this](const PlanetApplyRequest& request) {
+            newProjectResult_ = request;
+            return true;
+        }, cancelled);
+    return std::exchange(newProjectResult_, std::nullopt);
+}
+
+bool PlanetDialog::RenderDialog(SphericalGrid* grid, UndoStack* history,
+                                const std::filesystem::path& colorMapDirectory,
+                                std::function<bool(const PlanetApplyRequest&)> apply,
+                                bool& cancelled) {
     if (open_) {
         ImGui::OpenPopup("Planet");
         open_ = false;
@@ -53,8 +85,8 @@ bool PlanetDialog::Render(SphericalGrid& grid, GlobeRenderer& renderer, UndoStac
         if (ImGui::BeginTabItem("Metadata")) {
             ImGui::InputTextMultiline("Description", &pendingMetadata_.description, ImVec2(380, 150));
             ImGui::InputText("Author", &pendingMetadata_.author);
-            std::string date = grid.GetMetadata().savedAt.empty()
-                ? "Not yet saved" : grid.GetMetadata().savedAt;
+            std::string date = grid == nullptr || grid->GetMetadata().savedAt.empty()
+                ? "Not yet saved" : grid->GetMetadata().savedAt;
             ImGui::InputText("Date (UTC)", &date, ImGuiInputTextFlags_ReadOnly);
             ImGui::EndTabItem();
         }
@@ -90,12 +122,12 @@ bool PlanetDialog::Render(SphericalGrid& grid, GlobeRenderer& renderer, UndoStac
         ImGui::EndTabBar();
     }
 
-    const auto current = grid.GetSnapshot()->GetOptions();
+    const auto current = grid == nullptr ? initialOptions_ : grid->GetSnapshot()->GetOptions();
     const bool pointCountChanged = static_cast<std::size_t>(pendingPointCount_) != current.pointCount;
     const bool relaxationChanged = static_cast<std::uint32_t>(pendingRelaxationIterations_) != current.relaxationIterations;
     const bool samplingChanged = pointCountChanged || relaxationChanged;
 
-    if (samplingChanged && history.Size() != 0) {
+    if (samplingChanged && history != nullptr && history->Size() != 0) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0F, 0.72F, 0.32F, 1.0F));
         ImGui::TextWrapped("Warning: Regenerating the grid will clear all undo and redo history.");
         ImGui::PopStyleColor();
@@ -122,10 +154,12 @@ bool PlanetDialog::Render(SphericalGrid& grid, GlobeRenderer& renderer, UndoStac
             request.densityColorMap = densityColorMapName_;
 
             if (apply(request)) {
-                auto metadata = grid.GetMetadata();
-                metadata.description = pendingMetadata_.description;
-                metadata.author = pendingMetadata_.author;
-                grid.SetMetadata(std::move(metadata));
+                if (grid != nullptr) {
+                    auto metadata = grid->GetMetadata();
+                    metadata.description = pendingMetadata_.description;
+                    metadata.author = pendingMetadata_.author;
+                    grid->SetMetadata(std::move(metadata));
+                }
                 ImGui::CloseCurrentPopup();
             }
         } catch (const std::exception& caught) {
@@ -135,6 +169,7 @@ bool PlanetDialog::Render(SphericalGrid& grid, GlobeRenderer& renderer, UndoStac
 
     ImGui::SameLine();
     if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        cancelled = true;
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();

@@ -289,7 +289,7 @@ boundaries, script format, and build/test details.
 
    34.1. The splash panel has a background filled with the image held in assets/images/splash.png. If that image isn't found leave the background empty.
 
-   34.2. On top of this panel display the initial options dialog. On it,list the options with a radio button for each (when one is selected the others are unselected) and an OK button. If any of the dialogs shown in the following steps are cancelled, return to the splash panel and start over. Give this dialog 50% opacity so that the background image is visible behind. Options available are:
+   34.2. On top of this panel display the initial options dialog. On it,list the options with a radio button for each (when one is selected the others are unselected) and an OK button. If any of the dialogs shown in the following steps are cancelled, return to the splash panel and start over. Give this dialog 75% opacity so that the background image is visible behind. Options available are:
 
       (a) New project. Starts with an empty project. If the dialog is submitted with this selected, display the Planet dialog (as for File -> Planet) and construct a uniform sea-level planet with the geometry selected when that dialog is submitted.
 
@@ -299,13 +299,45 @@ boundaries, script format, and build/test details.
 
       (d) Close Oswald. Simply closes the application. 
 
-   34.3. Put an "About Oswald..." button on the initial options dialog. If this is invoked, hide the options panel and display an About panel instead. The About panel simply contains the text held in assets/help/about.txt, and an "OK" button. It also has 50% opacity, Invoking the OK button removes the About panel and puts the initial options panel back.
+   34.3. Put an "About Oswald..." button on the initial options dialog. If this is invoked, hide the options panel and display an About panel instead. The About panel simply contains the text held in assets/help/about.txt, and an "OK" button. It also has 75% opacity, Invoking the OK button removes the About panel and puts the initial options panel back.
 
    34.4. Put a "Help" menu item on the main menu bar and under it an "About ..." item. When "About ..." is invoked display the splash panel with the About information as at 34.3. above, but in this case selecting "OK" closes the whole panel and returns to the application.
 
 35. **Distance measurement**.
 
-36. **Graticule parameters**.
+   35.1. Place on the View menu an checkable item "Distance measure". When checked, suspend any current brush, and activate the distance tool. When the distance tool is activated, show the mouse pointer as a crosshair cursor when over the globe.
+
+   35.2. When a click is made on the globe with the distance tool active, the tool sets the geolocation under the pointer as an anchor point. After this, as the mouse moves over the globe draw a great-circle arc on the HUD from the anchor point to the geolocation at the current mouse location and near its centre place a label showing the distance in miles and in kilometres.
+
+   35.3. A further click sets a new anchor point. If SHIFT is down when the mouse is clicked, freeze the previous arc in place; otherwise clear it. Arcs are then drawn from the new anchor point, and so on. A double-click clears all distance tool drawing, closes the distance tool and restores any previous brush.
+
+36. **Graticule settings**.
+
+   36.1. Add a tab "Graticule" to the Settings dialog. On it place the following controls:
+
+      (a) Major graticule divisions: colour (with a colour swatch picker), weight (1 - 10), style (solid, double, dashed, dotted) and whether label enabled (checkbox).
+
+      (b) Minor graticule divisions: the same as (a), plus a checkbox to enable or disable the minor divisions. If the checkbox is unchecked, disable the colour, weight and style controls.
+
+      (c) A slider for the graticule density (see 36.2).
+
+   36.2. When the settings dialog is submitted, redraw the graticule with the new graticule settings. The graticule consists of major and (if selected) minor lines of latitude and of longitude.
+
+      (a) Graticule lines may be drawn every 15, 5, 2.5, 1 degrees, 30, 15, 5, 2.5 and 1 minute of arc.
+
+      (b) Choose the interval at which major graticule lines are drawn as whichever of the intervals listed at (a) allows about 4-8 major divisions to be accommodated within the display. Draw minor graticule lines, if enabled, at one level below the major lines' interval. Update these graticule parameters whenever the zoom level changes.
+
+   36.3. In the Planet dialog, provide a tab "Astronomical". On that tab place controls for the latitudes of each of the following, and store these as planet parameters. Validate that the values submitted are in this order from northernmost to southernmost, and default them to Earth values:
+
+      (a) Arctic Circle
+
+      (b) Tropic of Cancer
+
+      (c) Tropic of Capricorn
+
+      (d) Antarctic Circle
+   
+   36.4. Place checkboxes on the graticule settings to enable or disable independently lines of latitude for each of the four geodesics listed at 36.3. Also for each provide the same controls as for the minor graticule lines (colour, weight, style and enable/disable).
 
 37. **Deterrace algorithm**.
 
@@ -330,4 +362,4 @@ boundaries, script format, and build/test details.
 56. Unsharp mask algorithm
 57. Posterise algorithm
 58. Inset overview map
-
+59. Distance units

@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdint>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -16,6 +17,8 @@
 namespace {
 
 std::optional<const std::filesystem::path> resourcesDirectory;
+std::optional<const std::filesystem::path> shadersDirectory;
+std::optional<const std::filesystem::path> pythonDirectory;
 
 void createDefaultsIfMissing(const std::filesystem::path& path) {
     constexpr std::string_view defaults =
@@ -107,12 +110,78 @@ std::filesystem::path ResolveApplicationResourcesDirectory(
     return candidate;
 }
 
-void InitializeApplicationResourcesDirectory(const std::filesystem::path& directory) {
+std::filesystem::path ResolveProgramResourceDirectory(
+    const std::filesystem::path& configuredDirectory,
+    const std::filesystem::path& bundledDirectory) {
+    std::error_code error;
+    const auto status = std::filesystem::status(configuredDirectory, error);
+    if (error && error != std::errc::no_such_file_or_directory) {
+        throw std::filesystem::filesystem_error(
+            "Cannot inspect program resource directory", configuredDirectory, error);
+    }
+    if (std::filesystem::exists(status)) {
+        if (!std::filesystem::is_directory(status)) {
+            throw std::runtime_error("Program resource path is not a directory: " +
+                                     configuredDirectory.string());
+        }
+        return configuredDirectory;
+    }
+    if (bundledDirectory.empty() || bundledDirectory == configuredDirectory) {
+        return configuredDirectory;
+    }
+    error.clear();
+    const auto bundledStatus = std::filesystem::status(bundledDirectory, error);
+    if (error && error != std::errc::no_such_file_or_directory) {
+        throw std::filesystem::filesystem_error(
+            "Cannot inspect bundled program resource directory", bundledDirectory, error);
+    }
+    if (std::filesystem::exists(bundledStatus)) {
+        if (!std::filesystem::is_directory(bundledStatus)) {
+            throw std::runtime_error("Bundled program resource path is not a directory: " +
+                                     bundledDirectory.string());
+        }
+        return bundledDirectory;
+    }
+    return configuredDirectory;
+}
+
+void InitializeApplicationResourcesDirectory(const std::filesystem::path& directory,
+                                             const std::filesystem::path& bundledDirectory) {
     if (resourcesDirectory) {
         throw std::logic_error("Application resources directory was already initialized.");
     }
     if (directory.empty()) throw std::invalid_argument("Application resources directory is empty.");
+    const auto bundledShaders = bundledDirectory.empty() ? std::filesystem::path{} :
+        bundledDirectory / "shaders";
+    const auto bundledPython = bundledDirectory.empty() ? std::filesystem::path{} :
+        bundledDirectory / "python";
+    const auto shaders = ResolveProgramResourceDirectory(directory / "shaders", bundledShaders);
+    const auto python = ResolveProgramResourceDirectory(directory / "python", bundledPython);
+    if (shaders != directory / "shaders") {
+        std::cerr << "Configured shader directory is missing; using bundled shaders: "
+                  << shaders << '\n';
+    }
+    if (python != directory / "python") {
+        std::cerr << "Configured Python resources are missing; using bundled resources: "
+                  << python << '\n';
+    }
     resourcesDirectory.emplace(directory);
+    shadersDirectory.emplace(shaders);
+    pythonDirectory.emplace(python);
+}
+
+const std::filesystem::path& ApplicationShadersDirectory() {
+    if (!shadersDirectory) {
+        throw std::logic_error("Application resources directory has not been initialized.");
+    }
+    return *shadersDirectory;
+}
+
+const std::filesystem::path& ApplicationPythonDirectory() {
+    if (!pythonDirectory) {
+        throw std::logic_error("Application resources directory has not been initialized.");
+    }
+    return *pythonDirectory;
 }
 
 const std::filesystem::path& ApplicationResourcesDirectory() {

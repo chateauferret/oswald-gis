@@ -240,6 +240,10 @@ selects the application resources directory at startup. Relative paths are resol
 against the executable's directory; if the key is absent or the path does not exist,
 the application uses `resources/assets/` under that directory. The directory contains
 the `shaders`, `colormaps`, `brushes`, `python`, and `licenses` subdirectories.
+If the configured directory lacks the `shaders` or `python` subdirectory, the
+corresponding bundled subdirectory is used instead, with a startup diagnostic.
+Other assets continue to come from the configured directory; an existing
+subdirectory takes precedence and is not merged with the bundle.
 An existing path that is not a directory is an error. Malformed TOML, missing required keys, unknown, or invalid settings
 cause an explicit startup error. The Linux host initializes its preparation
 budget and history limit from this configuration. Preparation charges editor

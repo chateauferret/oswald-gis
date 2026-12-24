@@ -285,8 +285,49 @@ boundaries, script format, and build/test details.
 
    33.3. Place a further item "Manage extents..." on the Select menu. When invoked, this brings up a dialog with a list of the extents in the roster by name, and allows them to be reordered (by dragging), renamed, or deleted (with confirmation).
 
-34. **Splash screen**.
+34. **Splash screen**. When the application is launched, display a splash panel with a dialog offering options for the use case to begin.
 
-35. **Default paths**.
+   34.1. The splash panel has a background filled with the image held in assets/images/splash.png. If that image isn't found leave the background empty.
+
+   34.2. On top of this panel display the initial options dialog. On it,list the options with a radio button for each (when one is selected the others are unselected) and an OK button. If any of the dialogs shown in the following steps are cancelled, return to the splash panel and start over. Give this dialog 50% opacity so that the background image is visible behind. Options available are:
+
+      (a) New project. Starts with an empty project. If the dialog is submitted with this selected, display the Planet dialog (as for File -> Planet) and construct a uniform sea-level planet with the geometry selected when that dialog is submitted.
+
+      (b) New project from map. Do (a) above then when the planet has been constructed do the File -> Open Raster ... action.
+
+      (c) Open existing project. Do the File -> Open action.
+
+      (d) Close Oswald. Simply closes the application. 
+
+   34.3. Put an "About Oswald..." button on the initial options dialog. If this is invoked, hide the options panel and display an About panel instead. The About panel simply contains the text held in assets/help/about.txt, and an "OK" button. It also has 50% opacity, Invoking the OK button removes the About panel and puts the initial options panel back.
+
+   34.4. Put a "Help" menu item on the main menu bar and under it an "About ..." item. When "About ..." is invoked display the splash panel with the About information as at 34.3. above, but in this case selecting "OK" closes the whole panel and returns to the application.
+
+35. **Distance measurement**.
 
 36. **Graticule parameters**.
+
+37. **Deterrace algorithm**.
+
+38. **Different brush shapes**.
+39. **Flood fill algorithm**.
+40. **Normal map**.
+41. Erosion byproduct maps
+42. Colourmap blending functions
+43. Azimuth map
+44. Slope map
+45. Duplicate layer (shallow copy)
+46. Drainage map
+47. Reselect
+48. Invert selection
+49. Magic wand selection
+50. Select by slope, azimuth and normal
+51. Expand and contract selection
+52. Flow restructure
+53. Basin depth
+54. Distance field 
+55. Convolution kernel algorithm
+56. Unsharp mask algorithm
+57. Posterise algorithm
+58. Inset overview map
+

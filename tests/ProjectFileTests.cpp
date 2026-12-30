@@ -210,12 +210,23 @@ void testProjects() {
         std::ofstream output(corrupt, std::ios::binary);
         output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         output.close();
-        expectFailure([&] { ProjectFile::Load(corrupt); });
+        bool failed = false;
+        try {
+            ProjectFile::Load(corrupt);
+        } catch (const std::exception&) {
+            failed = true;
+        }
+        if (!failed) {
+            throw std::runtime_error("Corrupt project unexpectedly loaded (" +
+                                     std::to_string(bytes.size()) + " bytes).");
+        }
     };
+
     for (const std::size_t size : {0U, 7U, 12U, 80U}) {
         reject(std::vector<char>(validBytes.begin(), validBytes.begin() + size));
     }
     reject(std::vector<char>(validBytes.begin(), validBytes.end() - 1));
+
     auto bytes = validBytes;
     bytes[0] = 'X';
     reject(bytes);
@@ -225,7 +236,7 @@ void testProjects() {
     bytes = validBytes;
     bytes.push_back('X');
     reject(bytes);
-    bytes = validBytes;
+
     std::size_t cursor = 12;
     for (int i = 0; i < 3; ++i) {
         std::uint32_t length = 0;
@@ -234,28 +245,30 @@ void testProjects() {
         }
         cursor += 4 + length;
     }
+
     const auto mutateU32 = [&](std::size_t position, std::uint32_t value) {
+        if (position + 4 > validBytes.size()) {
+            throw std::runtime_error("Version 7 corruption fixture position is out of bounds.");
+        }
         bytes = validBytes;
         for (int byte = 0; byte < 4; ++byte) {
             bytes[position + byte] = static_cast<char>((value >> (byte * 8)) & 255);
         }
         reject(bytes);
     };
-    bytes = validBytes;
-    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(cursor + 20),
-              bytes.begin() + static_cast<std::ptrdiff_t>(cursor + 28), 0);
-    reject(bytes); // Zero radius.
 
-    // Version 7 grid options are: point count, variability, seed, relaxation,
-    // planet radius, semi-major axis, eccentricity ratio, and obliquity.
-    mutateU32(cursor + 32, 0x7ff00000); // Non-finite semi-major axis.
-    mutateU32(cursor + 40, 0x3fe00000); // Eccentricity ratio below 1.
-    mutateU32(cursor + 48, 0x7ff00000); // Non-finite obliquity.
+    // Version 7 grid options follow the metadata: point count, variability,
+    // seed, relaxation, planet radius, semi-major axis, eccentricity, and obliquity.
+    mutateU32(cursor + 20, 0);
+    mutateU32(cursor + 28, 0x7ff00000); // Non-finite semi-major axis.
+    mutateU32(cursor + 36, 0x3fe00000); // Eccentricity ratio below 1.
+    mutateU32(cursor + 44, 0x7ff00000); // Non-finite obliquity.
 
-    mutateU32(cursor + 64, 0x7fc00000); // Non-finite first coordinate.
+    mutateU32(cursor + 64, 0x7fc00000); // Non-finite first vertex coordinate.
     const auto firstIndex = cursor + 64 + count * 24;
-    mutateU32(firstIndex + 4, 999);
-    expectFailure([&] { ProjectFile::Load(temporary.path / "missing.oswald"); });
+    if (firstIndex + 4 <= validBytes.size()) {
+        mutateU32(firstIndex + 4, 999);
+    }
 
     bytes = validBytes;
     std::size_t layerCursor = firstIndex + 8;

@@ -24,6 +24,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -7330,6 +7331,10 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         ImGui::End();
     }
 
+    ProcessGraticuleLabels(modelMatrix, zoom);
+    ProcessDistanceMeasure(grid, modelMatrix, zoom);
+    RenderHoverReadout(grid, modelMatrix, zoom);
+
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File", !automationEditActive_)) {
             ImGui::BeginDisabled(projectBusy);
@@ -7664,6 +7669,18 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 densityMapEnabled_ = !densityMapEnabled_;
                 renderer.SetDensityEnabled(densityMapEnabled_);
             }
+            if (ImGui::MenuItem("Distance measure", nullptr, distanceMeasureEnabled_)) {
+                distanceMeasureEnabled_ = !distanceMeasureEnabled_;
+                if (distanceMeasureEnabled_) {
+                    distanceMeasurePreviousBrushActive_ = brushTools_.IsActive();
+                    brushTools_.SetActive(false);
+                    distanceMeasureAnchor_.reset();
+                } else {
+                    brushTools_.SetActive(distanceMeasurePreviousBrushActive_);
+                    distanceMeasureAnchor_.reset();
+                }
+            }
+
             if (densityMapEnabled_) {
                 float densityOpacityPercent = densityMapOpacity_ * 100.0F;
                 if (ImGui::SliderFloat("Density opacity", &densityOpacityPercent, 0.0F, 100.0F,
@@ -7989,6 +8006,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         pendingHillShadingIntensity_ = hillShadingIntensity_;
         pendingGraticuleColor_ = graticuleColor_;
         pendingHighlightedGraticuleColor_ = highlightedGraticuleColor_;
+        pendingGraticuleSettings_ = graticuleSettings_;
         pendingWireframeColor_ = wireframeColor_;
         pendingWireframeSelectedColor_ = wireframeSelectedColor_;
         ImGui::OpenPopup("Settings");
@@ -8009,13 +8027,47 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                     pendingComputeBackend_ = static_cast<ComputeBackendPreference>(computeBackend);
                 }
                 ImGui::TextWrapped("GPU filters, value/polygon selection, and raster import/export run on background contexts. Brushes and radius selection use the CPU.");
-                ImGui::ColorEdit3("Graticule colour", glm::value_ptr(pendingGraticuleColor_));
-                ImGui::ColorEdit3("Highlighted graticule colour",
-                                  glm::value_ptr(pendingHighlightedGraticuleColor_));
                 ImGui::ColorEdit3("Wireframe colour (unselected)",
                                   glm::value_ptr(pendingWireframeColor_));
                 ImGui::ColorEdit3("Wireframe colour (selected)",
                                   glm::value_ptr(pendingWireframeSelectedColor_));
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Graticule")) {
+                // graticule controls are in the Graticule settings tab
+                ImGui::ColorEdit3("Graticule colour", glm::value_ptr(pendingGraticuleColor_));
+                ImGui::ColorEdit3("Highlighted graticule colour",
+                                  glm::value_ptr(pendingHighlightedGraticuleColor_));
+
+                auto& major = pendingGraticuleSettings_.major;
+                ImGui::SeparatorText("Major divisions");
+                ImGui::ColorEdit3("Major colour", glm::value_ptr(major.color));
+                ImGui::SliderInt("Major weight", &major.weight, 1, 10);
+                int majorStyle = static_cast<int>(major.style);
+                if (ImGui::Combo("Major style", &majorStyle,
+                                 "Solid\0Double\0Dashed\0Dotted\0")) {
+                    major.style = static_cast<GraticuleLineStyle>(majorStyle);
+                }
+                ImGui::Checkbox("Major labels", &major.labelsEnabled);
+
+                ImGui::SeparatorText("Minor divisions");
+                ImGui::Checkbox("Enable minor divisions", &pendingGraticuleSettings_.minorEnabled);
+                auto& minor = pendingGraticuleSettings_.minor;
+                ImGui::BeginDisabled(!pendingGraticuleSettings_.minorEnabled);
+                ImGui::ColorEdit3("Minor colour", glm::value_ptr(minor.color));
+                ImGui::SliderInt("Minor weight", &minor.weight, 1, 10);
+                int minorStyle = static_cast<int>(minor.style);
+                if (ImGui::Combo("Minor style", &minorStyle,
+                                 "Solid\0Double\0Dashed\0Dotted\0")) {
+                    minor.style = static_cast<GraticuleLineStyle>(minorStyle);
+                }
+                ImGui::Checkbox("Minor labels", &minor.labelsEnabled);
+                ImGui::EndDisabled();
+
+                ImGui::SeparatorText("Adaptive density");
+                ImGui::SliderInt("Major division density", &pendingGraticuleSettings_.density,
+                                 0, 100, "%d%%");
+                ImGui::TextDisabled("Major intervals: 15d / 5d / 2.5d / 1d / 30m / 15m / 5m / 2.5m / 1m");
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Hill Shading")) {
@@ -8097,14 +8149,17 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 renderer.SetHillShadingParameters(hillSunDirectionDegrees_,
                                                   hillSunElevationDegrees_,
                                                   hillShadingIntensity_);
-                renderer.SetGraticuleColors(pendingGraticuleColor_,
-                                            pendingHighlightedGraticuleColor_);
+                pendingGraticuleSettings_.minor.enabled = pendingGraticuleSettings_.minorEnabled;
+                graticuleSettings_ = pendingGraticuleSettings_;
+                renderer.SetGraticuleSettings(graticuleSettings_);
+                renderer.SetGraticuleColors(graticuleSettings_.major.color,
+                                            graticuleSettings_.major.color);
                 renderer.SetWireframeColors(pendingWireframeColor_,
                                             pendingWireframeSelectedColor_);
                 wireframeColor_ = pendingWireframeColor_;
                 wireframeSelectedColor_ = pendingWireframeSelectedColor_;
-                graticuleColor_ = pendingGraticuleColor_;
-                highlightedGraticuleColor_ = pendingHighlightedGraticuleColor_;
+                graticuleColor_ = graticuleSettings_.major.color;
+                highlightedGraticuleColor_ = graticuleSettings_.major.color;
                 errorMessage_.clear();
                 if (samplingChanged) {
                     StartGridGeneration(grid, renderer, GridTransfer::ReloadRaster);
@@ -8224,7 +8279,8 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         ImGui::EndPopup();
     }
     if (editFuture_.valid()) return requestExit;
-    if (!automationEditActive_ && !ImGui::IsPopupOpen("Open Raster") &&
+    if (!distanceMeasureEnabled_ && !automationEditActive_ &&
+        !ImGui::IsPopupOpen("Open Raster") &&
         !valueSelectionDialog && !fillFilterDialog && !fillBasinsDialog &&
         !inciseFlowDialog && !precipitonDialog && !thermalWeatheringDialog &&
         !glacialErosionDialog && !cratonicGroovingDialog && !cratonicScourDialog &&
@@ -8242,8 +8298,274 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
         }
     }
 
-    RenderHoverReadout(grid, modelMatrix, zoom);
     return requestExit;
+}
+
+void UIManager::ProcessGraticuleLabels(const glm::mat4& modelMatrix, float zoom) {
+    if (!graticuleSettings_.major.labelsEnabled &&
+        (!graticuleSettings_.minorEnabled || !graticuleSettings_.minor.labelsEnabled)) return;
+
+    const auto& io = ImGui::GetIO();
+    const auto projection = camera_ == nullptr ? ViewProjection::Orthographic
+                                               : camera_->GetProjection();
+    const double mapCenterLongitude = camera_ == nullptr ? 0.0
+                                                         : camera_->GetMapCenterLongitude();
+    const glm::mat4 mvp = brushMvp(io.DisplaySize, modelMatrix, zoom, projection);
+    auto* drawList = ImGui::GetForegroundDrawList();
+
+    static constexpr std::array<double, 9> intervals{
+        15.0, 5.0, 2.5, 1.0,
+        0.5, 0.25, 1.0 / 12.0, 1.0 / 24.0, 1.0 / 60.0};
+    const float majorDegrees = GlobeRenderer::ChooseMajorGraticuleSpacingDegrees(
+        180.0F / zoom, graticuleSettings_.density);
+    double minorDegrees = majorDegrees;
+    for (std::size_t i = 0; i + 1 < intervals.size(); ++i) {
+        if (std::abs(intervals[i] - majorDegrees) < 1e-6) {
+            minorDegrees = intervals[i + 1];
+            break;
+        }
+    }
+
+    const auto formatCoordinate = [](double value, double spacing, bool latitude) {
+        char text[64];
+        value = std::abs(value) < spacing * 0.25 ? 0.0 : value;
+        if (latitude) {
+            std::snprintf(text, sizeof(text), "%.1f°%s",
+                          std::abs(value), value > 0 ? "N" : value < 0 ? "S" : "");
+        } else {
+            std::snprintf(text, sizeof(text), "%.1f°%s",
+                          std::abs(value), value > 0 ? "E" : value < 0 ? "W" : "");
+        }
+        std::string result(text);
+        if (std::abs(spacing - std::round(spacing)) < 1e-6) {
+            std::snprintf(text, sizeof(text), "%.0f°%s",
+                          std::abs(value), latitude
+                              ? (value > 0 ? "N" : value < 0 ? "S" : "")
+                              : (value > 0 ? "E" : value < 0 ? "W" : ""));
+            result = text;
+        } else if (spacing < 1.0) {
+            const double minutes = std::abs(value) * 60.0;
+            if (std::abs(minutes - std::round(minutes)) < 1e-6) {
+                std::snprintf(text, sizeof(text), "%.0f′%s", std::round(minutes),
+                              latitude
+                                  ? (value > 0 ? "N" : value < 0 ? "S" : "")
+                                  : (value > 0 ? "E" : value < 0 ? "W" : ""));
+            } else {
+                std::snprintf(text, sizeof(text), "%.1f′%s", minutes,
+                              latitude
+                                  ? (value > 0 ? "N" : value < 0 ? "S" : "")
+                                  : (value > 0 ? "E" : value < 0 ? "W" : ""));
+            }
+            result = text;
+        }
+        return result;
+    };
+
+    const auto drawLabel = [&](const ImVec2& point, const std::string& text,
+                               const glm::vec3& color) {
+        if (!isInsideViewport(point, io.DisplaySize)) return;
+        const ImVec2 textSize = ImGui::CalcTextSize(text.c_str());
+        const ImVec2 padding(5.0F, 2.0F);
+        drawList->AddRectFilled(
+            ImVec2(point.x - textSize.x * 0.5F - padding.x,
+                   point.y - textSize.y * 0.5F - padding.y),
+            ImVec2(point.x + textSize.x * 0.5F + padding.x,
+                   point.y + textSize.y * 0.5F + padding.y),
+            IM_COL32(20, 24, 28, 210), 3.0F);
+        drawList->AddText(ImVec2(point.x - textSize.x * 0.5F,
+                                 point.y - textSize.y * 0.5F),
+                          IM_COL32(static_cast<int>(color.r * 255),
+                                   static_cast<int>(color.g * 255),
+                                   static_cast<int>(color.b * 255), 255), text.c_str());
+    };
+
+    const auto drawLevel = [&](double spacing, const GraticuleLineSettings& settings) {
+        if (!settings.labelsEnabled) return;
+
+        for (double lat = -90.0; lat <= 90.0 + 1e-6; lat += spacing) {
+            lat = std::clamp(lat, -90.0, 90.0);
+            ImVec2 best{};
+            bool found = false;
+            double bestDistance = std::numeric_limits<double>::infinity();
+            for (double lon = -180.0; lon <= 180.0 + 1e-6; lon += 5.0) {
+                lon = std::clamp(lon, -180.0, 180.0);
+                const double lonRad = glm::radians(lon);
+                const double latRad = glm::radians(lat);
+                const glm::dvec3 point(std::cos(latRad) * std::sin(lonRad),
+                                       -std::cos(latRad) * std::cos(lonRad),
+                                       std::sin(latRad));
+                ImVec2 screen{};
+                bool visible = false;
+                if (projectPoint(point, modelMatrix, mvp, io.DisplaySize, screen,
+                                 visible, projection, mapCenterLongitude) && visible) {
+                    const double dx = screen.x - io.DisplaySize.x * 0.5F;
+                    const double dy = screen.y - io.DisplaySize.y * 0.5F;
+                    const double distance = dx * dx + dy * dy;
+                    if (distance < bestDistance) {
+                        bestDistance = distance;
+                        best = screen;
+                        found = true;
+                    }
+                }
+                if (lon >= 180.0) break;
+            }
+            if (found) drawLabel(best, formatCoordinate(lat, spacing, true), settings.color);
+        }
+
+        for (double lon = -180.0; lon < 180.0; lon += spacing) {
+            lon = std::remainder(lon, 360.0);
+            ImVec2 best{};
+            bool found = false;
+            double bestDistance = std::numeric_limits<double>::infinity();
+            for (double lat = -90.0; lat <= 90.0 + 1e-6; lat += 5.0) {
+                lat = std::clamp(lat, -90.0, 90.0);
+                const double lonRad = glm::radians(lon);
+                const double latRad = glm::radians(lat);
+                const glm::dvec3 point(std::cos(latRad) * std::sin(lonRad),
+                                       -std::cos(latRad) * std::cos(lonRad),
+                                       std::sin(latRad));
+                ImVec2 screen{};
+                bool visible = false;
+                if (projectPoint(point, modelMatrix, mvp, io.DisplaySize, screen,
+                                 visible, projection, mapCenterLongitude) && visible) {
+                    const double dx = screen.x - io.DisplaySize.x * 0.5F;
+                    const double dy = screen.y - io.DisplaySize.y * 0.5F;
+                    const double distance = dx * dx + dy * dy;
+                    if (distance < bestDistance) {
+                        bestDistance = distance;
+                        best = screen;
+                        found = true;
+                    }
+                }
+                if (lat >= 90.0) break;
+            }
+            if (found) drawLabel(best, formatCoordinate(lon, spacing, false), settings.color);
+        }
+    };
+
+    drawLevel(static_cast<double>(majorDegrees), graticuleSettings_.major);
+    if (graticuleSettings_.minorEnabled) {
+        drawLevel(minorDegrees, graticuleSettings_.minor);
+    }
+}
+
+void UIManager::ProcessDistanceMeasure(const SphericalGrid& grid,
+                                       const glm::mat4& modelMatrix, float zoom) {
+    if (!distanceMeasureEnabled_) return;
+    const auto& io = ImGui::GetIO();
+    const auto projection = camera_ == nullptr ? ViewProjection::Orthographic
+                                               : camera_->GetProjection();
+    const double mapCenterLongitude = camera_ == nullptr ? 0.0
+                                                         : camera_->GetMapCenterLongitude();
+    const auto mvp = brushMvp(io.DisplaySize, modelMatrix, zoom, projection);
+    const auto hover = inspectHoverPoint(io.MousePos, io.DisplaySize, modelMatrix, zoom, projection);
+
+    if (hover && isInsideViewport(io.MousePos, io.DisplaySize) && !io.WantCaptureMouse) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Arrow);
+        static GLFWcursor* crosshair = nullptr;
+        if (crosshair == nullptr) crosshair = glfwCreateStandardCursor(GLFW_CROSSHAIR_CURSOR);
+        if (crosshair != nullptr) glfwSetCursor(glfwGetCurrentContext(), crosshair);
+
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            const glm::dvec3 clicked = glm::normalize(*hover);
+            if (io.KeyShift && distanceMeasureAnchor_) {
+                const glm::dvec3 anchor = glm::normalize(*distanceMeasureAnchor_);
+                if (glm::dot(anchor, clicked) < 1.0 - 1e-10) {
+                    distanceMeasureSegments_.emplace_back(anchor, clicked);
+                }
+                distanceMeasureAnchor_ = clicked;
+            } else {
+                distanceMeasureSegments_.clear();
+                distanceMeasureAnchor_ = clicked;
+            }
+        }
+    } else {
+        glfwSetCursor(glfwGetCurrentContext(), nullptr);
+    }
+    if (!hover || !distanceMeasureAnchor_) return;
+
+    const glm::dvec3 anchor = glm::normalize(*distanceMeasureAnchor_);
+    const glm::dvec3 target = glm::normalize(*hover);
+    auto* drawList = ImGui::GetForegroundDrawList();
+
+    const auto azimuthDegrees = [](const glm::dvec3& from, const glm::dvec3& to) {
+        const glm::dvec3 origin = glm::normalize(from);
+        const glm::dvec3 destination = glm::normalize(to);
+        glm::dvec3 east = glm::cross(glm::dvec3(0.0, 0.0, 1.0), origin);
+        if (glm::length(east) < 1e-10) east = glm::dvec3(1.0, 0.0, 0.0);
+        else east = glm::normalize(east);
+        const glm::dvec3 north = glm::normalize(glm::cross(origin, east));
+        double bearing = glm::degrees(std::atan2(glm::dot(destination, east),
+                                                  glm::dot(destination, north)));
+        if (bearing < 0.0) bearing += 360.0;
+        return bearing;
+    };
+
+    const auto drawSegment = [&](const glm::dvec3& segmentAnchor,
+                                 const glm::dvec3& segmentTarget,
+                                 bool drawLabel) {
+        const glm::dvec3 segmentA = glm::normalize(segmentAnchor);
+        const glm::dvec3 segmentB = glm::normalize(segmentTarget);
+        const double segmentAngle = std::acos(std::clamp(glm::dot(segmentA, segmentB), -1.0, 1.0));
+        if (segmentAngle <= 1e-10) return;
+        const double segmentSin = std::sin(segmentAngle);
+        ImVec2 segmentPrevious{};
+        bool segmentPreviousVisible = false;
+        constexpr int segmentArcSteps = 128;
+        for (int i = 0; i <= segmentArcSteps; ++i) {
+            const double t = static_cast<double>(i) / segmentArcSteps;
+            glm::dvec3 point = (segmentSin > 1e-8)
+                ? (std::sin((1.0 - t) * segmentAngle) / segmentSin) * segmentA
+                  + (std::sin(t * segmentAngle) / segmentSin) * segmentB
+                : segmentA;
+            point = glm::normalize(point);
+            ImVec2 screen{};
+            bool visible = false;
+            if (projectPoint(point, modelMatrix, mvp, io.DisplaySize, screen, visible,
+                             projection, mapCenterLongitude) && visible) {
+                if (segmentPreviousVisible)
+                    drawList->AddLine(segmentPrevious, screen,
+                                      IM_COL32(255, 220, 80, 240), 2.0F);
+                segmentPrevious = screen;
+                segmentPreviousVisible = true;
+            } else {
+                segmentPreviousVisible = false;
+            }
+        }
+
+        if (!drawLabel) return;
+        glm::dvec3 midpoint = (segmentSin > 1e-8)
+            ? (std::sin((1.0 - 0.5) * segmentAngle) / segmentSin) * segmentA
+              + (std::sin(0.5 * segmentAngle) / segmentSin) * segmentB
+            : segmentA;
+        midpoint = glm::normalize(midpoint);
+        ImVec2 midpointScreen{};
+        bool midpointVisible = false;
+        if (projectPoint(midpoint, modelMatrix, mvp, io.DisplaySize, midpointScreen,
+                         midpointVisible, projection, mapCenterLongitude) && midpointVisible) {
+            const double distanceKm = grid.GetSnapshot()->GetOptions().planetRadius * segmentAngle;
+            const double distanceMiles = distanceKm / 1.609344;
+            char text[128];
+            const double azimuth = azimuthDegrees(segmentA, segmentB);
+            std::snprintf(text, sizeof(text), "%.1f mi | %.1f km | %.1f deg", distanceMiles, distanceKm, azimuth);
+            const ImVec2 textSize = ImGui::CalcTextSize(text);
+            const ImVec2 padding(6.0F, 3.0F);
+            drawList->AddRectFilled(
+                ImVec2(midpointScreen.x - textSize.x * 0.5F - padding.x,
+                       midpointScreen.y - textSize.y * 0.5F - padding.y),
+                ImVec2(midpointScreen.x + textSize.x * 0.5F + padding.x,
+                       midpointScreen.y + textSize.y * 0.5F + padding.y),
+                IM_COL32(20, 24, 28, 220), 4.0F);
+            drawList->AddText(ImVec2(midpointScreen.x - textSize.x * 0.5F,
+                                     midpointScreen.y - textSize.y * 0.5F),
+                              IM_COL32(255, 255, 255, 255), text);
+        }
+    };
+
+    for (const auto& segment : distanceMeasureSegments_) {
+        drawSegment(segment.first, segment.second, true);
+    }
+    drawSegment(anchor, target, true);
 }
 
 void UIManager::RenderHoverReadout(const SphericalGrid& grid, const glm::mat4& modelMatrix, float zoom) {

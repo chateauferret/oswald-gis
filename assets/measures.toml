@@ -1,0 +1,17 @@
+[[measure]]
+name = "metre"
+plural = "metres"
+abbr = "m"
+metres = 1.0
+
+[[measure]]
+name = "mile"
+plural = "miles"
+abbr = "ml"
+metres = 1601.9
+
+[[measure]]
+name = "league"
+plural = "leagues"
+abbr = "lg"
+metres = 4805.7

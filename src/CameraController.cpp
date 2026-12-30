@@ -106,7 +106,7 @@ void CameraController::HandleScroll(double yOffset, bool captureMouse) {
     if (captureMouse || !std::isfinite(yOffset)) {
         return;
     }
-    zoom_ = std::clamp(zoom_ * std::exp(static_cast<float>(yOffset) * 0.12F), 0.4F, 4.0F);
+    zoom_ = std::clamp(zoom_ * std::exp(static_cast<float>(yOffset) * 0.12F), 0.8F, 64.0F);
 }
 
 void CameraController::Update(float deltaSeconds) {

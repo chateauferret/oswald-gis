@@ -19,6 +19,12 @@ void PlanetDialog::Open(const SphericalGrid& grid) {
     pendingPointCount_ = static_cast<int>(grid.GetSnapshot()->GetOptions().pointCount);
     pendingRelaxationIterations_ = static_cast<int>(
         grid.GetSnapshot()->GetOptions().relaxationIterations);
+    pendingSemiMajorAxis_ = grid.GetSnapshot()->GetOptions().semiMajorAxis;
+    pendingEccentricity_ = grid.GetSnapshot()->GetOptions().eccentricity;
+    pendingInclination_ = grid.GetSnapshot()->GetOptions().inclination;
+    pendingLongitudeAscendingNode_ = grid.GetSnapshot()->GetOptions().longitudeAscendingNode;
+    pendingArgumentPeriapsis_ = grid.GetSnapshot()->GetOptions().argumentPeriapsis;
+    pendingMeanAnomaly_ = grid.GetSnapshot()->GetOptions().meanAnomaly;
     error_.clear();
     open_ = true;
 }
@@ -29,6 +35,12 @@ void PlanetDialog::OpenNewProject(const GridOptions& options) {
     pendingPlanetRadius_ = options.planetRadius;
     pendingPointCount_ = static_cast<int>(options.pointCount);
     pendingRelaxationIterations_ = static_cast<int>(options.relaxationIterations);
+    pendingSemiMajorAxis_ = options.semiMajorAxis;
+    pendingEccentricity_ = options.eccentricity;
+    pendingInclination_ = options.inclination;
+    pendingLongitudeAscendingNode_ = options.longitudeAscendingNode;
+    pendingArgumentPeriapsis_ = options.argumentPeriapsis;
+    pendingMeanAnomaly_ = options.meanAnomaly;
     newProjectResult_.reset();
     error_.clear();
     open_ = true;
@@ -119,6 +131,18 @@ bool PlanetDialog::RenderDialog(SphericalGrid* grid, UndoStack* history,
             ImGui::EndTabItem();
         }
 
+        if (ImGui::BeginTabItem("Astronomical")) {
+            ImGui::Text("Orbit Geometry Controls");
+            // Add orbit geometry controls here
+            ImGui::InputDouble("Semi-major axis (km)", &pendingSemiMajorAxis_, 0.0, 0.0, "%.6g");
+            ImGui::InputDouble("Eccentricity", &pendingEccentricity_, 0.0, 0.0, "%.6g");
+            ImGui::InputDouble("Inclination (degrees)", &pendingInclination_, 0.0, 0.0, "%.6g");
+            ImGui::InputDouble("Longitude of ascending node (degrees)", &pendingLongitudeAscendingNode_, 0.0, 0.0, "%.6g");
+            ImGui::InputDouble("Argument of periapsis (degrees)", &pendingArgumentPeriapsis_, 0.0, 0.0, "%.6g");
+            ImGui::InputDouble("Mean anomaly at epoch (degrees)", &pendingMeanAnomaly_, 0.0, 0.0, "%.6g");
+            ImGui::EndTabItem();
+        }
+
         ImGui::EndTabBar();
     }
 
@@ -152,6 +176,28 @@ bool PlanetDialog::RenderDialog(SphericalGrid* grid, UndoStack* history,
                 static_cast<std::uint32_t>(pendingRelaxationIterations_);
             request.metadata = pendingMetadata_;
             request.densityColorMap = densityColorMapName_;
+
+            // Store astronomical parameters
+            request.semiMajorAxis = pendingSemiMajorAxis_;
+            request.eccentricity = pendingEccentricity_;
+            request.inclination = pendingInclination_;
+            request.longitudeAscendingNode = pendingLongitudeAscendingNode_;
+            request.argumentPeriapsis = pendingArgumentPeriapsis_;
+            request.meanAnomaly = pendingMeanAnomaly_;
+
+            // Validate astronomical parameters
+            if (request.semiMajorAxis <= 0.0)
+                throw std::invalid_argument("Semi-major axis must be positive.");
+            if (request.eccentricity < 0.0 || request.eccentricity >= 1.0)
+                throw std::invalid_argument("Eccentricity must be in the range [0, 1).");
+            if (request.inclination < -180.0 || request.inclination > 180.0)
+                throw std::invalid_argument("Inclination must be in the range [-180, 180] degrees.");
+            if (request.longitudeAscendingNode < -180.0 || request.longitudeAscendingNode > 180.0)
+                throw std::invalid_argument("Longitude of ascending node must be in the range [-180, 180] degrees.");
+            if (request.argumentPeriapsis < -180.0 || request.argumentPeriapsis > 180.0)
+                throw std::invalid_argument("Argument of periapsis must be in the range [-180, 180] degrees.");
+            if (request.meanAnomaly < -180.0 || request.meanAnomaly > 180.0)
+                throw std::invalid_argument("Mean anomaly at epoch must be in the range [-180, 180] degrees.");
 
             if (apply(request)) {
                 if (grid != nullptr) {

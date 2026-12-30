@@ -1619,7 +1619,7 @@ SphericalGrid::ResampledGrid SphericalGrid::PrepareResampledGrid(
     std::shared_ptr<SphericalGridSnapshot> target, GridGenerationControl* control,
     bool resampleSelection) const {
     const auto source = GetSnapshot();
-    const GridInterpolator interpolator(*source);
+    const GridInterpolator interpolator(*this);
     ResampledGrid result;
     std::vector<std::span<const float>> sourceValues;
     sourceValues.reserve(layers_.size());
@@ -1693,15 +1693,13 @@ void SphericalGrid::InstallResampledGrid(ResampledGrid result) {
     }
     snapshot_.store(std::move(result.snapshot));
     ++documentRevision_;
-    ++meshRevision_;
 }
 
-void SphericalGrid::SetPlanetRadius(double radiusKilometres) {
-    if (!std::isfinite(radiusKilometres) || radiusKilometres <= 0.0) {
-        throw std::invalid_argument("Planet radius must be finite and positive.");
-    }
+void SphericalGrid::SetPlanetParameters(PlanetParameters parameters) {
     const auto current = GetSnapshot();
-    if (current->GetOptions().planetRadius == radiusKilometres) {
+    if (current->GetOptions().planetRadius == parameters.radius &&
+        current->GetOptions().mass == parameters.mass &&
+        current->GetOptions().angularVelocity == parameters.angularVelocity) {
         return;
     }
     std::vector<float> elevations;
@@ -1710,7 +1708,9 @@ void SphericalGrid::SetPlanetRadius(double radiusKilometres) {
         elevations.push_back(vertex.elevation);
     }
     auto snapshot = std::make_shared<SphericalGridSnapshot>(*current, elevations);
-    snapshot->options_.planetRadius = radiusKilometres;
+    snapshot->options_.planetRadius = parameters.radius;
+    snapshot->options_.mass = parameters.mass;
+    snapshot->options_.angularVelocity = parameters.angularVelocity;
     snapshot_.store(std::move(snapshot));
     ++documentRevision_;
 }

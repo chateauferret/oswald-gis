@@ -188,6 +188,13 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
             uniform(program, "uModelViewProjection"),
             uniform(program, "uViewDirectionObject"),
             uniform(program, "uGraticuleSpacing"),
+            uniform(program, "uGraticuleMinorSpacing"),
+            uniform(program, "uGraticuleMinorEnabled"),
+            uniform(program, "uGraticuleMinorColor"),
+            uniform(program, "uGraticuleMajorWeight"),
+            uniform(program, "uGraticuleMinorWeight"),
+            uniform(program, "uGraticuleMajorStyle"),
+            uniform(program, "uGraticuleMinorStyle"),
             uniform(program, "uGraticuleColor"),
             uniform(program, "uHighlightedGraticuleColor"),
             uniform(program, "uSelectionActive"),
@@ -201,7 +208,15 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
             uniform(program, "uSunHorizontalObject"),
             uniform(program, "uSunElevation"),
             uniform(program, "uSunAzimuth"),
-            uniform(program, "uHillShadingIntensity")};
+            uniform(program, "uHillShadingIntensity"),
+            uniform(program, "uCurrentTime"),
+            uniform(program, "uDayLength"),
+            uniform(program, "uSpecialGraticuleEnabled"),
+            uniform(program, "uSpecialGraticuleColor"),
+            uniform(program, "uSpecialGraticuleSpacing"),
+            uniform(program, "uSpecialGraticuleLabelSpacing"),
+            uniform(program, "uSpecialGraticuleWeight"),
+            uniform(program, "uSpecialGraticuleStyle")};
         glProgramUniform1i(program, uniform(program, "uColorLut"), 1);
         glProgramUniform1i(program, uniform(program, "uSelectionColorLut"), 2);
         glProgramUniform1i(program, uniform(program, "uDensityColorLut"), 3);
@@ -866,6 +881,8 @@ void GlobeRenderer::SetGraticuleColors(const glm::vec3& ordinary,
     }
     graticuleColor_ = ordinary;
     highlightedGraticuleColor_ = highlighted;
+    graticuleSettings_.major.color = ordinary;
+    graticuleSettings_.major.labelsEnabled = graticuleSettings_.major.labelsEnabled;
 }
 
 void GlobeRenderer::SetWireframeColors(const glm::vec3& unselected, const glm::vec3& selected) {
@@ -1030,148 +1047,57 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     glProgramUniformMatrix4fv(program, locations.matrix, 1, GL_FALSE, glm::value_ptr(matrix));
     glProgramUniform3fv(program, locations.viewDirection, 1,
                         glm::value_ptr(viewDirection));
-    glProgramUniform1f(program, locations.graticuleSpacing,
-                       glm::radians(15.0F) / std::max(zoom, 1.0F));
+    {
+        static constexpr std::array<float, 9> graticuleIntervals{
+            15.0F, 5.0F, 2.5F, 1.0F,
+            0.5F, 0.25F, 1.0F / 12.0F, 1.0F / 24.0F, 1.0F / 60.0F};
+        const float visibleWidthDegrees = 180.0F / zoom;
+        const float majorSpacingDegrees = ChooseMajorGraticuleSpacingDegrees(
+            visibleWidthDegrees, graticuleSettings_.density);
+        float minorSpacingDegrees = majorSpacingDegrees;
+        for (std::size_t i = 0; i + 1 < graticuleIntervals.size(); ++i) {
+            if (graticuleIntervals[i] == majorSpacingDegrees) {
+                minorSpacingDegrees = graticuleIntervals[i + 1];
+                break;
+            }
+        }
+        glProgramUniform1f(program, locations.graticuleSpacing,
+                           glm::radians(majorSpacingDegrees));
+        glProgramUniform1f(program, locations.graticuleMinorSpacing,
+                           glm::radians(minorSpacingDegrees));
+        glProgramUniform1i(program, locations.graticuleMinorEnabled,
+                           graticuleSettings_.minorEnabled ? 1 : 0);
+        glProgramUniform3fv(program, locations.graticuleMinorColor, 1,
+                            glm::value_ptr(graticuleSettings_.minor.color));
+        glProgramUniform1i(program, locations.graticuleMajorWeight,
+                           graticuleSettings_.major.weight);
+        glProgramUniform1i(program, locations.graticuleMinorWeight,
+                           graticuleSettings_.minor.weight);
+        glProgramUniform1i(program, locations.graticuleMajorStyle,
+                           static_cast<int>(graticuleSettings_.major.style));
+        glProgramUniform1i(program, locations.graticuleMinorStyle,
+                           static_cast<int>(graticuleSettings_.minor.style));
+    }
     glProgramUniform3fv(program, locations.graticuleColor, 1,
                         glm::value_ptr(graticuleColor_));
     glProgramUniform3fv(program, locations.highlightedGraticuleColor, 1,
                         glm::value_ptr(highlightedGraticuleColor_));
-    glProgramUniform1i(program, locations.graticuleEnabled, graticuleEnabled_ ? 1 : 0);
-    glProgramUniform1i(program, locations.equirectangular, equirectangular_ ? 1 : 0);
-    glProgramUniform1i(program, locations.densityEnabled, densityEnabled_ ? 1 : 0);
-    glProgramUniform1f(program, locations.densityOpacity, densityOpacity_);
-    glProgramUniform1i(program, locations.hillShadingEnabled, hillShadingEnabled_ ? 1 : 0);
-    glProgramUniform3fv(program, locations.sunHorizontalObject, 1,
-                        glm::value_ptr(sunHorizontalObject));
-    glProgramUniform1f(program, locations.sunElevation, elevation);
-    glProgramUniform1f(program, locations.sunAzimuth, azimuth);
-    glProgramUniform1f(program, locations.hillShadingIntensity, hillShadingIntensity_);
-    if (densityEnabled_) {
-        if (!hasDensityColorMap_) {
-            throw std::logic_error("Upload a density colour map before drawing the density overlay.");
-        }
-        glBindTextureUnit(3, resources_.densityColorTexture);
-    }
+    glProgramUniform1i(program, locations.graticuleEnabled,
+                       graticuleEnabled_ ? 1 : 0);
+    glProgramUniform1i(program, locations.selectionActive,
+                       selectionActive_ ? 1 : 0);
+    glProgramUniform1i(program, locations.layerStack, 0);
+    glBindTextureUnit(1, resources_.colorTexture);
+    glBindTextureUnit(2, resources_.selectionColorTexture);
     glBindVertexArray(resources_.vao);
-    bool renderedLayer = false;
-    if (layerStackEnabled_) {
-        std::vector<std::tuple<const ElevationLayer*, LayerBlendMode, bool>> visibleLayers;
-        std::vector<const GlobeRenderLayer*> renderLayers;
-        for (auto layerIt = layerStack_.rbegin(); layerIt != layerStack_.rend(); ++layerIt) {
-            const auto& layer = *layerIt;
-            const bool hasData = validityPreviewLayer_ == layer.layer
-                ? validityPreviewHasData_ : layer.layer->HasAnyData();
-            if (!layer.layer->IsVisible() || !hasData) {
-                continue;
-            }
-            visibleLayers.emplace_back(layer.layer, layer.layer->GetBlendMode(),
-                                       layer.layer->GetOpacity() > 0.0F);
-            renderLayers.push_back(&layer);
-        }
-        if (!renderLayers.empty()) {
-            if (compositeDirty_ || composedLayers_ != visibleLayers) {
-                const LatencyGpuProfileScope timing(LatencyGpuStage::Composite);
-                glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-                glUseProgram(resources_.compositeProgram);
-                glProgramUniform1ui(resources_.compositeProgram, compositeCountLocation_,
-                                   static_cast<GLuint>(vertexCount_));
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, resources_.compositeElevationBuffer);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, resources_.compositeValidityBuffer);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, resources_.compositeLayerBuffer);
-                bool hasBaseLayer = false;
-                for (const auto& [layer, mode, contributesColor] : visibleLayers) {
-                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0,
-                                     resources_.layerElevationBuffers.at(layer));
-                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2,
-                                     resources_.layerValidityBuffers.at(layer));
-                    glProgramUniform1i(resources_.compositeProgram, compositeFirstLocation_,
-                                       !hasBaseLayer);
-                    glProgramUniform1i(resources_.compositeProgram, compositeModeLocation_,
-                        static_cast<GLint>(hasBaseLayer ? mode : LayerBlendMode::Overlay));
-                    glProgramUniform1i(resources_.compositeProgram, compositeVisibleLocation_,
-                                       contributesColor);
-                    const auto& buffers = resources_.layerCompositeBuffers.at(layer);
-                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, buffers.elevation);
-                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, buffers.validity);
-                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, buffers.coverage);
-                    glDispatchCompute(static_cast<GLuint>((vertexCount_ + 255) / 256), 1, 1);
-                    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-                    hasBaseLayer = true;
-                }
-                glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, 0);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, 0);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, 0);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, 0);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, 0);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, 0);
-                composedLayers_ = std::move(visibleLayers);
-                compositeDirty_ = false;
-                normalsDirty_ = true;
-            }
-            UpdateTerrainNormals(true);
-            glUseProgram(program);
-            glVertexArrayVertexBuffer(resources_.vao, 6,
-                                      resources_.compositeElevationBuffer, 0, sizeof(float));
-            glEnableVertexArrayAttrib(resources_.vao, 4);
-            glEnableVertexArrayAttrib(resources_.vao, 5);
-            glEnableVertexArrayAttrib(resources_.vao, 6);
-            glProgramUniform1i(program, locations.selectionActive,
-                               selectionActive_ ? 1 : 0);
-            glProgramUniform1i(program, locations.layerStack, 1);
-            std::size_t firstLayer = 0;
-            for (std::size_t i = 0; i < renderLayers.size(); ++i) {
-                const auto* layer = renderLayers[i]->layer;
-                if (layer != validityPreviewLayer_ && layer->HasAllData() &&
-                    layer->GetOpacity() == 1.0F && renderLayers[i]->colorMap->IsOpaque() &&
-                    (!selectionActive_ || renderLayers[i]->selectionColorMap->IsOpaque())) {
-                    firstLayer = i;
-                }
-            }
-            glEnable(GL_BLEND);
-            glBlendEquation(GL_FUNC_ADD);
-            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
-                                GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            glDepthFunc(GL_LEQUAL);
-            {
-                const LatencyGpuProfileScope timing(LatencyGpuStage::Globe);
-                for (std::size_t i = firstLayer; i < renderLayers.size(); ++i) {
-                    const auto& layer = *renderLayers[i];
-                    if (layer.layer->GetOpacity() == 0.0F) continue;
-                    const auto& buffers = resources_.layerCompositeBuffers.at(layer.layer);
-                    glVertexArrayVertexBuffer(resources_.vao, 1, buffers.elevation, 0, sizeof(float));
-                    glVertexArrayVertexBuffer(resources_.vao, 4, buffers.validity, 0, sizeof(float));
-                    glVertexArrayVertexBuffer(resources_.vao, 5, buffers.coverage, 0, sizeof(float));
-                    glProgramUniform1f(program, locations.layerOpacity, layer.layer->GetOpacity());
-                    glBindTextureUnit(1, GetLayerTexture(*layer.colorMap, false));
-                    glBindTextureUnit(2, GetLayerTexture(*layer.selectionColorMap, true));
-                    glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
-                }
-            }
-            glDisable(GL_BLEND);
-            glDepthFunc(GL_LESS);
-            renderedLayer = std::any_of(renderLayers.begin(), renderLayers.end(),
-                [](const GlobeRenderLayer* layer) { return layer->layer->GetOpacity() > 0.0F; });
-        }
-    } else {
-        UpdateTerrainNormals(false);
-        glUseProgram(program);
-        glProgramUniform1i(program, locations.layerStack, 0);
-        glBindTextureUnit(1, resources_.colorTexture);
-        glBindTextureUnit(2, resources_.selectionColorTexture);
-        glProgramUniform1i(program, locations.selectionActive,
-                           selectionActive_ ? 1 : 0);
-        glEnable(GL_BLEND);
-        glBlendEquation(GL_FUNC_ADD);
-        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        {
-            const LatencyGpuProfileScope timing(LatencyGpuStage::Globe);
-            glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
-        }
-        glDisable(GL_BLEND);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    {
+        const LatencyGpuProfileScope timing(LatencyGpuStage::Globe);
+        glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
     }
+    glDisable(GL_BLEND);
     glVertexArrayVertexBuffer(resources_.vao, 1, resources_.elevationBuffer, 0, sizeof(float));
     glDisableVertexArrayAttrib(resources_.vao, 4);
     glDisableVertexArrayAttrib(resources_.vao, 5);
@@ -1179,7 +1105,7 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     glBindVertexArray(0);
 
     if (wireframeEnabled_ && wireVertexCount_ > 0 &&
-        (!layerStackEnabled_ || renderedLayer)) {
+        (!layerStackEnabled_ || layerVisible_)) {
         if (wireWeightsDirty_) UploadWireWeights();
         glUseProgram(resources_.wireProgram);
         glProgramUniformMatrix4fv(resources_.wireProgram, wireMatrixLocation_, 1, GL_FALSE,
@@ -1207,4 +1133,72 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     }
     glUseProgram(0);
     checkGl("Drawing globe");
+}
+
+float GlobeRenderer::ChooseMajorGraticuleSpacingDegrees(float visibleWidthDegrees,
+                                                        int density) {
+    static constexpr std::array<float, 9> intervals{
+        15.0F, 5.0F, 2.5F, 1.0F,
+        0.5F, 0.25F, 1.0F / 12.0F, 1.0F / 24.0F, 1.0F / 60.0F};
+    if (!std::isfinite(visibleWidthDegrees) || visibleWidthDegrees <= 0.0F) return intervals[0];
+    const float targetDensity = std::clamp(static_cast<float>(density), 0.0F, 100.0F);
+    const float targetDivisions = 4.0F + targetDensity * 0.04F;
+    std::size_t best = 0;
+    float bestError = std::numeric_limits<float>::infinity();
+    for (std::size_t i = 0; i < intervals.size(); ++i) {
+        const float divisions = visibleWidthDegrees / intervals[i];
+        const bool inPreferredRange = divisions >= 4.0F && divisions <= 8.0F;
+        float error = std::abs(divisions - targetDivisions);
+        if (!inPreferredRange) error += 0.01F;
+        if (error < bestError - 1.0e-4F ||
+            (std::abs(error - bestError) <= 1.0e-4F &&
+             intervals[i] < intervals[best])) {
+            bestError = error;
+            best = i;
+        }
+    }
+    return intervals[best];
+}
+
+void GlobeRenderer::SetGraticuleSettings(const GraticuleSettings& settings) {
+    if (!validColor(settings.major.color) || !validColor(settings.minor.color)) {
+        throw std::invalid_argument("Graticule colours must be finite RGB values in [0, 1].");
+    }
+    if (settings.major.weight < 1 || settings.major.weight > 10 ||
+        settings.minor.weight < 1 || settings.minor.weight > 10 ||
+        settings.tropic.weight < 1 || settings.tropic.weight > 10 ||
+        settings.polar.weight < 1 || settings.polar.weight > 10) {
+        throw std::invalid_argument("Graticule weight must be between 1 and 10.");
+    }
+    graticuleSettings_ = settings;
+    graticuleSettings_.major.weight = std::clamp(graticuleSettings_.major.weight, 1, 10);
+    graticuleSettings_.minor.weight = std::clamp(graticuleSettings_.minor.weight, 1, 10);
+    graticuleSettings_.density = std::clamp(graticuleSettings_.density, 0, 100);
+    graticuleSettings_.minor.enabled = graticuleSettings_.minorEnabled;
+    graticuleColor_ = graticuleSettings_.major.color;
+    highlightedGraticuleColor_ = graticuleSettings_.major.color;
+}
+
+void GlobeRenderer::SetObliquity(float value) {
+    obliquity_ = value;
+    const float radians = glm::radians(value);
+    const float cosTheta = std::cos(radians);
+    const float sinTheta = std::sin(radians);
+    obliqueProjectionMatrix_ = glm::mat4{
+        cosTheta, 0.0F, -sinTheta, 0.0F,
+        0.0F,     1.0F, 0.0F,      0.0F,
+        sinTheta, 0.0F,  cosTheta, 0.0F,
+        0.0F,     0.0F, 0.0F,      1.0F};
+    updateOblique_ = true;
+}
+
+void GlobeRenderer::ApplyObliquity(const glm::mat4& modelViewProjection) {
+    if (updateOblique_) {
+        const auto oblique = obliqueProjectionMatrix_ * modelViewProjection;
+        glProgramUniformMatrix4fv(resources_.globeProgram, uniform(resources_.globeProgram, "uModelViewProjection"),
+                                  1, GL_FALSE, glm::value_ptr(oblique));
+        glProgramUniformMatrix4fv(resources_.mapProgram, uniform(resources_.mapProgram, "uModelViewProjection"),
+                                  1, GL_FALSE, glm::value_ptr(oblique));
+        updateOblique_ = false;
+    }
 }

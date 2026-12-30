@@ -28,6 +28,30 @@ struct GlobeRenderLayer {
           selectionColorMap(&layerSelectionColorMap) {}
 };
 
+enum class GraticuleLineStyle {
+    Solid,
+    Double,
+    Dashed,
+    Dotted,
+};
+
+struct GraticuleLineSettings {
+    glm::vec3 color{0.75F};
+    int weight = 1;
+    GraticuleLineStyle style = GraticuleLineStyle::Solid;
+    bool labelsEnabled = true;
+    bool enabled = true;
+};
+
+struct GraticuleSettings {
+    GraticuleLineSettings major;
+    GraticuleLineSettings minor;
+    GraticuleLineSettings tropics;
+    GraticuleLineSettings polarCircles;
+    bool minorEnabled = true;
+    int density = 50;
+};
+
 class GlobeRenderer {
 public:
     // GeometryReference is retained for before/after profiling and visual comparison.
@@ -71,6 +95,10 @@ public:
     void SetLayerVisible(bool visible) { layerVisible_ = visible; }
     bool IsLayerVisible() const { return layerVisible_; }
     void SetGraticuleColors(const glm::vec3& ordinary, const glm::vec3& highlighted);
+    void SetGraticuleSettings(const GraticuleSettings& settings);
+    const GraticuleSettings& GetGraticuleSettings() const { return graticuleSettings_; }
+    static float ChooseMajorGraticuleSpacingDegrees(float visibleWidthDegrees,
+                                                    int density = 50);
     void SetWireframeColors(const glm::vec3& unselected, const glm::vec3& selected);
     void SetWireframeEnabled(bool enabled);
     bool IsWireframeEnabled() const { return wireframeEnabled_; }
@@ -126,8 +154,22 @@ private:
         GLint matrix;
         GLint viewDirection;
         GLint graticuleSpacing;
-        GLint graticuleColor;
-        GLint highlightedGraticuleColor;
+        GLint graticuleMinorSpacing;
+        GLint graticuleMinorEnabled;
+        GLint graticuleMinorColor;
+        GLint graticuleMajorWeight;
+        GLint graticuleMinorWeight;
+        GLint graticuleMajorStyle;
+        GLint graticuleMinorStyle;
+        GLint graticuleObliquity;
+        GLint graticuleTropicsEnabled;
+        GLint graticuleTropicsColor;
+        GLint graticuleTropicsWeight;
+        GLint graticuleTropicsStyle;
+        GLint graticulePolarEnabled;
+        GLint graticulePolarColor;
+        GLint graticulePolarWeight;
+        GLint graticulePolarStyle;
         GLint selectionActive;
         GLint graticuleEnabled;
         GLint equirectangular;
@@ -175,6 +217,7 @@ private:
     glm::vec3 highlightedGraticuleColor_{1.0F};
     glm::vec3 wireframeColor_{1.0F, 1.0F, 0.0F};
     glm::vec3 wireframeSelectedColor_{0.5F, 0.5F, 0.0F};
+    GraticuleSettings graticuleSettings_;
     GLint wireMatrixLocation_ = -1;
     GLint wireDepthBiasLocation_ = -1;
     GLint wireSelectionActiveLocation_ = -1;

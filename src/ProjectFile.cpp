@@ -17,7 +17,7 @@ static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
 
 constexpr std::array<char, 8> magic{'O', 'S', 'W', 'A', 'L', 'D', '\r', '\n'};
-constexpr std::uint32_t version = 6;
+constexpr std::uint32_t version = 7;
 constexpr std::uint32_t maxString = 1'048'576;
 constexpr std::uint32_t maxLayers = 1024;
 constexpr auto noActiveLayer = std::numeric_limits<std::uint32_t>::max();
@@ -181,6 +181,12 @@ void ProjectFile::Save(const std::filesystem::path& path, SphericalGrid& grid) {
     writer.U32(options.seed);
     writer.U32(options.relaxationIterations);
     writer.Double(options.planetRadius);
+    writer.Double(options.sunlightIntensity);
+    writer.Double(options.ambientLightIntensity);
+    writer.Double(options.atmosphericDensity);
+    writer.Double(options.semiMajorAxis);
+    writer.Double(options.eccentricityRatio);
+    writer.Double(options.obliquity);
     const auto& vertices = snapshot->GetVertices();
     writer.U32(static_cast<std::uint32_t>(vertices.size()));
     writer.U32(static_cast<std::uint32_t>(snapshot->GetTriangleIndices().size()));

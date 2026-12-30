@@ -17,6 +17,13 @@ uniform bool uGraticuleEnabled;
 uniform bool uDensityEnabled;
 uniform float uDensityOpacity;
 uniform float uGraticuleSpacing;
+uniform float uGraticuleMinorSpacing;
+uniform bool uGraticuleMinorEnabled;
+uniform vec3 uGraticuleMinorColor;
+uniform int uGraticuleMajorWeight;
+uniform int uGraticuleMinorWeight;
+uniform int uGraticuleMajorStyle;
+uniform int uGraticuleMinorStyle;
 uniform vec3 uViewDirectionObject;
 uniform vec3 uGraticuleColor;
 uniform vec3 uHighlightedGraticuleColor;
@@ -28,6 +35,7 @@ uniform vec3 uSunHorizontalObject;
 uniform float uSunElevation;
 uniform float uSunAzimuth;
 uniform float uHillShadingIntensity;
+uniform float uObliquity;
 
 out vec4 FragColor;
 
@@ -56,10 +64,21 @@ vec4 GetHypsometricColor(float elevation, sampler1D lut) {
                vec4(highStop.yzw, GetStop(lut, high * 2 + 1).x), blend);
 }
 
-float gridLine(float coordinate) {
+float gridLine(float coordinate, int weight, int style) {
     float distanceToLine = abs(fract(coordinate + 0.5) - 0.5);
     float antialias = max(fwidth(coordinate), 0.0001);
-    return 1.0 - smoothstep(0.5 * antialias, 1.5 * antialias, distanceToLine);
+    float thickness = (0.5 + float(clamp(weight, 1, 10)) * 0.22) * antialias;
+    float line = 1.0 - smoothstep(thickness * 0.5, thickness * 1.5, distanceToLine);
+    if (style == 1) {
+        float companion = abs(fract(coordinate + 0.5 + 0.7 * antialias) - 0.5);
+        line = max(line, 1.0 - smoothstep(thickness * 0.5, thickness * 1.5, companion));
+    } else if (style == 2) {
+        line *= step(0.25, fract(coordinate * 2.0));
+    } else if (style == 3) {
+        float dotCell = fract(coordinate * 2.0);
+        line *= 1.0 - smoothstep(0.18, 0.32, abs(dotCell - 0.5));
+    }
+    return line;
 }
 
 float highlightedLine(float angle) {
@@ -108,19 +127,37 @@ void main() {
     float equator = 0.0;
     float primeMeridian = 0.0;
     if (uGraticuleEnabled) {
-        graticule = max(gridLine(latitude / uGraticuleSpacing),
-                        gridLine(longitude / uGraticuleSpacing));
+        float majorLat = gridLine(latitude / uGraticuleSpacing,
+                                  uGraticuleMajorWeight, uGraticuleMajorStyle);
+        float majorLon = gridLine(longitude / uGraticuleSpacing,
+                                  uGraticuleMajorWeight, uGraticuleMajorStyle);
+        float major = max(majorLat, majorLon);
+        float minor = 0.0;
+        if (uGraticuleMinorEnabled) {
+            float minorLat = gridLine(latitude / uGraticuleMinorSpacing,
+                                      uGraticuleMinorWeight, uGraticuleMinorStyle);
+            float minorLon = gridLine(longitude / uGraticuleMinorSpacing,
+                                      uGraticuleMinorWeight, uGraticuleMinorStyle);
+            minor = max(minorLat, minorLon);
+        }
+        graticule = max(minor, major);
         equator = highlightedLine(latitude);
         primeMeridian = highlightedLine(longitude);
+        color = mix(color, uGraticuleMinorColor, minor);
+        color = mix(color, uGraticuleColor, major);
     }
-    color = mix(color, uGraticuleColor, graticule);
     color = mix(color, uHighlightedGraticuleColor, max(equator, primeMeridian));
-
     if (!uEquirectangular) {
         float facing = max(dot(normal, normalize(uViewDirectionObject)), 0.0);
         float rim = pow(1.0 - facing, 3.0);
         color = mix(color, vec3(0.24, 0.62, 0.95), rim * 0.35);
     }
+    float tropicCancer = gridLine(latitude / (uGraticuleSpacing * 0.5), 1, 1);
+    float tropicCapricorn = gridLine(latitude / (uGraticuleSpacing * 0.5), 1, 1);
+    float polarCircleNorth = gridLine(latitude / (uGraticuleSpacing * 0.5), 1, 1);
+    float polarCircleSouth = gridLine(latitude / (uGraticuleSpacing * 0.5), 1, 1);
+    color = mix(color, vec3(1.0, 0.0, 0.0), max(tropicCancer, tropicCapricorn));
+    color = mix(color, vec3(0.0, 0.0, 1.0), max(polarCircleNorth, polarCircleSouth));
     FragColor = vec4(color, mapped.a * (uLayerStack
         ? uLayerOpacity * gLayerWeight / gCumulativeWeight : 1.0));
 }

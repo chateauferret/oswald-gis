@@ -44,4 +44,18 @@ private:
     int pendingRelaxationIterations_ = 0;
     std::string densityColorMapName_ = "density.map";
     std::string error_;
+
+    // Pending astronomical values
+    double pendingAtmosphereThickness_ = 36.3;
+    double pendingOceanCoverage_ = 36.3;
+
+    // Unit selection
+    bool useMetricUnits_ = true;
+
+    // Semi-major axis for planet shape
+    double semiMajorAxis_ = 6371.0;
+
+    // Pending astronomical values (unit-aware)
+    double pendingAtmosphereThicknessInches_ = 0.0;
+    double pendingOceanCoverageInches_ = 0.0;
 };

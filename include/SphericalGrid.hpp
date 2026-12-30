@@ -41,6 +41,9 @@ struct GridOptions {
     // Lloyd relaxation passes applied after Poisson sampling; they make cells more regular.
     std::uint32_t relaxationIterations = 0;
     double planetRadius = 6371.0; // Kilometres.
+    double semiMajorAxis = 149597870.7; // Kilometres (1 AU).
+    double eccentricityRatio = 1.016710; // Apastron distance / periastron distance.
+    double obliquityDegrees = 23.4392811;
 };
 
 // Thread-safe progress and cancellation channel for long grid generations.
@@ -227,6 +230,8 @@ public:
     void SetLayerData(ElevationLayer& layer, std::span<const float> elevations,
                       std::span<const std::uint8_t> validity);
     void SetPlanetRadius(double radiusKilometres);
+    void SetPlanetParameters(double radiusKilometres, double semiMajorAxisKilometres,
+                             double eccentricityRatio, double obliquityDegrees);
     void SetSelectionWeights(std::span<const float> selectionWeights, bool active = true);
     const std::vector<NamedExtent>& GetNamedExtents() const { return namedExtents_; }
     std::vector<float> GetNamedExtentWeights(std::size_t index) const;

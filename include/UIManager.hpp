@@ -542,6 +542,10 @@ private:
     ComputeBackendPreference pendingComputeBackend_ = ComputeBackendPreference::Auto;
     std::unordered_map<const ElevationLayer*, HistogramCacheEntry> histogramCache_;
     CameraController* camera_ = nullptr;
+    bool distanceMeasureEnabled_ = false;
+    bool distanceMeasurePreviousBrushActive_ = false;
+    std::optional<glm::dvec3> distanceMeasureAnchor_;
+    std::vector<std::pair<glm::dvec3, glm::dvec3>> distanceMeasureSegments_;
     bool hoverReadoutEnabled_ = true;
     bool viewportWireframe_ = false;
     bool viewportGraticule_ = true;
@@ -669,4 +673,9 @@ private:
     float pendingHillSunDirectionDegrees_ = -45.0F;
     float pendingHillSunElevationDegrees_ = 45.0F;
     float pendingHillShadingIntensity_ = 0.75F;
+    void ProcessDistanceMeasure(const SphericalGrid& grid,
+                                const glm::mat4& modelMatrix, float zoom);
+    void ProcessGraticuleLabels(const glm::mat4& modelMatrix, float zoom);
+    GraticuleSettings graticuleSettings_;
+    GraticuleSettings pendingGraticuleSettings_;
 };

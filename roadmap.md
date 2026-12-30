@@ -327,39 +327,41 @@ boundaries, script format, and build/test details.
 
       (b) Choose the interval at which major graticule lines are drawn as whichever of the intervals listed at (a) allows about 4-8 major divisions to be accommodated within the display. Draw minor graticule lines, if enabled, at one level below the major lines' interval. Update these graticule parameters whenever the zoom level changes.
 
-   36.3. In the Planet dialog, provide a tab "Astronomical". On that tab place controls for the latitudes of each of the following, and store these as planet parameters. Validate that the values submitted are in this order from northernmost to southernmost, and default them to Earth values:
+   36.3. In the Planet dialog, provide a tab "Astronomical". On that tab place controls for the geometry of the planet's orbit, and store these as planet parameters.
 
-      (a) Arctic Circle
+      (a) Semi-major axis (astronomical units, kilometres or miles)
 
-      (b) Tropic of Cancer
+      (b) Eccentricity (ratio of apastron distance to periastron distance)
 
-      (c) Tropic of Capricorn
+      (c) Obliquity (axial tilt) (degrees)
 
-      (d) Antarctic Circle
+   Other metrics will be specified in a later requirement.
    
-   36.4. Place checkboxes on the graticule settings to enable or disable independently lines of latitude for each of the four geodesics listed at 36.3. Also for each provide the same controls as for the minor graticule lines (colour, weight, style and enable/disable).
+   36.4. Calculate the latitudes of the tropics and arctic/antarctic circles from the planet's obliquity given in the astronomical metrics panel. Place checkboxes on the graticule settings to enable or disable independently lines of latitude for (a) the tropics and (b) the arctic/antarctic circles.   
+   
+   Also for each provide the same controls as for the minor graticule lines (colour, weight, style and enable/disable).
 
 37. **Deterrace algorithm**.
 
 38. **Different brush shapes**.
 39. **Flood fill algorithm**.
 40. **Normal map**.
-41. Erosion byproduct maps
-42. Colourmap blending functions
-43. Azimuth map
-44. Slope map
-45. Duplicate layer (shallow copy)
-46. Drainage map
-47. Reselect
-48. Invert selection
-49. Magic wand selection
-50. Select by slope, azimuth and normal
-51. Expand and contract selection
-52. Flow restructure
-53. Basin depth
-54. Distance field 
-55. Convolution kernel algorithm
-56. Unsharp mask algorithm
-57. Posterise algorithm
-58. Inset overview map
-59. Distance units
+41. **Erosion byproduct maps**.
+42. **Colourmap blending functions**.
+43. **Azimuth map**.
+44. **Slope map**.
+45. **Duplicate layer (shallow copy)**.
+46. **Drainage map**.
+47. **Reselect**.
+48. **Invert selection**.
+49. **Magic wand selection**.
+50. **Select by slope, azimuth and normal**.
+51. **Expand and contract selection**.
+52. **Flow restructure**.
+53. **Basin depth**.
+54. **Distance field**.
+55. **Convolution kernel algorithm**.
+56. **Unsharp mask algorithm**.
+57. **Posterise algorithm**.
+58. **Inset overview map**.
+59. **Distance units**.

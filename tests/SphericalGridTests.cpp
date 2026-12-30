@@ -883,6 +883,27 @@ void verifyOptimisation() {
           "Regional optimisation moved points outside the selection.");
 }
 
+void verifyAstronomicalParameters() {
+    SphericalGrid grid({1000, 0.0, 18});
+    grid.SetPlanetParameters(6371.0, 149597870.7, 1.016710, 23.4392811);
+    const auto before = grid.GetSnapshot();
+
+    grid.SetPlanetParameters(6000.0, 1'000'000'000.0, 1.5, 30.0);
+    const auto after = grid.GetSnapshot();
+    check(after != before &&
+          after->GetOptions().planetRadius == 6000.0 &&
+          after->GetOptions().semiMajorAxis == 1'000'000'000.0 &&
+          after->GetOptions().eccentricityRatio == 1.5 &&
+          after->GetOptions().obliquityDegrees == 30.0,
+          "Astronomical planet parameters did not update atomically.");
+
+    expectInvalid([&] { grid.SetPlanetParameters(0.0, 1.0, 1.0, 23.0); });
+    expectInvalid([&] { grid.SetPlanetParameters(6000.0, 0.0, 1.0, 23.0); });
+    expectInvalid([&] { grid.SetPlanetParameters(6000.0, 1.0, 0.5, 23.0); });
+    expectInvalid([&] { grid.SetPlanetParameters(6000.0, 1.0, 1.0, -1.0); });
+    expectInvalid([&] { grid.SetPlanetParameters(6000.0, 1.0, 1.0, 91.0); });
+    check(grid.GetSnapshot() == after, "Invalid astronomical parameters changed the model.");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -915,6 +936,7 @@ int main(int argc, char** argv) {
             verifyLayerElevationEdits();
             verifyDensityResampling();
             verifyOptimisation();
+            verifyAstronomicalParameters();
         }
         std::cout << "Spherical grid tests passed.\n";
         return 0;

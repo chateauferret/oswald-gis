@@ -19,12 +19,11 @@ void PlanetDialog::Open(const SphericalGrid& grid) {
     pendingPointCount_ = static_cast<int>(grid.GetSnapshot()->GetOptions().pointCount);
     pendingRelaxationIterations_ = static_cast<int>(
         grid.GetSnapshot()->GetOptions().relaxationIterations);
-    pendingSemiMajorAxis_ = grid.GetSnapshot()->GetOptions().semiMajorAxis;
-    pendingEccentricity_ = grid.GetSnapshot()->GetOptions().eccentricity;
-    pendingInclination_ = grid.GetSnapshot()->GetOptions().inclination;
-    pendingLongitudeAscendingNode_ = grid.GetSnapshot()->GetOptions().longitudeAscendingNode;
-    pendingArgumentPeriapsis_ = grid.GetSnapshot()->GetOptions().argumentPeriapsis;
-    pendingMeanAnomaly_ = grid.GetSnapshot()->GetOptions().meanAnomaly;
+    pendingSemiMajorAxisKm_ = grid.GetSnapshot()->GetOptions().semiMajorAxis;
+    pendingSemiMajorAxisValue_ = pendingSemiMajorAxisKm_ / 149597870.7;
+    pendingSemiMajorAxisUnit_ = 0;
+    pendingEccentricityRatio_ = grid.GetSnapshot()->GetOptions().eccentricityRatio;
+    pendingObliquityDegrees_ = grid.GetSnapshot()->GetOptions().obliquityDegrees;
     error_.clear();
     open_ = true;
 }
@@ -35,12 +34,11 @@ void PlanetDialog::OpenNewProject(const GridOptions& options) {
     pendingPlanetRadius_ = options.planetRadius;
     pendingPointCount_ = static_cast<int>(options.pointCount);
     pendingRelaxationIterations_ = static_cast<int>(options.relaxationIterations);
-    pendingSemiMajorAxis_ = options.semiMajorAxis;
-    pendingEccentricity_ = options.eccentricity;
-    pendingInclination_ = options.inclination;
-    pendingLongitudeAscendingNode_ = options.longitudeAscendingNode;
-    pendingArgumentPeriapsis_ = options.argumentPeriapsis;
-    pendingMeanAnomaly_ = options.meanAnomaly;
+    pendingSemiMajorAxisKm_ = options.semiMajorAxis;
+    pendingSemiMajorAxisValue_ = pendingSemiMajorAxisKm_ / 149597870.7;
+    pendingSemiMajorAxisUnit_ = 0;
+    pendingEccentricityRatio_ = options.eccentricityRatio;
+    pendingObliquityDegrees_ = options.obliquityDegrees;
     newProjectResult_.reset();
     error_.clear();
     open_ = true;
@@ -132,14 +130,33 @@ bool PlanetDialog::RenderDialog(SphericalGrid* grid, UndoStack* history,
         }
 
         if (ImGui::BeginTabItem("Astronomical")) {
-            ImGui::Text("Orbit Geometry Controls");
-            // Add orbit geometry controls here
-            ImGui::InputDouble("Semi-major axis (km)", &pendingSemiMajorAxis_, 0.0, 0.0, "%.6g");
-            ImGui::InputDouble("Eccentricity", &pendingEccentricity_, 0.0, 0.0, "%.6g");
-            ImGui::InputDouble("Inclination (degrees)", &pendingInclination_, 0.0, 0.0, "%.6g");
-            ImGui::InputDouble("Longitude of ascending node (degrees)", &pendingLongitudeAscendingNode_, 0.0, 0.0, "%.6g");
-            ImGui::InputDouble("Argument of periapsis (degrees)", &pendingArgumentPeriapsis_, 0.0, 0.0, "%.6g");
-            ImGui::InputDouble("Mean anomaly at epoch (degrees)", &pendingMeanAnomaly_, 0.0, 0.0, "%.6g");
+            const int previousUnit = pendingSemiMajorAxisUnit_;
+            if (ImGui::Combo("Semi-major axis unit", &pendingSemiMajorAxisUnit_,
+                         "Astronomical units\0Kilometres\0Miles\0") &&
+                previousUnit != pendingSemiMajorAxisUnit_) {
+                static constexpr double auKm = 149597870.7;
+                static constexpr double mileKm = 1.609344;
+                const double km = previousUnit == 0
+                    ? pendingSemiMajorAxisValue_ * auKm
+                    : previousUnit == 1
+                        ? pendingSemiMajorAxisValue_
+                        : pendingSemiMajorAxisValue_ * mileKm;
+                pendingSemiMajorAxisKm_ = km;
+                pendingSemiMajorAxisValue_ = pendingSemiMajorAxisUnit_ == 0
+                    ? km / auKm
+                    : pendingSemiMajorAxisUnit_ == 1
+                        ? km
+                        : km / mileKm;
+            }
+            ImGui::InputDouble("Semi-major axis", &pendingSemiMajorAxisValue_,
+                               0.0, 0.0, "%.9g");
+            ImGui::InputDouble("Apastron / periastron ratio", &pendingEccentricityRatio_,
+                               0.0, 0.0, "%.9g");
+            ImGui::InputDouble("Obliquity (degrees)", &pendingObliquityDegrees_,
+                               0.0, 0.0, "%.6g");
+            ImGui::TextDisabled("Tropic latitudes: +/- %.3f deg", pendingObliquityDegrees_);
+            ImGui::TextDisabled("Polar-circle latitudes: +/- %.3f deg",
+                                90.0 - pendingObliquityDegrees_);
             ImGui::EndTabItem();
         }
 
@@ -168,6 +185,20 @@ bool PlanetDialog::RenderDialog(SphericalGrid* grid, UndoStack* history,
                  pendingPointCount_ > static_cast<int>(GridOptions::maximumPointCount)))
                 throw std::invalid_argument("Point count must be between 100,000 and 10,000,000.");
 
+            static constexpr double auKm = 149597870.7;
+            static constexpr double mileKm = 1.609344;
+            pendingSemiMajorAxisKm_ = pendingSemiMajorAxisUnit_ == 0
+                ? pendingSemiMajorAxisValue_ * auKm
+                : pendingSemiMajorAxisUnit_ == 1
+                    ? pendingSemiMajorAxisValue_
+                    : pendingSemiMajorAxisValue_ * mileKm;
+            if (!std::isfinite(pendingSemiMajorAxisKm_) || pendingSemiMajorAxisKm_ <= 0.0)
+                throw std::invalid_argument("Semi-major axis must be finite and positive.");
+            if (!std::isfinite(pendingEccentricityRatio_) || pendingEccentricityRatio_ < 1.0)
+                throw std::invalid_argument("Apastron / periastron ratio must be at least 1.");
+            if (!std::isfinite(pendingObliquityDegrees_) || pendingObliquityDegrees_ < 0.0 || pendingObliquityDegrees_ > 90.0)
+                throw std::invalid_argument("Obliquity must be between 0 and 90 degrees.");
+
             PlanetApplyRequest request;
             request.options = current;
             request.options.planetRadius = pendingPlanetRadius_;
@@ -177,27 +208,9 @@ bool PlanetDialog::RenderDialog(SphericalGrid* grid, UndoStack* history,
             request.metadata = pendingMetadata_;
             request.densityColorMap = densityColorMapName_;
 
-            // Store astronomical parameters
-            request.semiMajorAxis = pendingSemiMajorAxis_;
-            request.eccentricity = pendingEccentricity_;
-            request.inclination = pendingInclination_;
-            request.longitudeAscendingNode = pendingLongitudeAscendingNode_;
-            request.argumentPeriapsis = pendingArgumentPeriapsis_;
-            request.meanAnomaly = pendingMeanAnomaly_;
-
-            // Validate astronomical parameters
-            if (request.semiMajorAxis <= 0.0)
-                throw std::invalid_argument("Semi-major axis must be positive.");
-            if (request.eccentricity < 0.0 || request.eccentricity >= 1.0)
-                throw std::invalid_argument("Eccentricity must be in the range [0, 1).");
-            if (request.inclination < -180.0 || request.inclination > 180.0)
-                throw std::invalid_argument("Inclination must be in the range [-180, 180] degrees.");
-            if (request.longitudeAscendingNode < -180.0 || request.longitudeAscendingNode > 180.0)
-                throw std::invalid_argument("Longitude of ascending node must be in the range [-180, 180] degrees.");
-            if (request.argumentPeriapsis < -180.0 || request.argumentPeriapsis > 180.0)
-                throw std::invalid_argument("Argument of periapsis must be in the range [-180, 180] degrees.");
-            if (request.meanAnomaly < -180.0 || request.meanAnomaly > 180.0)
-                throw std::invalid_argument("Mean anomaly at epoch must be in the range [-180, 180] degrees.");
+            request.options.semiMajorAxis = pendingSemiMajorAxisKm_;
+            request.options.eccentricityRatio = pendingEccentricityRatio_;
+            request.options.obliquityDegrees = pendingObliquityDegrees_;
 
             if (apply(request)) {
                 if (grid != nullptr) {

@@ -181,12 +181,9 @@ void ProjectFile::Save(const std::filesystem::path& path, SphericalGrid& grid) {
     writer.U32(options.seed);
     writer.U32(options.relaxationIterations);
     writer.Double(options.planetRadius);
-    writer.Double(options.sunlightIntensity);
-    writer.Double(options.ambientLightIntensity);
-    writer.Double(options.atmosphericDensity);
     writer.Double(options.semiMajorAxis);
     writer.Double(options.eccentricityRatio);
-    writer.Double(options.obliquity);
+    writer.Double(options.obliquityDegrees);
     const auto& vertices = snapshot->GetVertices();
     writer.U32(static_cast<std::uint32_t>(vertices.size()));
     writer.U32(static_cast<std::uint32_t>(snapshot->GetTriangleIndices().size()));
@@ -272,10 +269,20 @@ std::unique_ptr<SphericalGrid> ProjectFile::Load(const std::filesystem::path& pa
     if (fileVersion >= 2) {
         options.planetRadius = reader.Double();
     }
+    if (fileVersion >= 7) {
+        options.semiMajorAxis = reader.Double();
+        options.eccentricityRatio = reader.Double();
+        options.obliquityDegrees = reader.Double();
+    }
     if (options.pointCount < GridOptions::minimumSupportedPointCount ||
         options.pointCount > GridOptions::maximumPointCount ||
         options.poissonVariability < 0 || options.poissonVariability > 1 ||
-        options.relaxationIterations > 100 || options.planetRadius <= 0.0) {
+        options.relaxationIterations > 100 || options.planetRadius <= 0.0 ||
+        !std::isfinite(options.planetRadius) ||
+        options.semiMajorAxis <= 0.0 || !std::isfinite(options.semiMajorAxis) ||
+        options.eccentricityRatio < 1.0 || !std::isfinite(options.eccentricityRatio) ||
+        options.obliquityDegrees < 0.0 || options.obliquityDegrees > 90.0 ||
+        !std::isfinite(options.obliquityDegrees)) {
         throw std::runtime_error("Project grid options are invalid.");
     }
     const auto count = reader.U32();

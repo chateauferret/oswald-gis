@@ -1619,7 +1619,7 @@ SphericalGrid::ResampledGrid SphericalGrid::PrepareResampledGrid(
     std::shared_ptr<SphericalGridSnapshot> target, GridGenerationControl* control,
     bool resampleSelection) const {
     const auto source = GetSnapshot();
-    const GridInterpolator interpolator(*this);
+    const GridInterpolator interpolator(*source);
     ResampledGrid result;
     std::vector<std::span<const float>> sourceValues;
     sourceValues.reserve(layers_.size());
@@ -1695,22 +1695,56 @@ void SphericalGrid::InstallResampledGrid(ResampledGrid result) {
     ++documentRevision_;
 }
 
-void SphericalGrid::SetPlanetParameters(PlanetParameters parameters) {
+void SphericalGrid::SetPlanetParameters(double radiusKilometres,
+                                         double semiMajorAxisKilometres,
+                                         double eccentricityRatio,
+                                         double obliquityDegrees) {
+    if (!std::isfinite(radiusKilometres) || radiusKilometres <= 0.0)
+        throw std::invalid_argument("Planet radius must be finite and positive.");
+    if (!std::isfinite(semiMajorAxisKilometres) || semiMajorAxisKilometres <= 0.0)
+        throw std::invalid_argument("Semi-major axis must be finite and positive.");
+    if (!std::isfinite(eccentricityRatio) || eccentricityRatio < 1.0)
+        throw std::invalid_argument("Apastron / periastron ratio must be at least 1.");
+    if (!std::isfinite(obliquityDegrees) || obliquityDegrees < 0.0 || obliquityDegrees > 90.0)
+        throw std::invalid_argument("Obliquity must be between 0 and 90 degrees.");
+
     const auto current = GetSnapshot();
-    if (current->GetOptions().planetRadius == parameters.radius &&
-        current->GetOptions().mass == parameters.mass &&
-        current->GetOptions().angularVelocity == parameters.angularVelocity) {
+    const GridOptions& currentOptions = current->GetOptions();
+    if (currentOptions.planetRadius == radiusKilometres &&
+        currentOptions.semiMajorAxis == semiMajorAxisKilometres &&
+        currentOptions.eccentricityRatio == eccentricityRatio &&
+        currentOptions.obliquityDegrees == obliquityDegrees)
         return;
-    }
+
     std::vector<float> elevations;
     elevations.reserve(current->GetVertices().size());
-    for (const auto& vertex : current->GetVertices()) {
+    for (const auto& vertex : current->GetVertices())
         elevations.push_back(vertex.elevation);
-    }
+
     auto snapshot = std::make_shared<SphericalGridSnapshot>(*current, elevations);
-    snapshot->options_.planetRadius = parameters.radius;
-    snapshot->options_.mass = parameters.mass;
-    snapshot->options_.angularVelocity = parameters.angularVelocity;
+    snapshot->options_.planetRadius = radiusKilometres;
+    snapshot->options_.semiMajorAxis = semiMajorAxisKilometres;
+    snapshot->options_.eccentricityRatio = eccentricityRatio;
+    snapshot->options_.obliquityDegrees = obliquityDegrees;
+    snapshot_.store(std::move(snapshot));
+    ++documentRevision_;
+}
+
+void SphericalGrid::SetPlanetRadius(double radiusKilometres) {
+    if (!std::isfinite(radiusKilometres) || radiusKilometres <= 0.0)
+        throw std::invalid_argument("Planet radius must be finite and positive.");
+
+    const auto current = GetSnapshot();
+    if (current->GetOptions().planetRadius == radiusKilometres)
+        return;
+
+    std::vector<float> elevations;
+    elevations.reserve(current->GetVertices().size());
+    for (const auto& vertex : current->GetVertices())
+        elevations.push_back(vertex.elevation);
+
+    auto snapshot = std::make_shared<SphericalGridSnapshot>(*current, elevations);
+    snapshot->options_.planetRadius = radiusKilometres;
     snapshot_.store(std::move(snapshot));
     ++documentRevision_;
 }

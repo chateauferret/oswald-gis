@@ -170,6 +170,8 @@ private:
         GLint graticulePolarColor;
         GLint graticulePolarWeight;
         GLint graticulePolarStyle;
+        GLint graticuleColor;
+        GLint highlightedGraticuleColor;
         GLint selectionActive;
         GLint graticuleEnabled;
         GLint equirectangular;
@@ -213,6 +215,7 @@ private:
     float hillSunDirectionDegrees_ = -45.0F;
     float hillSunElevationDegrees_ = 45.0F;
     float hillShadingIntensity_ = 0.75F;
+    float graticuleObliquityDegrees_ = 23.4392811F;
     glm::vec3 graticuleColor_{0.75F};
     glm::vec3 highlightedGraticuleColor_{1.0F};
     glm::vec3 wireframeColor_{1.0F, 1.0F, 0.0F};

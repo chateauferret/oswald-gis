@@ -5687,7 +5687,11 @@ void UIManager::RenderProjectDialogs(SphericalGrid& grid, GlobeRenderer& rendere
             if (samplingChanged) {
                 StartGridGeneration(grid, renderer, GridTransfer::PreserveLayers);
             } else {
-                grid.SetPlanetRadius(request.options.planetRadius);
+                grid.SetPlanetParameters(request.options.planetRadius,
+                                         request.options.semiMajorAxis,
+                                         request.options.eccentricityRatio,
+                                         request.options.obliquityDegrees);
+                renderer.UploadGrid(*grid.GetSnapshot());
                 previousOptions_ = options_;
             }
             if (splashAction_ == SplashAction::Planet) {
@@ -8062,6 +8066,28 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                     minor.style = static_cast<GraticuleLineStyle>(minorStyle);
                 }
                 ImGui::Checkbox("Minor labels", &minor.labelsEnabled);
+                ImGui::EndDisabled();
+
+                ImGui::SeparatorText("Tropics");
+                ImGui::Checkbox("Enable tropics", &pendingGraticuleSettings_.tropics.enabled);
+                ImGui::BeginDisabled(!pendingGraticuleSettings_.tropics.enabled);
+                ImGui::ColorEdit3("Tropic colour", glm::value_ptr(pendingGraticuleSettings_.tropics.color));
+                ImGui::SliderInt("Tropic weight", &pendingGraticuleSettings_.tropics.weight, 1, 10);
+                int tropicStyle = static_cast<int>(pendingGraticuleSettings_.tropics.style);
+                if (ImGui::Combo("Tropic style", &tropicStyle, "Solid\0Double\0Dashed\0Dotted\0")) {
+                    pendingGraticuleSettings_.tropics.style = static_cast<GraticuleLineStyle>(tropicStyle);
+                }
+                ImGui::EndDisabled();
+
+                ImGui::SeparatorText("Arctic / Antarctic circles");
+                ImGui::Checkbox("Enable polar circles", &pendingGraticuleSettings_.polarCircles.enabled);
+                ImGui::BeginDisabled(!pendingGraticuleSettings_.polarCircles.enabled);
+                ImGui::ColorEdit3("Polar-circle colour", glm::value_ptr(pendingGraticuleSettings_.polarCircles.color));
+                ImGui::SliderInt("Polar-circle weight", &pendingGraticuleSettings_.polarCircles.weight, 1, 10);
+                int polarStyle = static_cast<int>(pendingGraticuleSettings_.polarCircles.style);
+                if (ImGui::Combo("Polar-circle style", &polarStyle, "Solid\0Double\0Dashed\0Dotted\0")) {
+                    pendingGraticuleSettings_.polarCircles.style = static_cast<GraticuleLineStyle>(polarStyle);
+                }
                 ImGui::EndDisabled();
 
                 ImGui::SeparatorText("Adaptive density");

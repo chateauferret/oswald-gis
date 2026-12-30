@@ -35,7 +35,15 @@ uniform vec3 uSunHorizontalObject;
 uniform float uSunElevation;
 uniform float uSunAzimuth;
 uniform float uHillShadingIntensity;
-uniform float uObliquity;
+uniform float uGraticuleObliquity;
+uniform bool uGraticuleTropicsEnabled;
+uniform vec3 uGraticuleTropicsColor;
+uniform int uGraticuleTropicsWeight;
+uniform int uGraticuleTropicsStyle;
+uniform bool uGraticulePolarEnabled;
+uniform vec3 uGraticulePolarColor;
+uniform int uGraticulePolarWeight;
+uniform int uGraticulePolarStyle;
 
 out vec4 FragColor;
 
@@ -84,6 +92,23 @@ float gridLine(float coordinate, int weight, int style) {
 float highlightedLine(float angle) {
     float antialias = max(fwidth(angle), 0.0001);
     return 1.0 - smoothstep(0.5 * antialias, 1.5 * antialias, abs(angle));
+}
+
+float specialLatitudeLine(float latitude, float target, int weight, int style) {
+    float antialias = max(fwidth(latitude), 0.0001);
+    float thickness = (0.5 + float(clamp(weight, 1, 10)) * 0.22) * antialias;
+    float line = 1.0 - smoothstep(thickness * 0.5, thickness * 1.5,
+                                  abs(latitude - target));
+    if (style == 1) {
+        float companion = abs(latitude - (target + 0.7 * antialias));
+        line = max(line, 1.0 - smoothstep(thickness * 0.5, thickness * 1.5, companion));
+    } else if (style == 2) {
+        line *= step(0.25, fract(latitude * 2.0));
+    } else if (style == 3) {
+        float dotCell = fract(latitude * 2.0);
+        line *= 1.0 - smoothstep(0.18, 0.32, abs(dotCell - 0.5));
+    }
+    return line;
 }
 
 void main() {
@@ -145,6 +170,24 @@ void main() {
         primeMeridian = highlightedLine(longitude);
         color = mix(color, uGraticuleMinorColor, minor);
         color = mix(color, uGraticuleColor, major);
+
+        float tropics = 0.0;
+        if (uGraticuleTropicsEnabled) {
+            tropics = max(specialLatitudeLine(latitude, uGraticuleObliquity,
+                                              uGraticuleTropicsWeight, uGraticuleTropicsStyle),
+                          specialLatitudeLine(latitude, -uGraticuleObliquity,
+                                              uGraticuleTropicsWeight, uGraticuleTropicsStyle));
+        }
+        float polarCircles = 0.0;
+        if (uGraticulePolarEnabled) {
+            float polarLatitude = radians(90.0) - uGraticuleObliquity;
+            polarCircles = max(specialLatitudeLine(latitude, polarLatitude,
+                                                   uGraticulePolarWeight, uGraticulePolarStyle),
+                               specialLatitudeLine(latitude, -polarLatitude,
+                                                   uGraticulePolarWeight, uGraticulePolarStyle));
+        }
+        color = mix(color, uGraticuleTropicsColor, tropics);
+        color = mix(color, uGraticulePolarColor, polarCircles);
     }
     color = mix(color, uHighlightedGraticuleColor, max(equator, primeMeridian));
     if (!uEquirectangular) {
@@ -152,12 +195,6 @@ void main() {
         float rim = pow(1.0 - facing, 3.0);
         color = mix(color, vec3(0.24, 0.62, 0.95), rim * 0.35);
     }
-    float tropicCancer = gridLine(latitude / (uGraticuleSpacing * 0.5), 1, 1);
-    float tropicCapricorn = gridLine(latitude / (uGraticuleSpacing * 0.5), 1, 1);
-    float polarCircleNorth = gridLine(latitude / (uGraticuleSpacing * 0.5), 1, 1);
-    float polarCircleSouth = gridLine(latitude / (uGraticuleSpacing * 0.5), 1, 1);
-    color = mix(color, vec3(1.0, 0.0, 0.0), max(tropicCancer, tropicCapricorn));
-    color = mix(color, vec3(0.0, 0.0, 1.0), max(polarCircleNorth, polarCircleSouth));
     FragColor = vec4(color, mapped.a * (uLayerStack
         ? uLayerOpacity * gLayerWeight / gCumulativeWeight : 1.0));
 }

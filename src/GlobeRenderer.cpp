@@ -195,6 +195,15 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
             uniform(program, "uGraticuleMinorWeight"),
             uniform(program, "uGraticuleMajorStyle"),
             uniform(program, "uGraticuleMinorStyle"),
+            uniform(program, "uGraticuleObliquity"),
+            uniform(program, "uGraticuleTropicsEnabled"),
+            uniform(program, "uGraticuleTropicsColor"),
+            uniform(program, "uGraticuleTropicsWeight"),
+            uniform(program, "uGraticuleTropicsStyle"),
+            uniform(program, "uGraticulePolarEnabled"),
+            uniform(program, "uGraticulePolarColor"),
+            uniform(program, "uGraticulePolarWeight"),
+            uniform(program, "uGraticulePolarStyle"),
             uniform(program, "uGraticuleColor"),
             uniform(program, "uHighlightedGraticuleColor"),
             uniform(program, "uSelectionActive"),
@@ -208,15 +217,7 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
             uniform(program, "uSunHorizontalObject"),
             uniform(program, "uSunElevation"),
             uniform(program, "uSunAzimuth"),
-            uniform(program, "uHillShadingIntensity"),
-            uniform(program, "uCurrentTime"),
-            uniform(program, "uDayLength"),
-            uniform(program, "uSpecialGraticuleEnabled"),
-            uniform(program, "uSpecialGraticuleColor"),
-            uniform(program, "uSpecialGraticuleSpacing"),
-            uniform(program, "uSpecialGraticuleLabelSpacing"),
-            uniform(program, "uSpecialGraticuleWeight"),
-            uniform(program, "uSpecialGraticuleStyle")};
+            uniform(program, "uHillShadingIntensity")};
         glProgramUniform1i(program, uniform(program, "uColorLut"), 1);
         glProgramUniform1i(program, uniform(program, "uSelectionColorLut"), 2);
         glProgramUniform1i(program, uniform(program, "uDensityColorLut"), 3);
@@ -300,6 +301,7 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
 }
 
 void GlobeRenderer::UploadGrid(const SphericalGridSnapshot& snapshot) {
+    graticuleObliquityDegrees_ = static_cast<float>(snapshot.GetOptions().obliquityDegrees);
     UploadMesh(snapshot.GetVertices(), snapshot.GetTriangleIndices(), snapshot.HasSelection());
     const auto density = snapshot.GetDensityValues();
     glNamedBufferData(resources_.densityBuffer,
@@ -1077,6 +1079,24 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
                            static_cast<int>(graticuleSettings_.major.style));
         glProgramUniform1i(program, locations.graticuleMinorStyle,
                            static_cast<int>(graticuleSettings_.minor.style));
+        glProgramUniform1f(program, locations.graticuleObliquity,
+                           glm::radians(graticuleObliquityDegrees_));
+        glProgramUniform1i(program, locations.graticuleTropicsEnabled,
+                           graticuleSettings_.tropics.enabled ? 1 : 0);
+        glProgramUniform3fv(program, locations.graticuleTropicsColor, 1,
+                            glm::value_ptr(graticuleSettings_.tropics.color));
+        glProgramUniform1i(program, locations.graticuleTropicsWeight,
+                           graticuleSettings_.tropics.weight);
+        glProgramUniform1i(program, locations.graticuleTropicsStyle,
+                           static_cast<int>(graticuleSettings_.tropics.style));
+        glProgramUniform1i(program, locations.graticulePolarEnabled,
+                           graticuleSettings_.polarCircles.enabled ? 1 : 0);
+        glProgramUniform3fv(program, locations.graticulePolarColor, 1,
+                            glm::value_ptr(graticuleSettings_.polarCircles.color));
+        glProgramUniform1i(program, locations.graticulePolarWeight,
+                           graticuleSettings_.polarCircles.weight);
+        glProgramUniform1i(program, locations.graticulePolarStyle,
+                           static_cast<int>(graticuleSettings_.polarCircles.style));
     }
     glProgramUniform3fv(program, locations.graticuleColor, 1,
                         glm::value_ptr(graticuleColor_));
@@ -1161,44 +1181,23 @@ float GlobeRenderer::ChooseMajorGraticuleSpacingDegrees(float visibleWidthDegree
 }
 
 void GlobeRenderer::SetGraticuleSettings(const GraticuleSettings& settings) {
-    if (!validColor(settings.major.color) || !validColor(settings.minor.color)) {
+    if (!validColor(settings.major.color) || !validColor(settings.minor.color) ||
+        !validColor(settings.tropics.color) || !validColor(settings.polarCircles.color)) {
         throw std::invalid_argument("Graticule colours must be finite RGB values in [0, 1].");
     }
     if (settings.major.weight < 1 || settings.major.weight > 10 ||
         settings.minor.weight < 1 || settings.minor.weight > 10 ||
-        settings.tropic.weight < 1 || settings.tropic.weight > 10 ||
-        settings.polar.weight < 1 || settings.polar.weight > 10) {
+        settings.tropics.weight < 1 || settings.tropics.weight > 10 ||
+        settings.polarCircles.weight < 1 || settings.polarCircles.weight > 10) {
         throw std::invalid_argument("Graticule weight must be between 1 and 10.");
     }
     graticuleSettings_ = settings;
     graticuleSettings_.major.weight = std::clamp(graticuleSettings_.major.weight, 1, 10);
     graticuleSettings_.minor.weight = std::clamp(graticuleSettings_.minor.weight, 1, 10);
+    graticuleSettings_.tropics.weight = std::clamp(graticuleSettings_.tropics.weight, 1, 10);
+    graticuleSettings_.polarCircles.weight = std::clamp(graticuleSettings_.polarCircles.weight, 1, 10);
     graticuleSettings_.density = std::clamp(graticuleSettings_.density, 0, 100);
     graticuleSettings_.minor.enabled = graticuleSettings_.minorEnabled;
     graticuleColor_ = graticuleSettings_.major.color;
     highlightedGraticuleColor_ = graticuleSettings_.major.color;
-}
-
-void GlobeRenderer::SetObliquity(float value) {
-    obliquity_ = value;
-    const float radians = glm::radians(value);
-    const float cosTheta = std::cos(radians);
-    const float sinTheta = std::sin(radians);
-    obliqueProjectionMatrix_ = glm::mat4{
-        cosTheta, 0.0F, -sinTheta, 0.0F,
-        0.0F,     1.0F, 0.0F,      0.0F,
-        sinTheta, 0.0F,  cosTheta, 0.0F,
-        0.0F,     0.0F, 0.0F,      1.0F};
-    updateOblique_ = true;
-}
-
-void GlobeRenderer::ApplyObliquity(const glm::mat4& modelViewProjection) {
-    if (updateOblique_) {
-        const auto oblique = obliqueProjectionMatrix_ * modelViewProjection;
-        glProgramUniformMatrix4fv(resources_.globeProgram, uniform(resources_.globeProgram, "uModelViewProjection"),
-                                  1, GL_FALSE, glm::value_ptr(oblique));
-        glProgramUniformMatrix4fv(resources_.mapProgram, uniform(resources_.mapProgram, "uModelViewProjection"),
-                                  1, GL_FALSE, glm::value_ptr(oblique));
-        updateOblique_ = false;
-    }
 }

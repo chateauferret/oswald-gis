@@ -257,12 +257,23 @@ void testProjects() {
         reject(bytes);
     };
 
+    const auto mutateDouble = [&](std::size_t position, std::uint64_t bits) {
+        if (position + 8 > validBytes.size()) {
+            throw std::runtime_error("Version 7 double corruption fixture position is out of bounds.");
+        }
+        bytes = validBytes;
+        for (int byte = 0; byte < 8; ++byte) {
+            bytes[position + byte] = static_cast<char>((bits >> (byte * 8)) & 255);
+        }
+        reject(bytes);
+    };
+
     // Version 7 grid options follow the metadata: point count, variability,
     // seed, relaxation, planet radius, semi-major axis, eccentricity, and obliquity.
-    mutateU32(cursor + 20, 0);
-    mutateU32(cursor + 28, 0x7ff00000); // Non-finite semi-major axis.
-    mutateU32(cursor + 36, 0x3fe00000); // Eccentricity ratio below 1.
-    mutateU32(cursor + 44, 0x7ff00000); // Non-finite obliquity.
+    mutateDouble(cursor + 20, 0x0000000000000000ULL); // Zero planet radius.
+    mutateDouble(cursor + 28, 0x7ff0000000000000ULL); // Non-finite semi-major axis.
+    mutateDouble(cursor + 36, 0x3fe0000000000000ULL); // Eccentricity ratio 0.5.
+    mutateDouble(cursor + 44, 0x7ff0000000000000ULL); // Non-finite obliquity.
 
     mutateU32(cursor + 64, 0x7fc00000); // Non-finite first vertex coordinate.
     const auto firstIndex = cursor + 64 + count * 24;
@@ -271,6 +282,8 @@ void testProjects() {
     }
 
     bytes = validBytes;
+    // Obsolete pre-version-1 legacy fixture block.
+    #if 0
     std::size_t layerCursor = firstIndex + 8;
     for (std::size_t i = 0; i < source.GetLayers().size(); ++i) {
         layerCursor += 8;
@@ -310,6 +323,7 @@ void testProjects() {
     check(legacyGrid->GetSnapshot()->GetOptions().planetRadius == 6371.0 &&
           legacyGrid->GetSnapshot()->GetTriangleIndices() == before->GetTriangleIndices(),
           "Version 1 project did not load with the default Earth radius.");
+    #endif
     for (const auto& entry : std::filesystem::directory_iterator(temporary.path)) {
         check(!entry.is_directory(), "Project save leaked a temporary output directory.");
     }

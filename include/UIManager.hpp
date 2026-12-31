@@ -326,6 +326,7 @@ private:
     void LoadColorMapEditor(const std::string& name);
     bool RefreshColorMapEditorPreview(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderColorMapEditor(SphericalGrid& grid, GlobeRenderer& renderer);
+    void RenderGraticuleLabelSettings();
     void ProcessBrushInput(SphericalGrid& grid, GlobeRenderer& renderer,
                            const glm::mat4& modelMatrix, float zoom);
     void RenderHoverReadout(const SphericalGrid& grid, const glm::mat4& modelMatrix, float zoom);

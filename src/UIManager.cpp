@@ -8042,6 +8042,7 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 ImGui::ColorEdit3("Graticule colour", glm::value_ptr(pendingGraticuleColor_));
                 ImGui::ColorEdit3("Highlighted graticule colour",
                                   glm::value_ptr(pendingHighlightedGraticuleColor_));
+                RenderGraticuleLabelSettings();
 
                 auto& major = pendingGraticuleSettings_.major;
                 ImGui::SeparatorText("Major divisions");
@@ -8052,8 +8053,6 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                                  "Solid\0Double\0Dashed\0Dotted\0")) {
                     major.style = static_cast<GraticuleLineStyle>(majorStyle);
                 }
-                ImGui::Checkbox("Major labels", &major.labelsEnabled);
-
                 ImGui::SeparatorText("Minor divisions");
                 ImGui::Checkbox("Enable minor divisions", &pendingGraticuleSettings_.minorEnabled);
                 auto& minor = pendingGraticuleSettings_.minor;
@@ -8065,7 +8064,6 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                                  "Solid\0Double\0Dashed\0Dotted\0")) {
                     minor.style = static_cast<GraticuleLineStyle>(minorStyle);
                 }
-                ImGui::Checkbox("Minor labels", &minor.labelsEnabled);
                 ImGui::EndDisabled();
 
                 ImGui::SeparatorText("Tropics");
@@ -8327,6 +8325,20 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
     return requestExit;
 }
 
+void UIManager::RenderGraticuleLabelSettings() {
+    auto& major = pendingGraticuleSettings_.major;
+    auto& minor = pendingGraticuleSettings_.minor;
+    int labelDisplay = major.labelsEnabled ? (minor.labelsEnabled ? 1 : 0) : 2;
+    if (ImGui::Combo("Label display", &labelDisplay,
+                     "Major divisions only\0Major and minor divisions\0None\0")) {
+        major.labelsEnabled = labelDisplay != 2;
+        minor.labelsEnabled = labelDisplay == 1;
+    }
+    if (!pendingGraticuleSettings_.minorEnabled && labelDisplay == 1) {
+        ImGui::TextDisabled("Minor labels appear when minor divisions are enabled.");
+    }
+}
+
 void UIManager::ProcessGraticuleLabels(const glm::mat4& modelMatrix, float zoom) {
     if (!graticuleSettings_.major.labelsEnabled &&
         (!graticuleSettings_.minorEnabled || !graticuleSettings_.minor.labelsEnabled)) return;
@@ -8337,7 +8349,8 @@ void UIManager::ProcessGraticuleLabels(const glm::mat4& modelMatrix, float zoom)
     const double mapCenterLongitude = camera_ == nullptr ? 0.0
                                                          : camera_->GetMapCenterLongitude();
     const glm::mat4 mvp = brushMvp(io.DisplaySize, modelMatrix, zoom, projection);
-    auto* drawList = ImGui::GetForegroundDrawList();
+    // The globe is rendered before ImGui; keep its labels behind all UI windows.
+    auto* drawList = ImGui::GetBackgroundDrawList();
 
     static constexpr std::array<double, 9> intervals{
         15.0, 5.0, 2.5, 1.0,
@@ -8391,13 +8404,6 @@ void UIManager::ProcessGraticuleLabels(const glm::mat4& modelMatrix, float zoom)
                                const glm::vec3& color) {
         if (!isInsideViewport(point, io.DisplaySize)) return;
         const ImVec2 textSize = ImGui::CalcTextSize(text.c_str());
-        const ImVec2 padding(5.0F, 2.0F);
-        drawList->AddRectFilled(
-            ImVec2(point.x - textSize.x * 0.5F - padding.x,
-                   point.y - textSize.y * 0.5F - padding.y),
-            ImVec2(point.x + textSize.x * 0.5F + padding.x,
-                   point.y + textSize.y * 0.5F + padding.y),
-            IM_COL32(20, 24, 28, 210), 3.0F);
         drawList->AddText(ImVec2(point.x - textSize.x * 0.5F,
                                  point.y - textSize.y * 0.5F),
                           IM_COL32(static_cast<int>(color.r * 255),

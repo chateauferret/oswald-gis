@@ -76,6 +76,12 @@ public:
     static TextEditor& macroEditor(UIManager& ui) { return *ui.macroEditor_; }
     static void renderMacroEditor(UIManager& ui) { ui.RenderMacroEditor(); }
     static void renderDataValue(UIManager& ui) { ui.RenderAutomationDataValue(); }
+    static GraticuleSettings& graticule(UIManager& ui) { return ui.graticuleSettings_; }
+    static GraticuleSettings& pendingGraticule(UIManager& ui) { return ui.pendingGraticuleSettings_; }
+    static void renderGraticuleLabelSettings(UIManager& ui) { ui.RenderGraticuleLabelSettings(); }
+    static void renderGraticuleLabels(UIManager& ui) {
+        ui.ProcessGraticuleLabels(glm::mat4(1.0F), 1.0F);
+    }
     static int dataValue(const UIManager& ui) { return ui.dataValuePromptValue_; }
     static bool saveMacroEditor(UIManager& ui, bool force = false, bool replace = false) {
         return ui.SaveMacroEditor(force, replace);
@@ -477,6 +483,147 @@ struct ImGuiSession {
     }
     ~ImGuiSession() { ImGui::DestroyContext(); }
 };
+
+void testGraticuleLabelLayering() {
+    const ImGuiSession imgui;
+    UIManager ui(GridOptions{1000, 0.0, 43});
+    auto& settings = UIManagerTestAccess::graticule(ui);
+    // Let ImGui finish the popup's initial hidden sizing frame.
+    ImGui::NewFrame();
+    ImGui::OpenPopup("Covering dialog");
+    ImGui::SetNextWindowPos(ImVec2(300, 200));
+    ImGui::SetNextWindowSize(ImVec2(500, 300));
+    if (ImGui::BeginPopupModal("Covering dialog")) ImGui::EndPopup();
+    ImGui::Render();
+    const auto frame = [&](bool major, bool minor) {
+        settings.major.labelsEnabled = major;
+        settings.minorEnabled = minor;
+        settings.minor.labelsEnabled = minor;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
+        ImGui::Begin("Covering panel");
+        ImGui::TextUnformatted("Panel above globe labels");
+        auto* panel = ImGui::GetWindowDrawList();
+        ImGui::End();
+        ImGui::OpenPopup("Covering dialog");
+        ImGui::SetNextWindowPos(ImVec2(300, 200));
+        ImGui::SetNextWindowSize(ImVec2(500, 300));
+        check(ImGui::BeginPopupModal("Covering dialog"), "Covering dialog did not open.");
+        ImGui::TextUnformatted("Dialog above globe labels");
+        auto* dialog = ImGui::GetWindowDrawList();
+        ImGui::EndPopup();
+        // Labels are submitted after the panel, as in the main UI render path.
+        UIManagerTestAccess::renderGraticuleLabels(ui);
+        auto* background = ImGui::GetBackgroundDrawList();
+        auto* foreground = ImGui::GetForegroundDrawList();
+        check((background->VtxBuffer.Size > 0) == (major || minor),
+              "Graticule labels were not drawn to the background as configured.");
+          const auto color = major ? settings.major.color : settings.minor.color;
+          const ImU32 textColor = IM_COL32(static_cast<int>(color.r * 255),
+                                 static_cast<int>(color.g * 255),
+                                 static_cast<int>(color.b * 255), 255);
+          for (const auto& vertex : background->VtxBuffer) {
+            check(vertex.col == textColor, "Graticule labels have a visible background.");
+          }
+        check(foreground->VtxBuffer.empty(), "Graticule labels were drawn above the UI.");
+        ImGui::Render();
+        const auto* data = ImGui::GetDrawData();
+        int backgroundIndex = -1;
+        int panelIndex = -1;
+        int dialogIndex = -1;
+        for (int i = 0; i < data->CmdListsCount; ++i) {
+            if (data->CmdLists[i] == background) backgroundIndex = i;
+            if (data->CmdLists[i] == panel) panelIndex = i;
+            if (data->CmdLists[i] == dialog) dialogIndex = i;
+        }
+        check(panelIndex >= 0, "Covering panel was not rendered.");
+        check(dialogIndex >= 0, "Covering dialog was not rendered.");
+        if (major || minor) {
+            check(backgroundIndex >= 0 && backgroundIndex < panelIndex && backgroundIndex < dialogIndex,
+                  "Graticule labels were rendered in front of the panel or dialog.");
+        }
+    };
+    frame(true, false);
+    frame(false, true);
+    frame(false, false);
+}
+
+void testGraticuleLabelSettings() {
+    const ImGuiSession imgui;
+    UIManager ui(GridOptions{1000, 0.0, 43});
+    auto& pending = UIManagerTestAccess::pendingGraticule(ui);
+    auto& active = UIManagerTestAccess::graticule(ui);
+    auto& io = ImGui::GetIO();
+    const auto frame = [&] {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(20, 20));
+        ImGui::SetNextWindowSize(ImVec2(500, 300));
+        ImGui::Begin("Graticule settings test");
+        UIManagerTestAccess::renderGraticuleLabelSettings(ui);
+        ImGui::End();
+        ImGui::Render();
+    };
+    const auto locate = [&](ImGuiWindow* window, ImGuiID id) {
+        for (float y = window->InnerRect.Min.y + 3; y < window->InnerRect.Max.y; y += 4) {
+            for (float x = window->InnerRect.Min.x + 4; x < window->InnerRect.Max.x; x += 8) {
+                io.AddMousePosEvent(x, y);
+                frame();
+                if (ImGui::GetCurrentContext()->HoveredId == id) return ImVec2(x, y);
+            }
+        }
+        throw std::runtime_error(std::string("Graticule label choice was not interactive in ") +
+                     window->Name + " (" + std::to_string(id) + ").");
+    };
+    const auto click = [&](ImVec2 point) {
+        io.AddMousePosEvent(point.x, point.y);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame();
+    };
+    frame();
+    frame();
+    auto* window = ImGui::FindWindowByName("Graticule settings test");
+    check(window && window->Active, "Graticule settings window did not open.");
+    const auto choose = [&](int index, const char* option) {
+        click(locate(window, window->GetID("Label display")));
+        auto* popup = ImGui::FindWindowByName("##Combo_00");
+        check(popup && popup->Active, "Graticule label combo did not open.");
+        const auto itemScope = ImHashData(&index, sizeof(index), popup->ID);
+        click(locate(popup, ImHashStr(option, 0, itemScope)));
+    };
+    const auto labelVertices = [&] {
+        active = pending;
+        ImGui::NewFrame();
+        UIManagerTestAccess::renderGraticuleLabels(ui);
+        const int count = ImGui::GetBackgroundDrawList()->VtxBuffer.Size;
+        ImGui::Render();
+        return count;
+    };
+
+    choose(0, "Major divisions only");
+    check(pending.major.labelsEnabled && !pending.minor.labelsEnabled,
+          "Major-only choice did not update label settings.");
+    const int majorVertices = labelVertices();
+    check(majorVertices > 0, "Major-only choice did not draw labels.");
+    choose(1, "Major and minor divisions");
+    check(pending.major.labelsEnabled && pending.minor.labelsEnabled,
+          "Major and minor choice did not update label settings.");
+    check(labelVertices() > majorVertices, "Major and minor choice did not draw additional labels.");
+    pending.minorEnabled = false;
+    check(labelVertices() == majorVertices, "Disabled minor divisions still drew minor labels.");
+    check(pending.minor.labelsEnabled, "Disabling minor divisions lost the label choice.");
+    choose(2, "None");
+    check(!pending.major.labelsEnabled && !pending.minor.labelsEnabled && labelVertices() == 0,
+          "None choice did not hide all labels.");
+    choose(1, "Major and minor divisions");
+    check(pending.major.labelsEnabled && pending.minor.labelsEnabled && labelVertices() == majorVertices,
+          "The label choice could not be changed while minor divisions were disabled.");
+    pending.minorEnabled = true;
+    check(labelVertices() > majorVertices, "Re-enabling minor divisions did not restore minor labels.");
+}
 
 // The upstream dialog needs textures even when there is no renderer or GL context.
 struct MockFileDialogTextures {
@@ -7100,6 +7247,8 @@ int main(int argc, char** argv) {
     const bool layerBordersOnly = argc == 2 && std::string_view(argv[1]) == "--layer-borders";
     const bool layerNamesOnly = argc == 2 && std::string_view(argv[1]) == "--layer-names";
     const bool layerControlsOnly = argc == 2 && std::string_view(argv[1]) == "--layer-controls";
+    const bool graticuleLabelsOnly = argc == 2 && std::string_view(argv[1]) == "--graticule-labels";
+    const bool graticuleSettingsOnly = argc == 2 && std::string_view(argv[1]) == "--graticule-label-settings";
     const char* suite = backgroundPasteOnly ? "Background paste" : backgroundStampsOnly ? "Background stamps" :
                         backgroundSelectionOnly ? "Background selection" : gpuDialogsOnly ? "GPU dialogs" :
                         backgroundGpuOnly ? "Background GPU" : backgroundBrushesOnly ? "Background brushes" :
@@ -7112,9 +7261,15 @@ int main(int argc, char** argv) {
                         layerExportOnly ? "Layer export" :
                         layerBordersOnly ? "Layer borders" :
                         layerNamesOnly ? "Layer names" :
-                        layerControlsOnly ? "Layer controls" : "Raster file dialog";
+                        layerControlsOnly ? "Layer controls" :
+                        graticuleLabelsOnly ? "Graticule labels" :
+                        graticuleSettingsOnly ? "Graticule label settings" : "Raster file dialog";
     try {
-        if (colorMapStopsOnly) {
+        if (graticuleSettingsOnly) {
+            testGraticuleLabelSettings();
+        } else if (graticuleLabelsOnly) {
+            testGraticuleLabelLayering();
+        } else if (colorMapStopsOnly) {
             testColorMapStopCapacity();
         } else if (valueMappingOnly) {
             testValueMappingDialog();

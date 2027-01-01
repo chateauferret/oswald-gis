@@ -185,8 +185,8 @@ int main() {
         base.SetOpacity(0.65F);
         top.SetOpacity(0.45F);
         for (auto* renderer : {&reference, &variant}) {
-            renderer->SetLayerStack({GlobeRenderLayer(top, color, selection),
-                                     GlobeRenderLayer(base, color, selection)});
+            renderer->SetLayerStack({GlobeRenderLayer(base, color, selection),
+                                     GlobeRenderLayer(top, color, selection)});
         }
         const auto beforePreview = render(variant, glm::mat4(1.0F), 1.0F);
         for (auto* renderer : {&reference, &variant})
@@ -200,6 +200,17 @@ int main() {
                           render(variant, glm::mat4(1.0F), 1.0F),
                           "Layer preview differs after projection switch");
         }
+        const auto smooth = render(variant, glm::mat4(1.0F), 1.0F);
+        variant.SetNearestVertexColors(true);
+        const auto nearest = render(variant, glm::mat4(1.0F), 1.0F);
+        if (smooth == nearest)
+            throw std::runtime_error("Nearest-vertex colour mode did not change the rendered image.");
+        variant.SetEquirectangular(true);
+        static_cast<void>(render(variant, glm::mat4(1.0F), 1.0F));
+        variant.SetEquirectangular(false);
+        variant.SetNearestVertexColors(false);
+        compareImages(smooth, render(variant, glm::mat4(1.0F), 1.0F),
+                      "Disabling nearest-vertex colours did not restore smooth rendering");
         std::cout << "48 globe image comparisons, projection switching and layer preview passed.\n";
         return 0;
     } catch (const std::exception& error) {

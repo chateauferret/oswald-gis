@@ -42,6 +42,10 @@ void main() {
     }
     layerElevation[index] = 0.0;
     layerValidity[index] = 0.0;
+    if (!uVisible) {
+        layerCoverage[index] = compositeCoverage[index];
+        return;
+    }
     if (sourceValidity[index] == 0u) {
         layerCoverage[index] = compositeCoverage[index];
         return;
@@ -60,10 +64,8 @@ void main() {
     }
     composite[index] = clamp(result, -32767.0, 32767.0);
     compositeValidity[index] = 1.0;
-    if (uVisible) {
-        compositeCoverage[index] = 1.0;
-        layerElevation[index] = composite[index];
-        layerValidity[index] = 1.0;
-    }
+    compositeCoverage[index] = 1.0;
+    layerElevation[index] = composite[index];
+    layerValidity[index] = 1.0;
     layerCoverage[index] = compositeCoverage[index];
 }

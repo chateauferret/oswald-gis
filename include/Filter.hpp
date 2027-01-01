@@ -5,6 +5,7 @@
 #include <imcurve.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -25,6 +26,7 @@ struct FillFilterSettings {
 
 class Filter {
 public:
+    using ProgressCallback = std::function<void(float)>;
     virtual ~Filter() = default;
     // Independent settings for worker execution; copies must not retain UI-owned mutable state.
     virtual std::unique_ptr<Filter> Clone() const = 0;
@@ -33,6 +35,12 @@ public:
     virtual std::vector<float> Apply(const SphericalGridSnapshot& grid,
                                      std::span<const float> elevations,
                                      std::span<const std::uint8_t> validity = {}) const = 0;
+    virtual std::vector<float> ApplyWithProgress(
+        const SphericalGridSnapshot& grid, std::span<const float> elevations,
+        std::span<const std::uint8_t> validity, const ProgressCallback& progress) const {
+        (void)progress;
+        return Apply(grid, elevations, validity);
+    }
 };
 
 class FillFilter final : public Filter {
@@ -215,6 +223,19 @@ public:
 
 private:
     CratonicScourSettings settings_;
+};
+
+class DeterraceFilter final : public Filter {
+public:
+    std::unique_ptr<Filter> Clone() const override { return std::make_unique<DeterraceFilter>(*this); }
+    std::string_view GetName() const override { return "Deterrace"; }
+    std::vector<float> Apply(const SphericalGridSnapshot& grid,
+                             std::span<const float> elevations,
+                             std::span<const std::uint8_t> validity = {}) const override;
+    std::vector<float> ApplyWithProgress(
+        const SphericalGridSnapshot& grid, std::span<const float> elevations,
+        std::span<const std::uint8_t> validity,
+        const ProgressCallback& progress) const override;
 };
 
 class FilterManager {

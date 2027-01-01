@@ -2992,6 +2992,10 @@ void UIManager::StartFilter(const Filter& filter, SphericalGrid& grid, bool prev
     filterMeshRevision_ = grid.GetMeshRevision();
     filterPreview_ = preview;
     filterDiscard_ = false;
+    filterHasProgress_ = !gpu && dynamic_cast<const DeterraceFilter*>(&filter) != nullptr;
+    filterStartedAt_ = ImGui::GetTime();
+    filterProgress_.store(0.0F, std::memory_order_relaxed);
+    auto* progressState = &filterProgress_;
     if (gpu) {
         // GLFW window creation/destruction belongs to the main thread; only the
         // isolated context's use (including readback and destruction) is off-thread.
@@ -3000,7 +3004,8 @@ void UIManager::StartFilter(const Filter& filter, SphericalGrid& grid, bool prev
     try {
         filterFuture_ = std::async(std::launch::async,
             [filter = std::move(owned), snapshot = std::move(snapshot), validity = std::move(validity),
-             original = std::move(original), createsData, gpu, shaderDirectory, window = filterWindow_]() mutable {
+             original = std::move(original), createsData, gpu, shaderDirectory,
+             reportsProgress = filterHasProgress_, progressState, window = filterWindow_]() mutable {
             ComputeContextBinding binding(window);
             FilterResult result;
             result.snapshot = snapshot;
@@ -3025,6 +3030,12 @@ void UIManager::StartFilter(const Filter& filter, SphericalGrid& grid, bool prev
             if (gpu) {
                 ComputeContext compute;
                 result.after = compute.ApplyFilter(*filter, snapshot, input, shaderDirectory, mask);
+            } else if (reportsProgress) {
+                result.after = filter->ApplyWithProgress(*snapshot, input, mask,
+                    [progressState](float value) {
+                        progressState->store(std::clamp(value, 0.0F, 0.98F),
+                                             std::memory_order_relaxed);
+                    });
             } else {
                 result.after = filter->Apply(*snapshot, input, mask);
             }
@@ -3041,8 +3052,15 @@ void UIManager::StartFilter(const Filter& filter, SphericalGrid& grid, bool prev
                 if (!std::isfinite(result.after[i]) || result.after[i] < -32767 || result.after[i] > 32767) {
                     throw std::runtime_error("Filter returned an invalid elevation.");
                 }
+                if (reportsProgress && (i % 256 == 0 || i + 1 == result.after.size())) {
+                    const float validationProgress = result.after.empty() ? 1.0F :
+                        static_cast<float>(i + 1) / static_cast<float>(result.after.size());
+                    progressState->store(0.98F + 0.02F * validationProgress,
+                                         std::memory_order_relaxed);
+                }
             }
             result.changed = result.before != result.after || result.beforeValidity != result.afterValidity;
+            if (reportsProgress) progressState->store(1.0F, std::memory_order_relaxed);
             return result;
         });
     } catch (...) {
@@ -3120,6 +3138,17 @@ void UIManager::PollFilter(SphericalGrid& grid, GlobeRenderer& renderer) {
 void UIManager::RenderFilterProgress() {
     ImGui::Begin("Filter running", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::Text("%s: %s", filterName_.c_str(), filterDiscard_ ? "discarding when finished" : "calculating");
+    float progress = filterProgress_.load(std::memory_order_relaxed);
+    if (!filterHasProgress_) {
+        const double elapsed = std::max(0.0, ImGui::GetTime() - filterStartedAt_);
+        const float estimate = static_cast<float>(0.95 * (1.0 - std::exp(-elapsed / 30.0)));
+        progress = std::max(progress, estimate);
+        filterProgress_.store(progress, std::memory_order_relaxed);
+    }
+    ImGui::ProgressBar(progress, ImVec2(-1.0F, 0.0F), filterHasProgress_ ? "%.0f%%" : nullptr);
+    ImGui::TextDisabled(filterHasProgress_
+        ? "Progress is based on Deterrace component and distance-field work."
+        : "Estimated progress; the filter does not report an exact completion percentage.");
     ImGui::TextUnformatted("Editing is paused. Navigation remains available.");
     ImGui::BeginDisabled(filterDiscard_);
     if (ImGui::Button("Cancel filter")) filterDiscard_ = true;
@@ -3701,6 +3730,7 @@ void UIManager::LoadColorMapEditor(const std::string& name) {
                 colorMapEditorNameBuffer_.begin());
     colorMapGradientState_ = std::move(state);
     colorMapGradientTemporary_ = ImGradientHDRTemporaryState{};
+    colorMapEditorInterpolate_ = map.IsInterpolated();
     colorMapEditorDirty_ = false;
 }
 
@@ -3742,7 +3772,8 @@ bool UIManager::RefreshColorMapEditorPreview(SphericalGrid& grid, GlobeRenderer&
             const auto& marker = colorMapGradientState_.Alphas[i];
             alphaStops.emplace_back(-32767.0F + marker.Position * 65534.0F, marker.Alpha);
         }
-        auto map = ColorMap::Create(std::move(stops), std::move(alphaStops));
+        auto map = ColorMap::Create(std::move(stops), std::move(alphaStops),
+                        colorMapEditorInterpolate_);
         colorMapCache_.insert_or_assign(colorMapEditorName_, std::move(map));
         const auto& cached = GetColorMap(colorMapEditorName_);
         for (const auto& layer : grid.GetLayers()) {
@@ -3903,6 +3934,39 @@ void UIManager::RenderColorMapEditor(SphericalGrid& grid, GlobeRenderer& rendere
             ImGui::TextDisabled("Stops: colour %d/%d, alpha %d/%d",
                                 colorMapGradientState_.ColorCount, MarkerMax,
                                 colorMapGradientState_.AlphaCount, MarkerMax);
+            if (ImGui::Checkbox("Interpolate colours", &colorMapEditorInterpolate_)) {
+                colorMapEditorDirty_ = true;
+                colorMapEditorStatus_ = "Unsaved changes";
+                RefreshColorMapEditorPreview(grid, renderer);
+            }
+            if (!colorMapEditorInterpolate_) {
+                ImGui::TextDisabled("Discrete colour bands");
+                const ImVec2 previewOrigin = ImGui::GetCursorScreenPos();
+                const float previewWidth = std::max(1.0F, ImGui::GetContentRegionAvail().x);
+                const float previewHeight = 16.0F;
+                auto* drawList = ImGui::GetWindowDrawList();
+                for (int i = 0; i < colorMapGradientState_.ColorCount; ++i) {
+                    const auto& marker = colorMapGradientState_.Colors[i];
+                    const float left = std::clamp(marker.Position, 0.0F, 1.0F);
+                    const float right = i + 1 < colorMapGradientState_.ColorCount
+                        ? std::clamp(colorMapGradientState_.Colors[i + 1].Position, left, 1.0F)
+                        : 1.0F;
+                    const ImVec4 color(
+                        std::clamp(marker.Color[0] * marker.Intensity, 0.0F, 1.0F),
+                        std::clamp(marker.Color[1] * marker.Intensity, 0.0F, 1.0F),
+                        std::clamp(marker.Color[2] * marker.Intensity, 0.0F, 1.0F), 1.0F);
+                    drawList->AddRectFilled(
+                        ImVec2(previewOrigin.x + left * previewWidth, previewOrigin.y),
+                        ImVec2(previewOrigin.x + right * previewWidth,
+                               previewOrigin.y + previewHeight),
+                        ImGui::ColorConvertFloat4ToU32(color));
+                }
+                drawList->AddRect(previewOrigin,
+                                  ImVec2(previewOrigin.x + previewWidth,
+                                         previewOrigin.y + previewHeight),
+                                  ImGui::GetColorU32(ImGuiCol_Border));
+                ImGui::Dummy(ImVec2(previewWidth, previewHeight));
+            }
 
             const ImVec2 gradientOrigin = ImGui::GetCursorScreenPos();
             const float gradientWidth = std::max(1.0F,
@@ -4726,11 +4790,13 @@ void UIManager::SyncLayerStack(SphericalGrid& grid, GlobeRenderer& renderer) {
             renderLayers.emplace_back(*layer, GetColorMap(std::string(layer->GetColorMap())),
                 GetColorMap(std::string(layer->GetSelectionColorMap())));
         }
-        renderer.SetLayerStack(std::move(renderLayers));
-        renderer.SetLayerVisible(true);
+        if (!colorMapDirectory_.empty()) {
+            renderer.SetLayerStack(std::move(renderLayers));
+        }
+        renderer.SetLayerVisible(grid.HasActiveLayer() && grid.GetActiveLayer().IsVisible());
     } catch (const std::exception& error) {
         renderer.ClearLayerStack();
-        renderer.SetLayerVisible(true);
+        renderer.SetLayerVisible(grid.HasActiveLayer() && grid.GetActiveLayer().IsVisible());
         layerError_ = error.what();
     }
 }
@@ -7331,6 +7397,11 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
             viewportHillShading_ = hillShading;
             renderer.SetHillShadingEnabled(viewportHillShading_);
         }
+        bool nearestVertexColors = viewportNearestVertexColors_;
+        if (ImGui::Checkbox("Nearest vertex colours", &nearestVertexColors)) {
+            viewportNearestVertexColors_ = nearestVertexColors;
+            renderer.SetNearestVertexColors(viewportNearestVertexColors_);
+        }
 
         ImGui::End();
     }
@@ -7538,6 +7609,14 @@ bool UIManager::Render(SphericalGrid& grid, GlobeRenderer& renderer,
                 fillFilterOpen_ = true;
             }
             if (ImGui::BeginMenu("Erosion", grid.HasActiveLayer() && !projectBusy)) {
+                if (ImGui::MenuItem("Deterrace")) {
+                    try {
+                        ApplyTerrainFilter(filters_.GetFilter("Deterrace"), grid, renderer);
+                    } catch (const std::exception& error) {
+                        projectError_ = error.what();
+                        projectErrorOpen_ = true;
+                    }
+                }
                 if (ImGui::MenuItem("Fill basins...")) {
                     try {
                         ApplyTerrainFilter(filters_.GetFilter("Fill basins"), grid, renderer);

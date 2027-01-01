@@ -10,7 +10,8 @@ class ColorMap {
 public:
     static ColorMap Load(const std::filesystem::path& path);
     static ColorMap Create(std::vector<glm::vec4> stops);
-    static ColorMap Create(std::vector<glm::vec4> stops, std::vector<glm::vec2> alphaStops);
+    static ColorMap Create(std::vector<glm::vec4> stops, std::vector<glm::vec2> alphaStops,
+                           bool interpolate = true);
 
     void Save(const std::filesystem::path& path) const;
 
@@ -21,12 +22,15 @@ public:
     glm::vec3 Sample(float elevation) const;
     float SampleAlpha(float elevation) const;
     glm::vec4 SampleRgba(float elevation) const;
+    bool IsInterpolated() const { return interpolate_; }
     bool IsOpaque() const;
     // Two vec4 entries per combined breakpoint: elevation/RGB, then alpha in x.
     std::vector<glm::vec4> PackRgbaStops() const;
 
 private:
-    ColorMap(std::vector<glm::vec4> stops, std::vector<glm::vec2> alphaStops);
+    ColorMap(std::vector<glm::vec4> stops, std::vector<glm::vec2> alphaStops,
+             bool interpolate);
     std::vector<glm::vec4> stops_;
     std::vector<glm::vec2> alphaStops_;
+    bool interpolate_ = true;
 };

@@ -23,6 +23,8 @@ uniform int uSeedHeight;
 uniform int uHasSelection;
 uniform int uUseColor;
 uniform int uUseSelectionColor;
+uniform int uColorInterpolate;
+uniform int uSelectionColorInterpolate;
 uniform int uColorStopCount;
 uniform int uSelectionColorStopCount;
 
@@ -37,6 +39,7 @@ void reportError(uint errorCode, uint pixel) {
 vec4 sampleMap(float elevation, bool selected) {
     int count = selected ? uSelectionColorStopCount : uColorStopCount;
     vec4 first = selected ? selectionColorStops[0] : colorStops[0];
+    bool interpolate = selected ? uSelectionColorInterpolate != 0 : uColorInterpolate != 0;
     if (elevation <= first.x) {
         return vec4(first.yzw, selected ? selectionColorStops[1].x : colorStops[1].x);
     }
@@ -47,7 +50,10 @@ vec4 sampleMap(float elevation, bool selected) {
         float currentAlpha = selected ? selectionColorStops[i * 2 + 1].x : colorStops[i * 2 + 1].x;
         if (elevation <= current.x) {
             float t = (elevation - previous.x) / (current.x - previous.x);
-            return mix(vec4(previous.yzw, previousAlpha), vec4(current.yzw, currentAlpha), t);
+            vec4 result = mix(vec4(previous.yzw, previousAlpha),
+                              vec4(current.yzw, currentAlpha), t);
+            if (!interpolate) result.rgb = previous.yzw;
+            return result;
         }
         previous = current;
         previousAlpha = currentAlpha;

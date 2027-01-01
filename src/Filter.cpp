@@ -1058,6 +1058,214 @@ std::vector<float> CratonicScourFilter::Apply(
     return result;
 }
 
+std::vector<float> DeterraceFilter::Apply(const SphericalGridSnapshot& grid,
+                                          std::span<const float> elevations,
+                                          std::span<const std::uint8_t> validity) const {
+    return ApplyWithProgress(grid, elevations, validity, {});
+}
+
+std::vector<float> DeterraceFilter::ApplyWithProgress(
+    const SphericalGridSnapshot& grid, std::span<const float> elevations,
+    std::span<const std::uint8_t> validity, const ProgressCallback& progress) const {
+    validateFilterElevations(grid, elevations, "Deterrace", validity);
+    std::vector<float> result(elevations.begin(), elevations.end());
+    if (progress) progress(0.0F);
+    if (elevations.size() < 2) {
+        if (progress) progress(1.0F);
+        return result;
+    }
+
+    const auto& vertices = grid.GetVertices();
+    const IncidentEdges incident(grid, true);
+    const auto& edges = grid.GetHalfEdges();
+    const double radius = grid.GetOptions().planetRadius;
+
+    std::vector<bool> visited(vertices.size(), false);
+    std::vector<std::vector<std::size_t>> components;
+    std::size_t discovered = 0;
+    for (std::size_t start = 0; start < vertices.size(); ++start) {
+        if (visited[start] || !hasData(validity, start)) continue;
+        std::vector<std::size_t> component;
+        component.reserve(64);
+        component.push_back(start);
+        visited[start] = true;
+
+        for (std::size_t cursor = 0; cursor < component.size(); ++cursor) {
+            const std::size_t index = component[cursor];
+            ++discovered;
+            if (progress && (discovered % 256 == 0)) {
+                progress(0.15F * static_cast<float>(discovered) /
+                         static_cast<float>(std::max<std::size_t>(1, elevations.size())));
+            }
+            for (const std::uint32_t edgeIndex : incident[index]) {
+                const auto& edge = edges[edgeIndex];
+                std::size_t neighbor = static_cast<std::size_t>(edge.originVertex);
+                if (neighbor == index) {
+                    neighbor = static_cast<std::size_t>(
+                        edges[static_cast<std::size_t>(edge.nextEdge)].originVertex);
+                }
+                if (visited[neighbor] || !hasData(validity, neighbor)) continue;
+                if (std::abs(static_cast<double>(elevations[neighbor]) - elevations[index]) <= 1.0e-5) {
+                    visited[neighbor] = true;
+                    component.push_back(neighbor);
+                }
+            }
+        }
+        components.push_back(std::move(component));
+    }
+    if (progress) progress(0.15F);
+
+    std::size_t totalWork = 0;
+    for (const auto& component : components) {
+        totalWork += component.size() * (component.size() < 2 ? 1 : 5);
+    }
+    std::size_t completedWork = 0;
+    const auto reportWork = [&] {
+        if (progress && totalWork != 0) {
+            progress(0.15F + 0.83F * static_cast<float>(completedWork) /
+                     static_cast<float>(totalWork));
+        }
+    };
+
+    const std::size_t noComponent = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> componentMembership(vertices.size(), noComponent);
+    std::vector<std::size_t> componentLocalIndex(vertices.size(), noComponent);
+    for (std::size_t componentNumber = 0; componentNumber < components.size(); ++componentNumber) {
+        const auto& component = components[componentNumber];
+        if (component.size() < 2) {
+            ++completedWork;
+            reportWork();
+            continue;
+        }
+        const std::size_t componentStartWork = completedWork;
+        const std::size_t componentWork = component.size() * 5;
+
+        std::vector<std::pair<std::size_t, double>> lowSources;
+        std::vector<std::pair<std::size_t, double>> highSources;
+
+        for (std::size_t local = 0; local < component.size(); ++local) {
+            componentMembership[component[local]] = componentNumber;
+            componentLocalIndex[component[local]] = local;
+            ++completedWork;
+            reportWork();
+        }
+
+        for (const std::size_t index : component) {
+            double lowHeight = maximumElevation;
+            double highHeight = minimumElevation;
+            bool low = false;
+            bool high = false;
+            for (const std::uint32_t edgeIndex : incident[index]) {
+                const auto& edge = edges[edgeIndex];
+                const std::size_t first = static_cast<std::size_t>(edge.originVertex);
+                const std::size_t second = static_cast<std::size_t>(
+                    edges[static_cast<std::size_t>(edge.nextEdge)].originVertex);
+                const std::size_t neighbor = first == index ? second : first;
+                if (!hasData(validity, neighbor) ||
+                    componentMembership[neighbor] == componentNumber) continue;
+                const double neighborHeight = elevations[neighbor];
+                if (neighborHeight < elevations[index] - 1.0e-5) {
+                    low = true;
+                    lowHeight = std::min(lowHeight, static_cast<double>(neighborHeight));
+                } else if (neighborHeight > elevations[index] + 1.0e-5) {
+                    high = true;
+                    highHeight = std::max(highHeight, static_cast<double>(neighborHeight));
+                }
+            }
+            if (low) {
+                lowSources.emplace_back(index, lowHeight);
+            }
+            if (high) {
+                highSources.emplace_back(index, highHeight);
+            }
+            ++completedWork;
+            reportWork();
+        }
+
+        if (lowSources.empty() || highSources.empty()) {
+            completedWork = componentStartWork + componentWork;
+            reportWork();
+            continue;
+        }
+
+        auto distanceField = [&](const std::vector<std::pair<std::size_t, double>>& sources) {
+            std::vector<double> distances(component.size(),
+                                          std::numeric_limits<double>::infinity());
+            std::vector<double> heights(component.size(), 0.0);
+            using Entry = std::pair<double, std::size_t>;
+            std::priority_queue<Entry, std::vector<Entry>, std::greater<>> queue;
+            for (const auto& [source, sourceHeight] : sources) {
+                const std::size_t local = componentLocalIndex[source];
+                distances[local] = 0.0;
+                heights[local] = sourceHeight;
+                queue.emplace(0.0, source);
+            }
+            while (!queue.empty()) {
+                const auto [distance, index] = queue.top();
+                queue.pop();
+                const std::size_t local = componentLocalIndex[index];
+                if (distance != distances[local]) continue;
+                ++completedWork;
+                reportWork();
+                for (const std::uint32_t edgeIndex : incident[index]) {
+                    const auto& edge = edges[edgeIndex];
+                    const std::size_t first = static_cast<std::size_t>(edge.originVertex);
+                    const std::size_t second = static_cast<std::size_t>(
+                        edges[static_cast<std::size_t>(edge.nextEdge)].originVertex);
+                    const std::size_t neighbor = first == index ? second : first;
+                    if (componentMembership[neighbor] != componentNumber) continue;
+                    const std::size_t neighborLocal = componentLocalIndex[neighbor];
+                    const glm::dvec3 from = glm::normalize(glm::dvec3(vertices[index].position));
+                    const glm::dvec3 to = glm::normalize(glm::dvec3(vertices[neighbor].position));
+                    const double edgeDistance = radius * std::acos(std::clamp(
+                        glm::dot(from, to), -1.0, 1.0));
+                    if (!std::isfinite(edgeDistance) || edgeDistance < 0.0) continue;
+                    const double nextDistance = distance + edgeDistance;
+                    if (nextDistance < distances[neighborLocal]) {
+                        distances[neighborLocal] = nextDistance;
+                        heights[neighborLocal] = heights[local];
+                        queue.emplace(nextDistance, neighbor);
+                    }
+                }
+            }
+            return std::pair{std::move(distances), std::move(heights)};
+        };
+
+        auto [lowDistances, lowBoundaryHeights] = distanceField(lowSources);
+        auto [highDistances, highBoundaryHeights] = distanceField(highSources);
+
+        for (const std::size_t index : component) {
+            ++completedWork;
+            reportWork();
+            const std::size_t local = componentLocalIndex[index];
+            const double lowDistance = lowDistances[local];
+            const double highDistance = highDistances[local];
+            if (!std::isfinite(lowDistance) || !std::isfinite(highDistance)) continue;
+            const double denominator = lowDistance + highDistance;
+            if (!(denominator > 0.0)) continue;
+            const double fraction = std::clamp(lowDistance / denominator, 0.0, 1.0);
+            const double lowHeight = lowBoundaryHeights[local];
+            const double highHeight = highBoundaryHeights[local];
+            if (!std::isfinite(lowHeight) || !std::isfinite(highHeight)) continue;
+            const double target = std::clamp(lowHeight + (highHeight - lowHeight) * fraction,
+                                             static_cast<double>(minimumElevation),
+                                             static_cast<double>(maximumElevation));
+            const double weight = grid.HasSelection()
+                                      ? static_cast<double>(vertices[index].selectionWeight)
+                                      : 1.0;
+            result[index] = static_cast<float>(std::clamp(
+                elevations[index] + (target - elevations[index]) * weight,
+                static_cast<double>(minimumElevation), static_cast<double>(maximumElevation)));
+        }
+        // A distance field can visit fewer than every component vertex when the
+        // graph is disconnected by invalid data; close out that component's budget.
+        completedWork = componentStartWork + componentWork;
+        reportWork();
+    }
+    if (progress) progress(1.0F);
+    return result;
+}
+
 FilterManager::FilterManager() {
     RegisterFilter(std::make_unique<FillFilter>());
     RegisterFilter(std::make_unique<FillBasinsFilter>());
@@ -1068,15 +1276,12 @@ FilterManager::FilterManager() {
     RegisterFilter(std::make_unique<CratonicGroovingFilter>());
     RegisterFilter(std::make_unique<CratonicScourFilter>());
     RegisterFilter(std::make_unique<AbsoluteMagnitudeNoiseFilter>());
+    RegisterFilter(std::make_unique<DeterraceFilter>());
 }
 
 void FilterManager::RegisterFilter(std::unique_ptr<Filter> filter) {
-    if (!filter) {
-        throw std::invalid_argument("Cannot register an empty filter.");
-    }
-    if (filter->GetName().empty()) {
-        throw std::invalid_argument("Filter names must not be empty.");
-    }
+    if (!filter) throw std::invalid_argument("Cannot register an empty filter.");
+    if (filter->GetName().empty()) throw std::invalid_argument("Filter names must not be empty.");
     if (std::any_of(filters_.begin(), filters_.end(), [&](const auto& registered) {
             return registered->GetName() == filter->GetName();
         })) {

@@ -19,6 +19,16 @@ out float gValidity;
 out float gLayerWeight;
 out float gCumulativeWeight;
 out vec3 gTerrainNormal;
+flat out vec3 gNearestElevations;
+flat out vec3 gNearestSelectionWeights;
+flat out vec3 gNearestDensities;
+flat out vec3 gNearestValidities;
+flat out vec3 gNearestLayerWeights;
+flat out vec3 gNearestCumulativeWeights;
+flat out vec2 gNearestScreen0;
+flat out vec2 gNearestScreen1;
+flat out vec2 gNearestScreen2;
+uniform vec2 uViewportSize;
 
 void main() {
     gElevation = aElevation;
@@ -30,4 +40,14 @@ void main() {
     gCumulativeWeight = aLayerIndex;
     gTerrainNormal = aTerrainNormal;
     gl_Position = uModelViewProjection * vec4(aPos, 1.0);
+    gNearestElevations = vec3(aElevation);
+    gNearestSelectionWeights = vec3(aSelectionWeight);
+    gNearestDensities = vec3(aDensity);
+    gNearestValidities = vec3(aValidity);
+    gNearestLayerWeights = vec3(aValidity);
+    gNearestCumulativeWeights = vec3(aLayerIndex);
+    vec2 screen = (gl_Position.xy / gl_Position.w * 0.5 + 0.5) * uViewportSize;
+    gNearestScreen0 = screen;
+    gNearestScreen1 = screen;
+    gNearestScreen2 = screen;
 }

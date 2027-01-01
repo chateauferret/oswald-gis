@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct ScriptedBrushSettings : NoiseSettings {
     enum class Output {
@@ -36,7 +37,9 @@ struct ScriptedBrushSettings : NoiseSettings {
 //   rate        configurable Raise/Lower speed, in elevation units per second
 // gaussian(range, sigma, unit) samples the pre-dab neighbourhood; unit is 0 for
 // kilometres or 1 for miles. Direct elevation/delta scripts ignore noise controls.
-// Noise functions use the brush seed. See ScriptEngine for the full function list.
+// Noise functions use the brush seed. `deterrace()` returns the current vertex's
+// distance-field deterraced elevation; it is available only during brush evaluation.
+// See ScriptEngine for the full noise function list.
 class ScriptedBrushTool final : public BrushTool {
 public:
     static constexpr std::string_view DefaultScript = "fbm(x, y, z, 4, 2, 0.5, 6)";
@@ -86,6 +89,7 @@ private:
     struct EvaluationContext {
         const SphericalGridSnapshot* grid = nullptr;
         const std::vector<float>* elevations = nullptr;
+        const std::vector<float>* deterracedElevations = nullptr;
         std::span<const std::uint8_t> validity{};
         std::size_t index = 0;
     };

@@ -67,6 +67,8 @@ const std::filesystem::path resources(OSWALD_RESOURCE_DIR);
 
 void testColorMap() {
     const auto map = ColorMap::Load(resources / "assets/colormaps/default.map");
+        check(map.IsInterpolated(),
+            "Legacy colour maps must default to interpolated rendering.");
         check(map.GetStops().size() == 6,
           "Default map has incorrect stops.");
         check(map.GetStops()[0] == glm::vec4(-32767, .02F, .08F, .25F),
@@ -118,6 +120,19 @@ void testColorMap() {
           std::abs(independent.SampleAlpha(0) - 0.5F) < 1e-6F &&
           independent.SampleAlpha(-32767) == 0.2F && independent.SampleAlpha(32767) == 0.8F,
           "Independent alpha markers were not interpolated or clamped.");
+        const auto discrete = ColorMap::Create(
+          {{-32767, 1, 0, 0}, {0, 0, 1, 0}, {32767, 0, 0, 1}},
+          {{-32767, 1}, {32767, 0.5F}}, false);
+        check(!discrete.IsInterpolated() && discrete.Sample(-1.0F) == glm::vec3(1, 0, 0) &&
+            discrete.Sample(0.0F) == glm::vec3(0, 1, 0) &&
+            discrete.Sample(32767.0F) == glm::vec3(0, 0, 1) &&
+            discrete.SampleAlpha(0.0F) == 0.75F && discrete.PackRgbaStops()[1].y == 0.0F,
+            "Non-interpolated maps did not preserve discrete RGB and continuous alpha values.");
+        discrete.Save(temporary.path / "discrete.map");
+        const auto discreteRoundtrip = ColorMap::Load(temporary.path / "discrete.map");
+        check(!discreteRoundtrip.IsInterpolated() &&
+            discreteRoundtrip.Sample(100.0F) == glm::vec3(0, 1, 0),
+            "Saving did not preserve the discrete interpolation setting.");
     independent.Save(temporary.path / "roundtrip.map");
     const auto roundtrip = ColorMap::Load(temporary.path / "roundtrip.map");
     check(roundtrip.GetStops().size() == 2 && roundtrip.GetStops()[0] == independent.GetStops()[0] &&
@@ -137,6 +152,8 @@ void testColorMap() {
              "-32767 0x0000FF\n", "-32767 0000FF extra\n", "-32767\n",
              "-32767 0 0 1.1\n", "-32767 nan 0 0\n", "-32767 0 inf 0\n",
              "-32767 0.0 0 0 1.1\n32767 FFFFFF\n",
+             "interpolate maybe\n-32767 FFFFFF\n32767 000000\n",
+             "interpolate true\ninterpolate false\n-32767 FFFFFF\n32767 000000\n",
              "-32767 FFFFFF\n32767 FFFFFF\nalpha 0 -0.1\n",
              "-32767 FFFFFF\n32767 FFFFFF\nalpha 1 0.5\nalpha 0 0.5\n",
              "-32767 FFFFFFFF\n32767 FFFFFF\nalpha 0 0.5\n",
@@ -845,15 +862,16 @@ void testHillShading(int width, int height, const TemporaryDirectory& temporary,
                 const auto restored = render(90.0F, 1.0F, offset);
                 check(restored[1] > restored[0] + 20,
                       "Layer elevation updates did not refresh terrain normals.");
-                    renderer.SetLayerStack({GlobeRenderLayer(layer, white, white),
-                                    GlobeRenderLayer(base, white, white)});
+                    renderer.SetLayerStack({GlobeRenderLayer(base, white, white),
+                                            GlobeRenderLayer(layer, white, white)});
                     const auto composite = render(90.0F, 1.0F, offset);
                     check(composite[1] > composite[0] + 20,
                         "Hill shading did not use the blended layer elevations.");
                     layer.SetVisible(false);
                     const auto hidden = render(90.0F, 1.0F, offset);
                     check(hidden[0] > 245 && hidden[1] > 245,
-                        "Hiding a relief layer did not refresh terrain normals.");
+                        ("Hiding a relief layer did not refresh terrain normals: " +
+                         std::to_string(hidden[0]) + "," + std::to_string(hidden[1])).c_str());
                     layer.SetVisible(true);
                     std::vector<std::uint8_t> mask(hill.size());
                     std::vector<float> maskedValues(hill.size());

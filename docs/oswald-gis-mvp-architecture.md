@@ -475,6 +475,7 @@ list of elevation/RGB stops and optional independent alpha stops:
 
 ```text
 # elevation red green blue
+interpolate true
 -32767 0.02 0.08 0.25
 -1 0.15 0.55 0.65
 0 0.18 0.48 0.18
@@ -505,6 +506,9 @@ markers; elevations must be strictly increasing and opacity is a normalized
 number in [0, 1]. Alpha is interpolated linearly and clamped outside the first
 and last marker. Do not mix separate alpha lines with inline RGBA values.
 Legacy RGB-only maps default to fully opaque.
+`interpolate true` (the default when omitted) blends RGB between stops;
+`interpolate false` holds each stop colour until the next elevation. Alpha
+continues to interpolate linearly in either mode.
 The colourmap editor supports up to 64 colour stops and 64 alpha markers.
 Maps with more than 64 colour or alpha stops can be loaded for rendering but
 cannot be opened in the editor; they are rejected without discarding stops.

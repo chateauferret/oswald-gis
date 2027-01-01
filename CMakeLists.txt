@@ -674,7 +674,7 @@ if(BUILD_TESTING)
     add_test(NAME color_map COMMAND globe_renderer_tests)
     add_test(NAME globe_renderer COMMAND globe_renderer_tests --gpu)
     set_tests_properties(globe_renderer PROPERTIES LABELS gpu TIMEOUT 60)
-    add_test(NAME hill_shading COMMAND globe_renderer_tests --hill_shading)
+    add_test(NAME hill_shading COMMAND globe_renderer_tests --hill-shading)
     set_tests_properties(hill_shading PROPERTIES LABELS gpu TIMEOUT 60)
 
     add_executable(glacial_link_probe tests/GlacialLinkProbe.cpp)

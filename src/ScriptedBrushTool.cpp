@@ -1,4 +1,5 @@
 #include "ScriptedBrushTool.hpp"
+#include "Filter.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -110,6 +111,16 @@ void ScriptParameter::Validate() const {
 
 ScriptedBrushTool::Inputs ScriptedBrushTool::DefineInputs(
     ScriptEngine& engine, std::shared_ptr<EvaluationContext> context) {
+    engine.DefineFunction("deterrace", 0, 0, [context](std::span<const double>) {
+        if (!context || !context->grid || !context->elevations ||
+            !context->deterracedElevations) {
+            throw ScriptError("deterrace() is only available during brush evaluation.");
+        }
+        if (context->index >= context->deterracedElevations->size()) {
+            throw ScriptError("deterrace() encountered an invalid vertex index.");
+        }
+        return static_cast<double>((*context->deterracedElevations)[context->index]);
+    });
     engine.DefineFunction("gaussian", 3, 3, [context](std::span<const double> a) {
         if (!context || !context->grid || !context->elevations) {
             throw ScriptError("gaussian() is only available during brush evaluation.");
@@ -249,6 +260,14 @@ std::vector<std::size_t> ScriptedBrushTool::Apply(
     context_->grid = &grid;
     context_->elevations = &elevations;
     context_->validity = settings.validity;
+    static thread_local std::vector<float> deterracedElevations;
+    if (script_->GetSource().find("deterrace") != std::string::npos) {
+        DeterraceFilter deterrace;
+        deterracedElevations = deterrace.Apply(grid, elevations, settings.validity);
+        context_->deterracedElevations = &deterracedElevations;
+    } else {
+        context_->deterracedElevations = nullptr;
+    }
     struct ResetContext {
         EvaluationContext& context;
         ~ResetContext() { context = {}; }

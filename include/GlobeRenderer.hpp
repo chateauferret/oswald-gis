@@ -106,6 +106,8 @@ public:
     bool IsGraticuleEnabled() const { return graticuleEnabled_; }
     void SetEquirectangular(bool enabled) { equirectangular_ = enabled; }
     bool IsEquirectangular() const { return equirectangular_; }
+    void SetNearestVertexColors(bool enabled) { nearestVertexColors_ = enabled; }
+    bool GetNearestVertexColors() const { return nearestVertexColors_; }
     std::size_t GetTerrainPointCount() const { return vertexCount_; }
     std::uint64_t GetTerrainBufferBytes() const;
     void Draw(int framebufferWidth, int framebufferHeight,
@@ -177,6 +179,11 @@ private:
         GLint equirectangular;
         GLint densityEnabled;
         GLint densityOpacity;
+        GLint colorInterpolate;
+        GLint selectionColorInterpolate;
+        GLint densityColorInterpolate;
+        GLint nearestVertexColors;
+        GLint viewportSize;
         GLint layerOpacity;
         GLint layerStack;
         GLint hillShadingEnabled;
@@ -199,6 +206,8 @@ private:
     std::size_t vertexCount_ = 0;
     bool hasColorMap_ = false;
     bool hasSelectionColorMap_ = false;
+    bool colorMapInterpolated_ = true;
+    bool selectionColorMapInterpolated_ = true;
     bool layerVisible_ = true;
     bool layerStackEnabled_ = false;
     const ElevationLayer* validityPreviewLayer_ = nullptr;
@@ -210,7 +219,9 @@ private:
     bool densityEnabled_ = false;
     float densityOpacity_ = 0.35F;
     bool hasDensityColorMap_ = false;
+    bool densityColorMapInterpolated_ = true;
     bool equirectangular_ = false;
+    bool nearestVertexColors_ = false;
     bool hillShadingEnabled_ = false;
     float hillSunDirectionDegrees_ = -45.0F;
     float hillSunElevationDegrees_ = 45.0F;
@@ -236,6 +247,7 @@ private:
     bool wireWeightsDirty_ = true;
     void UploadColorMap(const ColorMap& map, GLuint texture);
     void UpdateTerrainNormals(bool layerStack);
+    void UpdateLayerComposition();
     GLuint GetLayerTexture(const ColorMap& map, bool selection);
     void BuildVoronoi(std::span<const GridVertex> vertices, std::span<const std::uint32_t> indices);
     void UploadWireWeights();

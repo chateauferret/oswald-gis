@@ -1143,6 +1143,10 @@ RasterExportSamples ComputeContext::SampleExport(
                        colorMap != nullptr ? 1 : 0);
     glProgramUniform1i(program, glGetUniformLocation(program, "uUseSelectionColor"),
                        selectionColorMap != nullptr ? 1 : 0);
+    glProgramUniform1i(program, glGetUniformLocation(program, "uColorInterpolate"),
+                       colorMap != nullptr && colorMap->IsInterpolated() ? 1 : 0);
+    glProgramUniform1i(program, glGetUniformLocation(program, "uSelectionColorInterpolate"),
+                       selectionColorMap != nullptr && selectionColorMap->IsInterpolated() ? 1 : 0);
     glProgramUniform1i(program, glGetUniformLocation(program, "uColorStopCount"),
                        static_cast<GLint>(colors.size() / 2));
     glProgramUniform1i(program, glGetUniformLocation(program, "uSelectionColorStopCount"),

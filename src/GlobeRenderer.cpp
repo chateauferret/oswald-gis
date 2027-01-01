@@ -61,6 +61,10 @@ GLint uniform(GLuint program, const char* name) {
     return location;
 }
 
+GLint optionalUniform(GLuint program, const char* name) {
+    return glGetUniformLocation(program, name);
+}
+
 template <class T>
 GLsizeiptr bufferSize(std::span<const T> data) {
     if (data.size() > static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max()) / sizeof(T)) {
@@ -211,6 +215,11 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
             uniform(program, "uEquirectangular"),
             uniform(program, "uDensityEnabled"),
             uniform(program, "uDensityOpacity"),
+            uniform(program, "uColorInterpolate"),
+            uniform(program, "uSelectionColorInterpolate"),
+            uniform(program, "uDensityColorInterpolate"),
+            uniform(program, "uNearestVertexColors"),
+            optionalUniform(program, "uViewportSize"),
             uniform(program, "uLayerOpacity"),
             uniform(program, "uLayerStack"),
             uniform(program, "uHillShadingEnabled"),
@@ -275,6 +284,9 @@ GlobeRenderer::GlobeRenderer(const std::filesystem::path& shaderDirectory,
     glVertexArrayVertexBuffer(resources_.vao, 1, resources_.elevationBuffer, 0, sizeof(float));
     glVertexArrayVertexBuffer(resources_.vao, 2, resources_.selectionBuffer, 0, sizeof(float));
     glVertexArrayVertexBuffer(resources_.vao, 3, resources_.densityBuffer, 0, sizeof(float));
+    glVertexArrayVertexBuffer(resources_.vao, 4, resources_.compositeValidityBuffer, 0, sizeof(float));
+    glVertexArrayVertexBuffer(resources_.vao, 5, resources_.compositeLayerBuffer, 0, sizeof(float));
+    glVertexArrayVertexBuffer(resources_.vao, 6, resources_.compositeElevationBuffer, 0, sizeof(float));
     glVertexArrayVertexBuffer(resources_.vao, 7, resources_.normalBuffer, 0, sizeof(glm::vec4));
     glVertexArrayElementBuffer(resources_.vao, resources_.indexBuffer);
 
@@ -752,16 +764,19 @@ void GlobeRenderer::ClearLayerValidityPreview() {
 void GlobeRenderer::SetColorMap(const ColorMap& map) {
     UploadColorMap(map, resources_.colorTexture);
     hasColorMap_ = true;
+    colorMapInterpolated_ = map.IsInterpolated();
 }
 
 void GlobeRenderer::SetSelectionColorMap(const ColorMap& map) {
     UploadColorMap(map, resources_.selectionColorTexture);
     hasSelectionColorMap_ = true;
+    selectionColorMapInterpolated_ = map.IsInterpolated();
 }
 
 void GlobeRenderer::SetDensityColorMap(const ColorMap& map) {
     UploadColorMap(map, resources_.densityColorTexture);
     hasDensityColorMap_ = true;
+    densityColorMapInterpolated_ = map.IsInterpolated();
 }
 
 void GlobeRenderer::SetLayerStack(std::vector<GlobeRenderLayer> layers) {
@@ -1007,6 +1022,9 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     if (selectionActive_ && !layerStackEnabled_ && !hasSelectionColorMap_) {
         throw std::logic_error("Upload a selection colour map before drawing an active selection.");
     }
+    UpdateLayerComposition();
+    UpdateTerrainNormals(layerStackEnabled_);
+
     const float aspect = static_cast<float>(framebufferWidth) / framebufferHeight;
     const float horizontal = equirectangular_
         ? std::max(glm::pi<float>(), glm::pi<float>() * aspect / 2.0F) / zoom
@@ -1043,10 +1061,27 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
     }
     glCullFace(GL_BACK);
     glFrontFace(GL_CCW);
-    const GLuint program = equirectangular_ ? resources_.mapProgram : resources_.globeProgram;
-    const auto& locations = equirectangular_ ? mapUniforms_ : globeUniforms_;
+    const GLuint program = (equirectangular_ || nearestVertexColors_)
+        ? resources_.mapProgram : resources_.globeProgram;
+    const auto& locations = (equirectangular_ || nearestVertexColors_)
+        ? mapUniforms_ : globeUniforms_;
     glUseProgram(program);
     glProgramUniformMatrix4fv(program, locations.matrix, 1, GL_FALSE, glm::value_ptr(matrix));
+    glProgramUniform1i(program, locations.equirectangular, equirectangular_ ? 1 : 0);
+    glProgramUniform1i(program, locations.nearestVertexColors,
+                       nearestVertexColors_ ? 1 : 0);
+    glProgramUniform2f(program, locations.viewportSize,
+                       static_cast<float>(framebufferWidth),
+                       static_cast<float>(framebufferHeight));
+    glProgramUniform1i(program, locations.densityEnabled, densityEnabled_ ? 1 : 0);
+    glProgramUniform1f(program, locations.densityOpacity, densityOpacity_);
+    glProgramUniform1i(program, locations.hillShadingEnabled,
+                       hillShadingEnabled_ ? 1 : 0);
+    glProgramUniform3fv(program, locations.sunHorizontalObject, 1,
+                        glm::value_ptr(sunHorizontalObject));
+    glProgramUniform1f(program, locations.sunElevation, elevation);
+    glProgramUniform1f(program, locations.sunAzimuth, azimuth);
+    glProgramUniform1f(program, locations.hillShadingIntensity, hillShadingIntensity_);
     glProgramUniform3fv(program, locations.viewDirection, 1,
                         glm::value_ptr(viewDirection));
     {
@@ -1106,9 +1141,40 @@ void GlobeRenderer::Draw(int framebufferWidth, int framebufferHeight,
                        graticuleEnabled_ ? 1 : 0);
     glProgramUniform1i(program, locations.selectionActive,
                        selectionActive_ ? 1 : 0);
-    glProgramUniform1i(program, locations.layerStack, 0);
-    glBindTextureUnit(1, resources_.colorTexture);
-    glBindTextureUnit(2, resources_.selectionColorTexture);
+    glProgramUniform1i(program, locations.layerStack, layerStackEnabled_ ? 1 : 0);
+    glProgramUniform1f(program, locations.layerOpacity, 1.0F);
+    bool colorInterpolate = colorMapInterpolated_;
+    bool selectionColorInterpolate = selectionColorMapInterpolated_;
+    const GlobeRenderLayer* topVisible = nullptr;
+    if (layerStackEnabled_) {
+        for (const auto& entry : layerStack_) if (entry.layer->IsVisible()) topVisible = &entry;
+        if (topVisible != nullptr) {
+            colorInterpolate = topVisible->colorMap->IsInterpolated();
+            selectionColorInterpolate = topVisible->selectionColorMap->IsInterpolated();
+            glProgramUniform1f(program, locations.layerOpacity, topVisible->layer->GetOpacity());
+            glBindTextureUnit(1, GetLayerTexture(*topVisible->colorMap, false));
+            glBindTextureUnit(2, GetLayerTexture(*topVisible->selectionColorMap, true));
+        } else {
+            glBindTextureUnit(1, resources_.colorTexture);
+            glBindTextureUnit(2, resources_.selectionColorTexture);
+        }
+        glVertexArrayVertexBuffer(resources_.vao, 1, resources_.compositeElevationBuffer, 0, sizeof(float));
+        glEnableVertexArrayAttrib(resources_.vao, 4);
+        glEnableVertexArrayAttrib(resources_.vao, 5);
+        glEnableVertexArrayAttrib(resources_.vao, 6);
+        glVertexArrayVertexBuffer(resources_.vao, 4, resources_.compositeValidityBuffer, 0, sizeof(float));
+        glVertexArrayVertexBuffer(resources_.vao, 5, resources_.compositeLayerBuffer, 0, sizeof(float));
+        glVertexArrayVertexBuffer(resources_.vao, 6, resources_.compositeElevationBuffer, 0, sizeof(float));
+    } else {
+        glBindTextureUnit(1, resources_.colorTexture);
+        glBindTextureUnit(2, resources_.selectionColorTexture);
+        glVertexArrayVertexBuffer(resources_.vao, 1, resources_.elevationBuffer, 0, sizeof(float));
+    }
+    glProgramUniform1i(program, locations.colorInterpolate, colorInterpolate ? 1 : 0);
+    glProgramUniform1i(program, locations.selectionColorInterpolate,
+                       selectionColorInterpolate ? 1 : 0);
+    glProgramUniform1i(program, locations.densityColorInterpolate,
+                       densityColorMapInterpolated_ ? 1 : 0);
     glBindVertexArray(resources_.vao);
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
@@ -1200,4 +1266,53 @@ void GlobeRenderer::SetGraticuleSettings(const GraticuleSettings& settings) {
     graticuleSettings_.minor.enabled = graticuleSettings_.minorEnabled;
     graticuleColor_ = graticuleSettings_.major.color;
     highlightedGraticuleColor_ = graticuleSettings_.major.color;
+}
+
+void GlobeRenderer::UpdateLayerComposition() {
+    if (!layerStackEnabled_) return;
+    std::vector<std::tuple<const ElevationLayer*, LayerBlendMode, bool>> signature;
+    signature.reserve(layerStack_.size());
+    for (const auto& entry : layerStack_) signature.emplace_back(entry.layer, entry.layer->GetBlendMode(), entry.layer->IsVisible());
+    if (!compositeDirty_ && composedLayers_ == signature) return;
+
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+    glUseProgram(resources_.compositeProgram);
+    glProgramUniform1ui(resources_.compositeProgram, compositeCountLocation_, static_cast<GLuint>(vertexCount_));
+    for (std::size_t index = 0; index < layerStack_.size(); ++index) {
+        const auto& entry = layerStack_[index];
+        const auto elevation = resources_.layerElevationBuffers.find(entry.layer);
+        const auto validity = resources_.layerValidityBuffers.find(entry.layer);
+        const auto composite = resources_.layerCompositeBuffers.find(entry.layer);
+        if (elevation == resources_.layerElevationBuffers.end() || validity == resources_.layerValidityBuffers.end() || composite == resources_.layerCompositeBuffers.end()) {
+            throw std::logic_error("Layer stack GPU buffers are incomplete.");
+        }
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, elevation->second);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, resources_.compositeElevationBuffer);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, validity->second);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, resources_.compositeValidityBuffer);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, resources_.compositeLayerBuffer);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, composite->second.elevation);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, composite->second.validity);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, composite->second.coverage);
+        int blendMode = 0;
+        switch (entry.layer->GetBlendMode()) {
+        case LayerBlendMode::Add: blendMode = 1; break;
+        case LayerBlendMode::Subtract: blendMode = 2; break;
+        case LayerBlendMode::Multiply: blendMode = 3; break;
+        case LayerBlendMode::Minimum: blendMode = 4; break;
+        case LayerBlendMode::Maximum: blendMode = 5; break;
+        default: break;
+        }
+        glProgramUniform1i(resources_.compositeProgram, compositeModeLocation_, blendMode);
+        glProgramUniform1i(resources_.compositeProgram, compositeFirstLocation_, index == 0 ? 1 : 0);
+        glProgramUniform1i(resources_.compositeProgram, compositeVisibleLocation_, entry.layer->IsVisible() ? 1 : 0);
+        glDispatchCompute(static_cast<GLuint>((vertexCount_ + 255) / 256), 1, 1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    }
+    for (GLuint binding = 0; binding <= 7; ++binding) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, 0);
+    glUseProgram(0);
+    composedLayers_ = std::move(signature);
+    compositeDirty_ = false;
+    normalsDirty_ = true;
+    glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
 }

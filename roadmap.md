@@ -341,11 +341,11 @@ boundaries, script format, and build/test details.
    
    Also for each provide the same controls as for the minor graticule lines (colour, weight, style and enable/disable).
 
-37. **Deterrace algorithm**.
+37. **Deterrace algorithm**. Create an algorithm which smooths out terraces within the selected region, feathered as for other algorithms which operate over a selection. The idea is to make smooth 16-bit terrain from 8-bit imports, or to allow the user to draw or import a raster with discrete levels and turn its levels into slopes. Use distance field calculations to ascertain the new value of each point within a terrace, regarding the edges of the terrace as contour lines. Time is not of the essense; display a progress bar during the work. Expopse the algorithm in the brush API (it can then be scripted as a brush also).
 
 38. **Different brush shapes**.
 39. **Flood fill algorithm**.
-40. **Normal map**.
+40. **Normal map**. 
 41. **Erosion byproduct maps**.
 42. **Colourmap blending functions**.
 43. **Azimuth map**.

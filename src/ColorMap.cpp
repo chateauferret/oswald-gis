@@ -11,14 +11,17 @@
 #include <string>
 #include <utility>
 
-ColorMap::ColorMap(std::vector<glm::vec4> stops, std::vector<glm::vec2> alphaStops)
-    : stops_(std::move(stops)), alphaStops_(std::move(alphaStops)) {}
+ColorMap::ColorMap(std::vector<glm::vec4> stops, std::vector<glm::vec2> alphaStops,
+                                     bool interpolate)
+        : stops_(std::move(stops)), alphaStops_(std::move(alphaStops)),
+            interpolate_(interpolate) {}
 
 ColorMap ColorMap::Create(std::vector<glm::vec4> stops) {
-    return Create(std::move(stops), {{-32767.0F, 1.0F}, {32767.0F, 1.0F}});
+    return Create(std::move(stops), {{-32767.0F, 1.0F}, {32767.0F, 1.0F}}, true);
 }
 
-ColorMap ColorMap::Create(std::vector<glm::vec4> stops, std::vector<glm::vec2> alphaStops) {
+ColorMap ColorMap::Create(std::vector<glm::vec4> stops, std::vector<glm::vec2> alphaStops,
+                          bool interpolate) {
     if (stops.size() < 2) {
         throw std::invalid_argument("A colour map needs at least two stops.");
     }
@@ -58,7 +61,7 @@ ColorMap ColorMap::Create(std::vector<glm::vec4> stops, std::vector<glm::vec2> a
             throw std::invalid_argument("Alpha stops must have distinct elevations in [-32767, +32767] and finite alpha in [0, 1].");
         }
     }
-    return ColorMap(std::move(stops), std::move(alphaStops));
+    return ColorMap(std::move(stops), std::move(alphaStops), interpolate);
 }
 
 void ColorMap::Save(const std::filesystem::path& path) const {
@@ -70,6 +73,7 @@ void ColorMap::Save(const std::filesystem::path& path) const {
         }
         output << "# Elevation (nominally feet) and normalized RGB components; alpha lines contain elevation and opacity.\n";
         output << "# Keep the endpoints -32767 and +32767 for a complete colour map.\n";
+        output << "interpolate " << (interpolate_ ? "true" : "false") << '\n';
         output << std::showpoint << std::setprecision(9);
         for (const auto& stop : stops_) {
             output << stop.x << ' '
@@ -141,10 +145,15 @@ glm::vec3 ColorMap::Sample(float elevation) const {
         throw std::invalid_argument("Colour-map elevation must be finite.");
     }
     const float value = std::clamp(elevation, stops_.front().x, stops_.back().x);
+    if (value >= stops_.back().x) {
+        const auto& stop = stops_.back();
+        return glm::vec3(stop.y, stop.z, stop.w);
+    }
     auto upper = std::upper_bound(stops_.begin() + 1, stops_.end() - 1, value,
         [](float height, const glm::vec4& stop) { return height < stop.x; });
     const auto& lower = *(upper - 1);
     const float blend = (value - lower.x) / (upper->x - lower.x);
+    if (!interpolate_) return glm::vec3(lower.y, lower.z, lower.w);
     return glm::mix(glm::vec3(lower.y, lower.z, lower.w),
                     glm::vec3(upper->y, upper->z, upper->w), blend);
 }
@@ -158,6 +167,8 @@ ColorMap ColorMap::Load(const std::filesystem::path& path) {
     std::vector<glm::vec2> alphaStops;
     std::vector<glm::vec2> inlineAlphaStops;
     bool hasInlineAlpha = false;
+    bool interpolate = true;
+    bool hasInterpolationSetting = false;
     std::size_t lineNumber = 0;
     const auto fail = [&](const std::string& reason) {
         throw std::runtime_error("Invalid colour map " + path.string() + ":" +
@@ -170,6 +181,17 @@ ColorMap ColorMap::Load(const std::filesystem::path& path) {
         std::istringstream fields(line);
         std::string token;
         if (!(fields >> token)) {
+            continue;
+        }
+        if (token == "interpolate") {
+            std::string setting;
+            std::string extra;
+            if (hasInterpolationSetting || !(fields >> setting) || (fields >> extra) ||
+                (setting != "true" && setting != "false")) {
+                fail("Expected a single 'interpolate true' or 'interpolate false' setting.");
+            }
+            interpolate = setting == "true";
+            hasInterpolationSetting = true;
             continue;
         }
         if (token == "alpha") {
@@ -278,5 +300,5 @@ ColorMap ColorMap::Load(const std::filesystem::path& path) {
         alphaStops = opaque ? std::vector<glm::vec2>{{-32767.0F, 1.0F}, {32767.0F, 1.0F}}
                             : std::move(inlineAlphaStops);
     }
-    return ColorMap(std::move(stops), std::move(alphaStops));
+    return ColorMap(std::move(stops), std::move(alphaStops), interpolate);
 }

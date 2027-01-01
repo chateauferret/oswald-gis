@@ -19,6 +19,7 @@
 
 #include <filesystem>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <condition_variable>
 #include <deque>
@@ -313,6 +314,9 @@ private:
     std::string filterName_, filterDocument_, filterTarget_;
     std::uint64_t filterRevision_ = 0, filterMeshRevision_ = 0;
     bool filterPreview_ = false, filterDiscard_ = false;
+    bool filterHasProgress_ = false;
+    double filterStartedAt_ = 0.0;
+    std::atomic<float> filterProgress_{0.0F};
     void RenderLayerPanel(SphericalGrid& grid, GlobeRenderer& renderer);
     void RenderLayerDisplayControls(ElevationLayer& layer, SphericalGrid& grid,
                                     GlobeRenderer& renderer, float width);
@@ -550,6 +554,7 @@ private:
     bool hoverReadoutEnabled_ = true;
     bool viewportWireframe_ = false;
     bool viewportGraticule_ = true;
+    bool viewportNearestVertexColors_ = false;
     bool densityMapEnabled_ = false;
     float densityMapOpacity_ = 0.35F;
     std::string densityColorMapName_ = "density.map";
@@ -636,6 +641,7 @@ private:
     std::array<char, 128> colorMapEditorNameBuffer_{};
     ImGradientHDRState colorMapGradientState_;
     ImGradientHDRTemporaryState colorMapGradientTemporary_;
+    bool colorMapEditorInterpolate_ = true;
     bool layerDialogOpen_ = false;
     bool deleteLayerDialogOpen_ = false;
     std::array<char, 128> newLayerName_{};

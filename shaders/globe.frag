@@ -8,10 +8,23 @@ in float gValidity;
 in float gLayerWeight;
 in float gCumulativeWeight;
 in vec3 gTerrainNormal;
+flat in vec3 gNearestElevations;
+flat in vec3 gNearestSelectionWeights;
+flat in vec3 gNearestDensities;
+flat in vec3 gNearestValidities;
+flat in vec3 gNearestLayerWeights;
+flat in vec3 gNearestCumulativeWeights;
+flat in vec2 gNearestScreen0;
+flat in vec2 gNearestScreen1;
+flat in vec2 gNearestScreen2;
 
 uniform sampler1D uColorLut;
 uniform sampler1D uSelectionColorLut;
 uniform sampler1D uDensityColorLut;
+uniform bool uColorInterpolate;
+uniform bool uSelectionColorInterpolate;
+uniform bool uDensityColorInterpolate;
+uniform bool uNearestVertexColors;
 uniform bool uSelectionActive;
 uniform bool uGraticuleEnabled;
 uniform bool uDensityEnabled;
@@ -51,7 +64,7 @@ vec4 GetStop(sampler1D lut, int index) {
     return texelFetch(lut, index, 0);
 }
 
-vec4 GetHypsometricColor(float elevation, sampler1D lut) {
+vec4 GetHypsometricColor(float elevation, sampler1D lut, bool interpolate) {
     int count = textureSize(lut, 0) / 2;
     float t = clamp(elevation, GetStop(lut, 0).x, GetStop(lut, (count - 1) * 2).x);
 
@@ -68,8 +81,10 @@ vec4 GetHypsometricColor(float elevation, sampler1D lut) {
     vec4 lowStop = GetStop(lut, low * 2);
     vec4 highStop = GetStop(lut, high * 2);
     float blend = (t - lowStop.x) / (highStop.x - lowStop.x);
-    return mix(vec4(lowStop.yzw, GetStop(lut, low * 2 + 1).x),
-               vec4(highStop.yzw, GetStop(lut, high * 2 + 1).x), blend);
+    vec4 result = mix(vec4(lowStop.yzw, GetStop(lut, low * 2 + 1).x),
+                      vec4(highStop.yzw, GetStop(lut, high * 2 + 1).x), blend);
+    if (!interpolate) result.rgb = lowStop.yzw;
+    return result;
 }
 
 float gridLine(float coordinate, int weight, int style) {
@@ -112,18 +127,40 @@ float specialLatitudeLine(float latitude, float target, int weight, int style) {
 }
 
 void main() {
-    if (gValidity <= 0.0 || (uLayerStack && gLayerWeight <= 0.0)) {
+    float elevation = gElevation;
+    float selectionWeight = gSelectionWeight;
+    float density = gDensity;
+    float validity = gValidity;
+    float layerWeight = gLayerWeight;
+    float cumulativeWeight = gCumulativeWeight;
+    if (uNearestVertexColors) {
+        vec2 pixel = gl_FragCoord.xy;
+        float distance0 = dot(pixel - gNearestScreen0, pixel - gNearestScreen0);
+        float distance1 = dot(pixel - gNearestScreen1, pixel - gNearestScreen1);
+        float distance2 = dot(pixel - gNearestScreen2, pixel - gNearestScreen2);
+        int nearest = distance0 <= distance1 && distance0 <= distance2 ? 0
+                    : distance1 <= distance2 ? 1 : 2;
+        elevation = gNearestElevations[nearest];
+        selectionWeight = gNearestSelectionWeights[nearest];
+        density = gNearestDensities[nearest];
+        validity = gNearestValidities[nearest];
+        layerWeight = gNearestLayerWeights[nearest];
+        cumulativeWeight = gNearestCumulativeWeights[nearest];
+    }
+    if (validity <= 0.0 || (uLayerStack && layerWeight <= 0.0)) {
         discard;
     }
-    float elevation = gElevation / gValidity;
-    vec4 mapped = GetHypsometricColor(elevation, uColorLut);
+    elevation /= max(validity, 1e-8);
+    vec4 mapped = GetHypsometricColor(elevation, uColorLut, uColorInterpolate);
     if (uSelectionActive) {
-        mapped = mix(GetHypsometricColor(elevation, uSelectionColorLut), mapped,
-                clamp(gSelectionWeight, 0.0, 1.0));
+        mapped = mix(GetHypsometricColor(elevation, uSelectionColorLut,
+                                         uSelectionColorInterpolate), mapped,
+                clamp(selectionWeight, 0.0, 1.0));
     }
     vec3 color = mapped.rgb;
     if (uDensityEnabled) {
-        vec4 densityColor = GetHypsometricColor(-32767.0 + gDensity, uDensityColorLut);
+        vec4 densityColor = GetHypsometricColor(-32767.0 + density, uDensityColorLut,
+                            uDensityColorInterpolate);
         color = mix(color, densityColor.rgb, clamp(uDensityOpacity * densityColor.a, 0.0, 1.0));
     }
     vec3 normal = normalize(gObjectPosition);
@@ -196,5 +233,5 @@ void main() {
         color = mix(color, vec3(0.24, 0.62, 0.95), rim * 0.35);
     }
     FragColor = vec4(color, mapped.a * (uLayerStack
-        ? uLayerOpacity * gLayerWeight / gCumulativeWeight : 1.0));
+        ? uLayerOpacity * layerWeight / cumulativeWeight : 1.0));
 }

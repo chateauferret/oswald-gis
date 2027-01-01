@@ -282,48 +282,7 @@ void testProjects() {
     }
 
     bytes = validBytes;
-    // Obsolete pre-version-1 legacy fixture block.
-    #if 0
-    std::size_t layerCursor = firstIndex + 8;
-    for (std::size_t i = 0; i < source.GetLayers().size(); ++i) {
-        layerCursor += 8;
-        for (int field = 0; field < 4; ++field) {
-            std::uint32_t length = 0;
-            for (int byte = 0; byte < 4; ++byte) {
-                length |= std::uint32_t(static_cast<unsigned char>(bytes[layerCursor + byte])) << (8 * byte);
-            }
-            layerCursor += 4 + length;
-        }
-        if (i == 0) {
-            mutateU32(layerCursor + 4, 0x7fc00000); // NaN opacity.
-            mutateU32(layerCursor + 4, 0x40000000); // Opacity above one.
-            bytes = validBytes;
-        }
-        // Legacy formats have neither opacity nor the Custom blend mode.
-        if (source.GetLayers()[i]->GetBlendMode() == LayerBlendMode::Custom) {
-            std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(layerCursor),
-                      bytes.begin() + static_cast<std::ptrdiff_t>(layerCursor + 4), 0);
-        }
-        bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(layerCursor + 4),
-                    bytes.begin() + static_cast<std::ptrdiff_t>(layerCursor + 8));
-        const auto identityPosition = layerCursor + 12 + count * sizeof(float) + count;
-        bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(identityPosition),
-                    bytes.begin() + static_cast<std::ptrdiff_t>(identityPosition + 8));
-        layerCursor += 12 + count * sizeof(float) + count;
-    }
-    bytes[8] = 1;
-    bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(cursor + 20),
-                bytes.begin() + static_cast<std::ptrdiff_t>(cursor + 28));
-    const auto legacy = temporary.path / "legacy.oswald";
-    {
-        std::ofstream output(legacy, std::ios::binary);
-        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    }
-    const auto legacyGrid = ProjectFile::Load(legacy);
-    check(legacyGrid->GetSnapshot()->GetOptions().planetRadius == 6371.0 &&
-          legacyGrid->GetSnapshot()->GetTriangleIndices() == before->GetTriangleIndices(),
-          "Version 1 project did not load with the default Earth radius.");
-    #endif
+ 
     for (const auto& entry : std::filesystem::directory_iterator(temporary.path)) {
         check(!entry.is_directory(), "Project save leaked a temporary output directory.");
     }

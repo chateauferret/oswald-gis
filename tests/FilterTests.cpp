@@ -157,7 +157,7 @@ void testValidationAndPluginRegistration() {
                   "Fill filter accepted a mismatched elevation buffer.");
 
     FilterManager manager;
-        check(manager.GetFilters().size() == 9 &&
+        check(manager.GetFilters().size() == 10 &&
           manager.GetFilter("Fill").GetName() == "Fill" &&
           manager.GetFilter("Fill basins").GetName() == "Fill basins" &&
           manager.GetFilter("Incise flow").GetName() == "Incise flow" &&
@@ -168,12 +168,73 @@ void testValidationAndPluginRegistration() {
                   "Cratonic directional grooving" &&
               manager.GetFilter("Cratonic scour and planation").GetName() ==
                   "Cratonic scour and planation" &&
-          manager.GetFilter("Absolute Magnitude Noise").GetName() == "Absolute Magnitude Noise",
+          manager.GetFilter("Absolute Magnitude Noise").GetName() == "Absolute Magnitude Noise" &&
+          manager.GetFilter("Deterrace").GetName() == "Deterrace",
           "Filter manager did not register or return the built-in plugins.");
     expectInvalid([&] { manager.RegisterFilter(std::make_unique<FillFilter>()); },
                   "Filter manager accepted a duplicate filter name.");
     expectInvalid([&] { manager.RegisterFilter(nullptr); },
                   "Filter manager accepted an empty plugin.");
+}
+
+void testDeterraceSparseComponent() {
+    SphericalGrid model({1000, 0.0, 931});
+    const auto snapshot = model.GetSnapshot();
+    const auto& edges = snapshot->GetHalfEdges();
+    const auto& vertices = snapshot->GetVertices();
+    std::vector<float> elevations(vertices.size());
+    for (std::size_t i = 0; i < elevations.size(); ++i) {
+        elevations[i] = 500.0F + static_cast<float>(i) * 0.01F;
+    }
+
+    std::size_t first = 0;
+    std::size_t second = 0;
+    for (const auto& edge : edges) {
+        const auto candidateFirst = static_cast<std::size_t>(edge.originVertex);
+        const auto candidateSecond = static_cast<std::size_t>(
+            edges[static_cast<std::size_t>(edge.nextEdge)].originVertex);
+        if (candidateFirst > 10 && candidateSecond > 10 &&
+            candidateFirst != candidateSecond) {
+            first = candidateFirst;
+            second = candidateSecond;
+            break;
+        }
+    }
+    check(first > 10 && second > 10, "Deterrace fixture could not find a sparse vertex pair.");
+    elevations[first] = 1000.0F;
+    elevations[second] = 1000.0F;
+    std::vector<std::size_t> lowerAdjacent;
+    std::vector<std::size_t> upperAdjacent;
+    for (const auto& edge : edges) {
+        const auto edgeFirst = static_cast<std::size_t>(edge.originVertex);
+        const auto edgeSecond = static_cast<std::size_t>(
+            edges[static_cast<std::size_t>(edge.nextEdge)].originVertex);
+        if (edgeFirst == first && edgeSecond != second) {
+            lowerAdjacent.push_back(edgeSecond);
+        } else if (edgeSecond == first && edgeFirst != second) {
+            lowerAdjacent.push_back(edgeFirst);
+        }
+        if (edgeFirst == second && edgeSecond != first) {
+            upperAdjacent.push_back(edgeSecond);
+        } else if (edgeSecond == second && edgeFirst != first) {
+            upperAdjacent.push_back(edgeFirst);
+        }
+    }
+    check(!lowerAdjacent.empty() && !upperAdjacent.empty(),
+          "Deterrace fixture has insufficient boundary neighbors.");
+    elevations[lowerAdjacent.front()] = 0.0F;
+    elevations[upperAdjacent.front()] = 2000.0F;
+
+    DeterraceFilter filter;
+    std::vector<float> progress;
+    const auto result = filter.ApplyWithProgress(*snapshot, elevations, {},
+        [&](float value) { progress.push_back(value); });
+        check(result.size() == elevations.size() &&
+            std::isfinite(result[first]) && std::isfinite(result[second]),
+            "Deterrace did not return valid elevations for a sparse plateau component.");
+    check(!progress.empty() && progress.back() == 1.0F &&
+          std::is_sorted(progress.begin(), progress.end()),
+          "Deterrace progress was not monotonic or did not reach completion.");
 }
 
 std::vector<std::size_t> neighbors(const SphericalGridSnapshot& grid, std::size_t index) {
@@ -938,12 +999,13 @@ void testCratonicGrooving() {
             edges[static_cast<std::size_t>(edge.nextEdge)].originVertex);
         const auto from = glm::normalize(glm::dvec3(vertices[source].position));
         const auto to = glm::normalize(glm::dvec3(vertices[target].position));
-        const double dot = std::clamp(glm::dot(from, to), -1.0, 1.0);
-        const double distance = snapshot->GetOptions().planetRadius * std::acos(dot);
-        const auto tangent = to - dot * from;
-        auto localFlow = direction - glm::dot(direction, from) * from;
-        if (glm::length(localFlow) > 0.0) {
-            localFlow = glm::normalize(localFlow);
+        const auto cosine = std::clamp(glm::dot(from, to), -1.0, 1.0);
+        const double distance = snapshot->GetOptions().planetRadius * std::acos(cosine);
+        const auto tangent = to - cosine * from;
+        glm::dvec3 localFlow = direction - glm::dot(direction, from) * from;
+        const double flowLength = glm::length(localFlow);
+        if (flowLength > 0.0) {
+            localFlow /= flowLength;
             parallelDistance[source] += std::abs(
                 glm::dot(glm::normalize(tangent) * distance, localFlow));
         }
@@ -1219,6 +1281,7 @@ int main() {
         testGlobalApplicationAndClamping();
         testValueMapping();
         testValidationAndPluginRegistration();
+        testDeterraceSparseComponent();
         testSphericalFillBasins();
         testFillBasinsSelectionAndValidation();
         testInciseFlowFormulaAndSelection();
